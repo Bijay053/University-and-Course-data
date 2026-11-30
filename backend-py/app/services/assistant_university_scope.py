@@ -5,6 +5,11 @@ from urllib.parse import urlsplit
 
 def existing_course_scope(prompt, samples, *, university_name="", home=""):
     from app.services.assistant_eligibility import scope
+    from app.services.assistant_named_delivery_scope import resolve
+
+    named = resolve(prompt, samples)
+    if named is not None:
+        return named["rows"] if named["state"] == "resolved" else []
 
     compact = lambda value: "".join(re.findall(r"\w+", value.casefold()))
     aliases = {compact(university_name)}

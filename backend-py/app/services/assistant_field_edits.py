@@ -167,6 +167,14 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
     from app.services.scrape_assistant_autorun import preview_requested
     if document_research_requested(prompt) or preview_requested(prompt):
         return False
+    from app.services.assistant_named_delivery_scope import resolve as named_scope, clarification
+    named = named_scope(prompt, ctx["samples"])
+    if named is not None and named["state"] != "resolved":
+        await service.save_research_reply(thread_id, turn_id, run_id, {
+            "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
+            "content": clarification(named), "actions": [], "sources": [],
+        }, detail="Course names need clarification; no correction started.")
+        return True
     from app.services.assistant_saved_location_sources import requested_rows, prepare_review, resolve_request
     location_prompt = resolve_request(prompt, messages)
     placeholder_rows = requested_rows(location_prompt, ctx["samples"], ctx.get("name", ""))
