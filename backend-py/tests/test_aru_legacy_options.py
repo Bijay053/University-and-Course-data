@@ -91,3 +91,9 @@ async def test_real_fee_and_mode_extractor_entry_points():
     assert result[0].normalized["international_fee"] == 19750
     assert result[0].method == "fee:aru_course_options"
     assert (await study_mode.extract(page(), URL))[0].value == "On Campus"
+
+
+def test_modern_page_with_nested_wrapper_keeps_its_existing_fee_parser():
+    html = page().replace('<div id="course-wrapper">',
+                          '<div id="utopian-course-container-id"></div><div id="course-wrapper">')
+    assert course_facts(html, URL) == (False, {})

@@ -25,6 +25,10 @@ def course_facts(html, url):
     ):
         return False, {}
     soup = BeautifulSoup(html or "", "html.parser")
+    # Modern pages can contain a nested course-wrapper too. Their visible
+    # fee panels belong to the existing modern parser, not configOptions.
+    if soup.find(id="utopian-course-container-id") is not None:
+        return False, {}
     roots = soup.find_all(id="course-wrapper")
     if not roots:
         return False, {}
