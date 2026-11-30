@@ -41,55 +41,11 @@ def _otago_course_meta_location(html: str, url: str) -> tuple[bool, str | None]:
 
 
 def _aru_course_header_location(html: str, url: str) -> tuple[bool, str | None]:
-    """Extract Location from the selected core-options panel for an ARU course."""
-    parsed = urlparse(url or "")
-    if (
-        parsed.netloc.lower() != "www.aru.ac.uk"
-        or not re.fullmatch(
-            r"/study/(?:undergraduate|postgraduate)/[^/]+/?",
-            parsed.path or "",
-            re.IGNORECASE,
-        )
-    ):
+    """Share delivery's guarded reader for tabbed and untabbed ARU pages."""
+    if urlparse(url or "").netloc.lower() != "www.aru.ac.uk":
         return False, None
-
-    soup = BeautifulSoup(html or "", "html.parser")
-    course_container = soup.find(id="utopian-course-container-id")
-    overview = (
-        course_container.find(id="utopian-course-overview")
-        if course_container is not None
-        else None
-    )
-    heading = overview.find("h1") if overview is not None else None
-    if heading is None:
-        return False, None
-
-    # The current course's location lives in the selected core-options tab.
-    # Limit the lookup to that panel and its first options list so later lists
-    # or related-course cards cannot contribute a coincidental Location.
-    core_panel = course_container.find(
-        id="core-option-aria",
-        class_="utopian-tabs-container__tab-panel--open",
-    )
-    if core_panel is None:
-        return False, None
-    options_wrapper = core_panel.find(class_="utopian-course-options")
-    options = (
-        options_wrapper.find("dl", class_="utopian-course-options__list")
-        if options_wrapper is not None
-        else None
-    )
-    if options is None:
-        return False, None
-    for label in options.find_all("dt"):
-        label_text = re.sub(r"\s+", " ", label.get_text(" ", strip=True))
-        if label_text.rstrip(":").strip().casefold() != "location":
-            continue
-        value = label.find_next_sibling()
-        if value is None or value.name != "dd":
-            return True, None
-        return True, value.get_text(" ", strip=True) or None
-    return False, None
+    from .aru_course_delivery import course_location_fact
+    return course_location_fact(html, url)
 
 LOCATION_LABEL = re.compile(
     r"^\s*(?:campus(?:\s*locations?)?|location|locations|"

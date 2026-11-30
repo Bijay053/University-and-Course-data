@@ -4,33 +4,28 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 _HOSTS = {"aru.ac.uk", "www.aru.ac.uk"}
 
 
-def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:
+def _modern_location_node(html: str, url: str) -> tuple[bool, Tag | None]:
+    """Locate the same course-owned fact for both mode and campus extraction."""
     parsed = urlsplit(url)
     if parsed.hostname not in _HOSTS or not re.fullmatch(
         r"/study/(?:undergraduate|postgraduate)/[^/]+/?", parsed.path
     ):
-        return False, None, ""
+        return False, None
     soup = BeautifulSoup(html or "", "html.parser")
     roots = soup.find_all(id="utopian-course-container-id")
     if not roots:
-        from .aru_research_delivery import course_delivery as research_delivery
-        research = research_delivery(html, url)
-        if research[0]:
-            return research
-        from .aru_legacy_options import course_facts
-        handled, facts = course_facts(html, url)
-        return handled, facts.get("study_mode"), facts.get("_delivery_snippet", "")
+        return False, None
     if len(roots) != 1:
-        return True, None, ""
+        return True, None
     root = roots[0]
     headings = root.select("#utopian-course-overview h1")
     if len(headings) != 1 or not headings[0].get_text(" ", strip=True):
-        return True, None, ""
+        return True, None
     canonicals = soup.select('link[rel="canonical"][href]')
     if canonicals and (
         len(canonicals) != 1
@@ -38,11 +33,11 @@ def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:
         or urlsplit(urljoin(url, canonicals[0]["href"])).path.rstrip("/")
         != parsed.path.rstrip("/")
     ):
-        return True, None, ""
+        return True, None
     panels = root.find_all(id="core-option-aria")
     if panels:
         if len(panels) != 1 or "utopian-tabs-container__tab-panel--open" not in panels[0].get("class", []):
-            return True, None, ""
+            return True, None
         lists = panels[0].select(".utopian-course-options > dl.utopian-course-options__list")
     else:
         # The current template has no tabs. Related-course cards and hidden
@@ -51,13 +46,40 @@ def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:
             ":scope > .course-content > .utopian-course-options > dl.utopian-course-options__list"
         )
     if len(lists) != 1:
-        return True, None, ""
+        return True, None
     labels = [node for node in lists[0].find_all("dt", recursive=False)
-              if node.get_text(" ", strip=True).casefold() == "location"]
+              if node.get_text(" ", strip=True).rstrip(":").strip().casefold() == "location"]
     if len(labels) != 1:
-        return True, None, ""
+        return True, None
     value = labels[0].find_next_sibling()
     if value is None or value.name != "dd":
+        return True, None
+    return True, value
+
+
+def course_location_fact(html: str, url: str) -> tuple[bool, str | None]:
+    """Read all labelled campuses, including the current untabbed template."""
+    _, value = _modern_location_node(html, url)
+    if value is None:
+        return False, None
+    items = value.select(".utopian-course-options__item") or [value]
+    texts = [" ".join(item.get_text(" ", strip=True).split()) for item in items]
+    if len(items) > 10 or any(len(text) > 160 for text in texts):
+        return False, None
+    return True, ", ".join(text for text in texts if text) or None
+
+
+def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:
+    handled, value = _modern_location_node(html, url)
+    if not handled:
+        from .aru_research_delivery import course_delivery as research_delivery
+        research = research_delivery(html, url)
+        if research[0]:
+            return research
+        from .aru_legacy_options import course_facts
+        known, facts = course_facts(html, url)
+        return known, facts.get("study_mode"), facts.get("_delivery_snippet", "")
+    if value is None:
         return True, None, ""
     items = value.select(".utopian-course-options__item") or [value]
     if len(items) > 10:
