@@ -23,7 +23,9 @@ from app.services.scrape_assistant_tools import (
     inspect_catalogue, inspect_source, official_url, quote_in_source,
 )
 
-FIELDS = {"international_fee", "ielts_overall", "duration", "course_location", "study_mode", "intake_months"}
+from app.services.assistant_short_requests import EXTRA_FIELDS
+
+FIELDS = EXTRA_FIELDS | {"international_fee", "ielts_overall", "duration", "course_location", "study_mode", "intake_months"}
 IELTS_COMPONENTS = {"ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"}
 REVIEW_STATUSES = {"pending", "review", "review_ready"}
 SOURCE_ACCESS_REGISTRY = True
@@ -66,11 +68,18 @@ def fingerprint(value):
 
 
 def row_version(row):
-    return fingerprint({key: getattr(row, key) for key in (
+    return fingerprint({key: getattr(row, key, None) for key in (
         "id", "status", "course_name", "course_website", "international_fee",
         "currency", "fee_term", "fee_year", "ielts_overall", "ielts_listening",
         "ielts_speaking", "ielts_reading", "ielts_writing", "duration",
         "duration_term", "course_location", "intake_months", "study_mode",
+        "intake_days", "delivery_mode", "description", "degree_level", "category", "sub_category",
+        "academic_level", "academic_level_option_id", "academic_score", "score_type",
+        "academic_country", "other_requirement",
+        "pte_overall", "pte_listening", "pte_speaking", "pte_writing", "pte_reading",
+        "toefl_overall", "toefl_listening", "toefl_speaking", "toefl_writing", "toefl_reading",
+        "cambridge_overall", "duolingo_overall", "duolingo_accepted",
+        "cambridge_accepted", "pte_accepted", "toefl_accepted",
     )})
 
 
@@ -318,6 +327,11 @@ async def investigate(thread_id: str, turn_id: str):
                 if await review_attachments(service, thread_id, turn_id, run_id,
                                             claimed_thread, requested):
                     return
+            from app.services.assistant_short_requests import route as route_short_request
+            if await route_short_request(service, thread_id, turn_id, run_id,
+                                         claimed_thread.job_id, requested, conversation_messages):
+                await run_automatic_action(thread_id, turn_id)
+                return
             from app.services import assistant_english_guidance_followup as english_followup
             if english_followup.kind(requested["content"]):
                 research_deadline.reschedule(asyncio.get_running_loop().time() + 1800)
@@ -434,7 +448,7 @@ async def investigate(thread_id: str, turn_id: str):
                                   await context(claimed_thread.job_id), requested["content"])
                 return
             if (not document_requested(requested) and (
-                    len(evidence_edit_fields(requested["content"])) > 1
+                    bool(evidence_edit_fields(requested["content"]))
                     or evidence_edit_field(requested["content"], conversation_messages)
                     in {"ielts", "fee", "fees", "tuition"})):
                 ctx = await context(claimed_thread.job_id)

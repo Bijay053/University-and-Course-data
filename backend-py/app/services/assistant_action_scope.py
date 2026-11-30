@@ -4,7 +4,7 @@ from urllib.parse import urldefrag
 
 IMPORTS = {"scan_catalogue", "recover_catalogue", "review_courses", "repair_catalogue"}
 REASON = "Not started: this request concerns existing course fields, not catalogue discovery or importing courses."
-FIELDS = r"\b(?:fees?|tuition|ielts|bands?|english|durations?|locations?|campus|intakes?|study\s+mode|delivery)\b"
+FIELDS = r"\b(?:fees?|tuition|ielts|bands?|english|durations?|locations?|campus|intakes?|study\s+mode|delivery|entry\s+requirements?|course\s+(?:description|name|level|classification|url)|description|classification)\b"
 
 
 def discovery_negated(prompt):
@@ -31,6 +31,9 @@ def discovery_negated(prompt):
 
 def catalogue_forbidden(prompt):
     # Source URLs supply evidence, not commands or field-selection keywords.
+    from app.services.assistant_short_requests import parse
+    if parse(prompt) is not None:
+        return True
     prompt = re.sub(r"https?://\S+", "", prompt).replace("_", " ")
     if discovery_negated(prompt):
         return True

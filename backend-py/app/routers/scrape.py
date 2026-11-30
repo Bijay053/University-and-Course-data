@@ -2470,6 +2470,7 @@ _REEXTRACT_FIELD_COMPANIONS: dict[str, set[str]] = {
     "other_requirement": {
         "academic_level", "academic_score", "score_type", "academic_country",
     },
+    "category": {"sub_category"},
 }
 
 
@@ -2502,6 +2503,8 @@ _FORCEABLE_REEXTRACT_FIELDS = frozenset({
     "international_fee",
     "intake_months",
 })
+from app.services.assistant_short_requests import EXTRA_FIELDS as _SHORT_REQUEST_FIELDS
+_FORCEABLE_REEXTRACT_FIELDS |= _SHORT_REQUEST_FIELDS
 
 
 class ReExtractBody(BaseModel):
@@ -2513,6 +2516,7 @@ class ReExtractBody(BaseModel):
     target_fields: list[str] = Field(default_factory=list, alias="targetFields")
     force_fields: list[str] = Field(default_factory=list, alias="forceFields")
     force_reasons: dict[str, str] = Field(default_factory=dict, alias="forceReasons")
+    missing_only_fields: list[str] = Field(default_factory=list, alias="missingOnlyFields")
 
     model_config = {"populate_by_name": True}
 
@@ -2536,6 +2540,9 @@ class ReExtractBody(BaseModel):
     @model_validator(mode="after")
     def _validate_force_reasons(self):
         force_fields = set(self.force_fields)
+        if (set(self.missing_only_fields) - set(self.target_fields)
+                or set(self.missing_only_fields) & force_fields):
+            raise ValueError("missingOnlyFields must be targeted and must not be forced")
         reasons = self.force_reasons
         if set(reasons) - force_fields:
             raise ValueError("forceReasons may only contain requested forceFields")
@@ -2710,6 +2717,7 @@ async def re_extract_staged(
         *_ENGLISH_REEXTRACT_FIELDS,
     )
     force_fields = set(body.force_fields)
+    requested_field_keys = set(body.target_fields) | force_fields
     force_targeted_fields = _targeted_reextract_fields(body.force_fields) or set()
     # A forced field is necessarily a persisted target, even if the caller did
     # not also send it in targetFields.
@@ -2733,6 +2741,10 @@ async def re_extract_staged(
             results.append({"id": sc_id, "ok": False, "error": "not found"})
             errors += 1
             continue
+        fence_source_edit = bool(body.missing_only_fields or requested_field_keys & _SHORT_REQUEST_FIELDS)
+        if fence_source_edit:
+            from app.services.scrape_assistant import row_version as source_edit_version
+            source_version = source_edit_version(row)
 
         # Record the operator's explicit correction instruction once.  A job may
         # be replayed after a worker recovery, so an identical active entry is
@@ -3027,15 +3039,33 @@ async def re_extract_staged(
             # A targeted Fix may use the full extraction pipeline for discovery,
             # but it must persist only the requested fields and their companions.
             # Ignore newly generated warnings for unrelated fields as well.
+            if "course_website" in targeted_fields:
+                from app.services.assistant_source_fields import verified_course_url
+                from app.services.scrape_assistant_tools import inspect_source as inspect_course_url
+                try:
+                    url_proof = await _asyncio.wait_for(
+                        verified_course_url(url, row.course_name or "", inspect_course_url),
+                        timeout=min(12.0, max(.01, operation_deadline - _time.monotonic())),
+                    )
+                except Exception as exc:
+                    log.warning("Official course URL recheck unavailable (%s)", type(exc).__name__)
+                    url_proof = None
+                if url_proof:
+                    payload["course_website"] = url_proof["value"]
+                    selected_evidence_by_field["course_website"] = url_proof
             payload = {
                 field_key: value
                 for field_key, value in payload.items()
                 if field_key in targeted_fields
             }
+            from app.services.assistant_source_fields import supported_payload
+            payload = supported_payload(payload, targeted_fields | requested_field_keys,
+                                        selected_evidence_by_field, url)
             selected_evidence_by_field = {
                 field_key: evidence
                 for field_key, evidence in selected_evidence_by_field.items()
                 if field_key in targeted_fields
+                and (not (targeted_fields | requested_field_keys) & _SHORT_REQUEST_FIELDS or field_key in payload)
             }
             other_evidence = {
                 signature: evidence
@@ -3199,6 +3229,35 @@ async def re_extract_staged(
         payload = scope_refresh_payload(row, payload)
 
         # Apply payload fields to the existing row.
+        if fence_source_edit:
+            # Recheck under a row lock: another reviewer may have filled a
+            # missing value while this source request was in flight.
+            row = (await db.execute(select(ScrapedCourse).where(
+                ScrapedCourse.id == sc_id,
+                ScrapedCourse.university_id == body.university_id,
+                ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+            ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+            if row is None:
+                await db.commit()
+                results.append({"id": sc_id, "ok": False, "error": "Pending record changed during source verification"})
+                errors += 1
+                continue
+            if row.course_website != url or source_edit_version(row) != source_version:
+                await db.commit()
+                results.append({"id": sc_id, "ok": False, "error": "Pending course changed during source verification"})
+                errors += 1
+                continue
+            if body.missing_only_fields:
+                from app.services.assistant_source_fields import missing_payload
+                payload = missing_payload(payload, row, body.missing_only_fields, _targeted_reextract_fields)
+            selected_evidence_by_field = {
+                key: proof for key, proof in selected_evidence_by_field.items() if key in payload
+            }
+            other_evidence = {
+                key: proof for key, proof in other_evidence.items() if proof.get("field_key") in payload
+            }
+            out = {**out, "payload": payload,
+                   "evidence": [*other_evidence.values(), *selected_evidence_by_field.values()]}
         changed_fields: list[str] = []
         for field_key, val in payload.items():
             if field_key in _SKIP:
@@ -3393,6 +3452,7 @@ class StartBulkFixBody(BaseModel):
     )
     force_fields: list[str] = Field(default_factory=list, alias="forceFields")
     force_reasons: dict[str, str] = Field(default_factory=dict, alias="forceReasons")
+    missing_only_fields: list[str] = Field(default_factory=list, alias="missingOnlyFields")
     model_config = {"populate_by_name": True}
 
     @field_validator("force_fields")
@@ -3408,6 +3468,9 @@ class StartBulkFixBody(BaseModel):
     @model_validator(mode="after")
     def _validate_force_reasons(self):
         force_fields = set(self.force_fields)
+        if (set(self.missing_only_fields) - set(self.target_fields)
+                or set(self.missing_only_fields) & force_fields):
+            raise ValueError("missingOnlyFields must be targeted and must not be forced")
         if set(self.force_reasons) - force_fields:
             raise ValueError("forceReasons may only contain requested forceFields")
         missing = [
@@ -3474,6 +3537,7 @@ def _bulk_fix_request_matches(
     source_job_id: str | None,
     force_fields: list[str] | None = None,
     force_reasons: dict[str, str] | None = None,
+    missing_only_fields: list[str] | None = None,
     smart: bool = False,
 ) -> bool:
     payload = job.request_payload or {}
@@ -3482,6 +3546,7 @@ def _bulk_fix_request_matches(
         and set(payload.get("courseIds") or []) == set(course_ids)
         and set(payload.get("targetFields") or []) == set(target_fields)
         and set(payload.get("forceFields") or []) == set(force_fields or [])
+        and set(payload.get("missingOnlyFields") or []) == set(missing_only_fields or [])
         and (payload.get("forceReasons") or {}) == (force_reasons or {})
         and payload.get("sourceJobId") == source_job_id
     )
@@ -3495,6 +3560,7 @@ def _matching_bulk_fix_job(
     source_job_id: str | None,
     force_fields: list[str] | None = None,
     force_reasons: dict[str, str] | None = None,
+    missing_only_fields: list[str] | None = None,
     smart: bool = False,
 ) -> ScrapeRuntimeJob | None:
     return next(
@@ -3507,6 +3573,7 @@ def _matching_bulk_fix_job(
                 target_fields=target_fields,
                 force_fields=force_fields,
                 force_reasons=force_reasons,
+                missing_only_fields=missing_only_fields,
                 source_job_id=source_job_id,
                 smart=smart,
             )
@@ -3563,6 +3630,7 @@ async def start_bulk_fix_job(
         target_fields=body.target_fields,
         force_fields=body.force_fields,
         force_reasons=body.force_reasons,
+        missing_only_fields=body.missing_only_fields,
         source_job_id=body.source_job_id,
         smart=body.smart,
     )
@@ -3584,6 +3652,7 @@ async def start_bulk_fix_job(
             "targetFields": body.target_fields,
             "forceFields": body.force_fields,
             "forceReasons": body.force_reasons,
+            "missingOnlyFields": body.missing_only_fields,
             "aiProvider": "openai",
             "maxPasses": 2,
         },

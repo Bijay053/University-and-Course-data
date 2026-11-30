@@ -874,6 +874,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 result = await start_bulk_fix_job(StartBulkFixBody(
                     ids=action["_ids"], universityId=job.university_id, sourceJobId=job_id,
                     targetFields=action["fields"], smart=not existing_ielts_recheck(action),
+                    missingOnlyFields=action.get("_missingOnlyFields", []),
                     **recheck,
                 ), db, actor)
                 action["jobId"] = result.get("jobId") or result.get("job_id")

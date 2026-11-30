@@ -292,8 +292,8 @@ def test_force_fields_are_limited_and_require_nonblank_reasons():
         StartBulkFixBody(
             ids=[1],
             universityId=7,
-            forceFields=["course_name"],
-            forceReasons={"course_name": "Required"},
+            forceFields=["status"],
+            forceReasons={"status": "Required"},
         )
     with pytest.raises(ValidationError):
         StartBulkFixBody(

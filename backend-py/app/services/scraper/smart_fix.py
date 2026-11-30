@@ -8,6 +8,8 @@ SUPPORTED_TARGETS = frozenset({
     "duration", "intake_months", "academic_level", "other_requirement",
     "academic_score", "english_requirements", "course_name",
 })
+from app.services.assistant_short_requests import EXTRA_FIELDS
+SUPPORTED_TARGETS |= EXTRA_FIELDS
 
 
 def central_recovery_config(config, targets):
@@ -133,6 +135,20 @@ async def run_smart_batch(body, db):
                 "error": "Could not check the current course issues. Reload and retry.",
             })
             continue
+        missing_only = set(getattr(body, "missing_only_fields", []))
+        if missing_only and hasattr(db, "get"):
+            from app.models import ScrapedCourse
+            from app.routers.scrape import _targeted_reextract_fields
+            current = await db.get(ScrapedCourse, course_id)
+            if current is not None:
+                missing = {
+                    field for field in missing_only
+                    if any(hasattr(current, key) and getattr(current, key) in (None, "", [])
+                           for key in (_targeted_reextract_fields([field]) or ()))
+                }
+                before = {**before, "issues": [*before["issues"], *(
+                    {"field": field, "missing": 1} for field in missing
+                )]}
         targets = plan_targets(before["issues"], body.target_fields, body.force_fields)
         reviewed_duration = False
         if "duration" in targets and "duration" not in body.force_fields and hasattr(db, "get"):
@@ -194,6 +210,7 @@ async def run_smart_batch(body, db):
                     ids=[course_id], universityId=body.university_id,
                     targetFields=targets, forceFields=body.force_fields,
                     forceReasons=body.force_reasons, smart=True,
+                    missingOnlyFields=sorted(set(getattr(body, "missing_only_fields", [])) & set(targets)),
                 ), db,
             ), timeout=remaining / (len(body.ids) - position))
         except TimeoutError:

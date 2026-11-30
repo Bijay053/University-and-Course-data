@@ -418,6 +418,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                             targetFields=sorted(target_fields),
                             forceFields=sorted(force_fields),
                             forceReasons=force_reasons,
+                            missingOnlyFields=payload.get("missingOnlyFields") or [],
                             smart=bool(payload.get("smart")),
                         ),
                         db,

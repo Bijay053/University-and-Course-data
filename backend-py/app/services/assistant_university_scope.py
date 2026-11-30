@@ -6,6 +6,12 @@ from urllib.parse import urlsplit
 def existing_course_scope(prompt, samples, *, university_name="", home=""):
     from app.services.assistant_eligibility import scope
     from app.services.assistant_named_delivery_scope import resolve
+    from app.services.assistant_short_requests import parse, resolve as short_scope
+
+    request = parse(prompt)
+    if request is not None:
+        result = short_scope(request, samples)
+        return result["rows"] if result["state"] == "resolved" else []
 
     named = resolve(prompt, samples)
     if named is not None:
