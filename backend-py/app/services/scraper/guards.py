@@ -94,6 +94,12 @@ _RE_NAV_PAGE_TITLE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+# Match the page's own complete title, never mentions in navigation or course
+# prose. Event Management degrees and applicant guidance remain unaffected.
+_RE_APPLICANT_EVENT_TITLE = re.compile(
+    r"^(?:your\s+)?applicant\s+days?(?:\s+(?:in|at)\s+[^\r\n]{1,100})?$",
+    re.IGNORECASE,
+)
 _RE_FEE_HELP_NEG = re.compile(
     r"\bfee-help\b|\bhelp loan\b|\bvet student loan\b|\bloan limit\b"
 )
@@ -224,6 +230,8 @@ def classify_course_candidate(
     if slug_title and _name_has_degree_qualifier(slug_title):
         return LIKELY_DEGREE, "degree_url_slug"
 
+    if _RE_APPLICANT_EVENT_TITLE.fullmatch(clean_title):
+        return OBVIOUS_NON_DEGREE, "non_course_event_title"
     if clean_title and _NON_DEGREE_TITLE_RE.search(clean_title):
         return OBVIOUS_NON_DEGREE, "non_degree_title"
     if _NON_DEGREE_URL_RE.search(url or ""):
@@ -449,6 +457,8 @@ def is_generic_course_category_name(name: str) -> bool:
     # when URL patterns are too broad — they reach extraction before the degree-
     # qualifier check can catch them.
     if _RE_NAV_PAGE_TITLE.match(raw.strip()):
+        return True
+    if _RE_APPLICANT_EVENT_TITLE.fullmatch(raw):
         return True
     return False
 
@@ -1120,6 +1130,11 @@ def should_stage_course(
         re.IGNORECASE,
     )
     _raw_page_name = (payload.get("course_name") or course_name or "").strip()
+    # A provider's degree-prefix opt-out is for genuine courses with short
+    # titles, not applicant events. Use the extracted page title when present;
+    # never reject a real course because a discovery link mentioned an event.
+    if _RE_APPLICANT_EVENT_TITLE.fullmatch(_raw_page_name):
+        return False, "category_landing_page_event"
     if _raw_page_name and _BOT_PAGE_NAME_RE.match(_raw_page_name):
         log.info(
             "[REJECT] course=%r url=%r — rejected (bot_detection_page): "
