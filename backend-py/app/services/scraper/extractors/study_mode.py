@@ -749,6 +749,16 @@ def _port_course_instance_mode(html: str, url: str) -> tuple[str, str] | None:
 
 
 async def extract(html: str, url: str) -> list[ExtractionResult]:
+    from .aru_course_delivery import course_delivery
+    handled, owned_mode, owned_snippet = course_delivery(html, url)
+    if handled:
+        return [
+            ExtractionResult(
+                field_key=field_key, value=owned_mode,
+                normalized={"study_mode": owned_mode}, confidence=0.98,
+                method="study_mode:course_header_fact", snippet=owned_snippet,
+            )
+        ] if owned_mode else []
     import urllib.parse as _up
     _host = _up.urlparse(url).netloc.lower()
     if _host in {"www.plymouth.ac.uk", "plymouth.ac.uk"}:
