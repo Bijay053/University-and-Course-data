@@ -72,6 +72,10 @@ async def cached_source(service, thread_id, turn_id, run_id, url, home, inspect,
                     result = message.get("_sourceChecks", {}).get(url)
                     if not result or result.get("_sourceScopeVersion") != 2:
                         continue
+                    from app.services.worcester_course_source import is_course, SCHEMA as worcester_schema
+                    if (is_course(url) and result.get("verified")
+                            and result.get("_worcesterEnglishSchema") != worcester_schema):
+                        break
                     from app.services.assistant_html_excerpts import SCHEMA as excerpt_schema
                     if (result.get("verified") and result.get("sourceType") == "html"
                             and online_exclusion_schema is not None
@@ -161,6 +165,9 @@ async def cached_source(service, thread_id, turn_id, run_id, url, home, inspect,
         if retained:
             result = retained
     if result.get("verified") and result.get("sourceType") == "html":
+        from app.services.worcester_course_source import is_course, SCHEMA as worcester_schema
+        if is_course(url):
+            result["_worcesterEnglishSchema"] = worcester_schema
         from app.services.assistant_html_excerpts import SCHEMA as excerpt_schema
         result["_htmlExcerptsSchema"] = excerpt_schema
     if isinstance(result.get("verified"), bool) and result.get("failureStage") != "access_in_progress":

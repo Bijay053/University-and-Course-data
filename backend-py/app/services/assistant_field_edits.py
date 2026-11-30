@@ -176,6 +176,15 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
     from app.services.assistant_university_scope import existing_course_scope
     rows = existing_course_scope(prompt, ctx["samples"],
                                  university_name=ctx.get("name", ""), home=ctx.get("home", ""))
+    from app.services.worcester_course_source import is_course as worcester_course
+    from urllib.parse import urldefrag, urlsplit
+    supplied = re.findall(r"https://[^\s<>\"'`]+", prompt, re.I)
+    if (len(supplied) == 1 and worcester_course(supplied[0])
+            and urlsplit(supplied[0]).query and not html_guidance_research_requested(prompt)):
+        # A same-named sibling intake/option is not the selected course. Keep
+        # the source's option query in identity rather than matching by name.
+        exact = urldefrag(supplied[0].rstrip(".,);"))[0]
+        rows = [r for r in rows if urldefrag(r.get("url") or "")[0] == exact]
     requested_fields = evidence_edit_fields(prompt)
     if placeholder_rows is not None:
         rows = placeholder_rows
@@ -352,6 +361,15 @@ def document_research_requested(prompt):
 def html_guidance_research_requested(prompt):
     """A supplied English-guidance page is evidence, not a literal field edit."""
     if not re.search(r"https://[^\s<>\"'`]+", prompt, re.I):
+        return False
+    # An exact course-option correction is not an institution-wide guidance
+    # document. Keep it in the existing-row recovery path and its own scope.
+    from app.services.worcester_course_source import is_course
+    urls = re.findall(r"https://[^\s<>\"'`]+", prompt, re.I)
+    if (len(urls) == 1 and is_course(urls[0])
+            and re.search(r"\b(?:this course|only|incorrect|wrong)\b", prompt, re.I)
+            and not re.search(r"\b(?:all|every|each)\s+(?:the\s+)?courses?\b", prompt, re.I)
+            and not re.search(r"\.pdf(?:[?#]|$)", urls[0], re.I)):
         return False
     instruction = re.sub(r"https://[^\s<>\"'`]+", " ", prompt, flags=re.I)
     positive = " ".join(

@@ -229,6 +229,8 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
         html = raw.decode("utf-8", errors="replace")
         from app.services.tru_delivery_source import materialize_delivery
         html = materialize_delivery(html, url)
+        from app.services.worcester_course_source import materialize_english
+        html = materialize_english(html, url)
         from app.services.scraper.extractors.fee import extract as extract_fee
         from app.services.scraper.extractors.english_test import extract as extract_english
         soup = BeautifulSoup(html, "html.parser")

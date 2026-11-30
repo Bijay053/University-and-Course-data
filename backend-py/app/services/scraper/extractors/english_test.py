@@ -1467,6 +1467,15 @@ def is_reference_only_english_page(url: str) -> bool:
 
 
 async def extract(html: str, url: str) -> list[ExtractionResult]:
+    from app.services.worcester_course_source import materialize_english, english_facts
+    html = materialize_english(html, url)
+    worcester = english_facts(html, url)
+    if worcester:
+        scores, quote = worcester
+        return [ExtractionResult(
+            field_key="ielts_overall", value=scores["ielts_overall"],
+            normalized=scores, confidence=0.99, snippet=quote,
+            method="english.worcester_selected_option")]
     from app.services.scraper.extractors.uws_facts import course_english
     uws_known, uws_english = course_english(html, url)
     if uws_known:
