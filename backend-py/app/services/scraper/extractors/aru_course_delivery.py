@@ -18,7 +18,9 @@ def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:
     soup = BeautifulSoup(html or "", "html.parser")
     roots = soup.find_all(id="utopian-course-container-id")
     if not roots:
-        return False, None, ""
+        from .aru_legacy_options import course_facts
+        handled, facts = course_facts(html, url)
+        return handled, facts.get("study_mode"), facts.get("_delivery_snippet", "")
     if len(roots) != 1:
         return True, None, ""
     root = roots[0]

@@ -65,7 +65,8 @@ def field_recheck_options(action):
     """Only server-generated, selected-field rechecks may revisit populated values."""
     fields = sorted(set(action.get("_officialFieldRecheck", []))
                     & set(action.get("fields", []))
-                    & {"international_fee", "intake_months", "duration", "course_location", "study_mode"})
+                    & {"international_fee", "intake_months", "duration", "course_location", "study_mode"}
+                    - set(action.get("_missingOnlyFields", [])))
     if not fields:
         return {}
     return {
@@ -205,6 +206,14 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             field = "unsupported"
         else:
             return False
+    from app.services.assistant_missing_fees import requested as missing_fees_requested, missing as fee_missing
+    missing_fees_only = (
+        requested_fields == {"international_fee"} and missing_fees_requested(prompt)
+    )
+    if missing_fees_only:
+        # Explicit row/name/URL/preservation scope is already resolved above.
+        # "All courses missing fee" must not force a recheck of every filled fee.
+        rows = [row for row in rows if fee_missing(row)]
     if not rows and field in {"intake", "intakes"}:
         # A recovery may have moved the course to another pending review.
         # Resolve it without creating yet another row; ambiguous matches stop.
@@ -226,6 +235,9 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
     elif not rows:
         # An edit never silently turns into discovery, even when the row moved.
         content = (
+            "No pending courses in the requested scope have a missing international fee. "
+            "Existing fee values were left unchanged; no repair was queued."
+            if missing_fees_only else
             "No matching pending location placeholders were found in this review. "
             "No course was fetched, created or changed."
             if placeholder_rows is not None else
@@ -259,7 +271,8 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             action.update(_versions=ctx["versions"], _configVersion=ctx["config_version"],
                           _evidenceUrls=sorted(verified_urls),
                           requiresConfirmation=placeholder_rows is not None or len(rows) > 10,
-                          _officialFieldRecheck=sorted(requested_fields),
+                          _officialFieldRecheck=[] if missing_fees_only else sorted(requested_fields),
+                          _missingOnlyFields=["international_fee"] if missing_fees_only else [],
                           _officialIeltsRecheck=(
                               "ielts_overall" in selected_fields
                               and bool(re.match(

@@ -2718,6 +2718,14 @@ def _from_otago_polytechnic_international_fee(
 async def extract(
     html: str, url: str, *, country: str | None = None
 ) -> list[ExtractionResult]:
+    from .aru_legacy_options import course_facts as aru_legacy_facts
+    aru_known, aru = aru_legacy_facts(html, url)
+    if aru_known:
+        return [ExtractionResult(
+            field_key="international_fee", value=aru["international_fee"],
+            normalized={key: aru[key] for key in ("international_fee", "currency", "fee_year", "fee_term")},
+            confidence=0.98, method="fee:aru_course_options", snippet=aru["_fee_snippet"],
+        )] if "international_fee" in aru else []
     from .bedfordshire_fees import course_fee as bedfordshire_course_fee
     beds_known, beds_fee = bedfordshire_course_fee(html, url)
     if beds_known:
