@@ -369,6 +369,9 @@ async def investigate(thread_id: str, turn_id: str):
                 await assistant_eligibility.run(
                     service, thread_id, turn_id, run_id, ctx, online_request["prompt"])
                 return
+            from app.services.assistant_english_restoration import handle as restore_english
+            if await restore_english(service, thread_id, turn_id, run_id, claimed_thread, requested["content"]):
+                return
             from app.services.assistant_import_cleanup import requested as import_cleanup_requested, handle as cleanup_imports
             if import_cleanup_requested(requested["content"]):
                 cleanup_ctx = await context(claimed_thread.job_id)

@@ -682,7 +682,14 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             raise HTTPException(409, "This staff preview belongs to an older request")
         from app.services.assistant_staff_edits import apply as apply_staff_edit
         try:
-            await apply_staff_edit(service, db, action, job.university_id, actor["id"], confirmed=True)
+            if action.get("_englishRestoration"):
+                from app.models.user import User
+                from app.services.assistant_staff_edits import permissions
+                from app.services.assistant_english_restoration import apply as apply_english_restoration
+                permissions(await db.get(User, int(actor["id"])))
+                await apply_english_restoration(service, db, action, job_id, job.university_id, actor["id"])
+            else:
+                await apply_staff_edit(service, db, action, job.university_id, actor["id"], confirmed=True)
         except ValueError as exc:
             await db.rollback()
             raise HTTPException(409, str(exc))

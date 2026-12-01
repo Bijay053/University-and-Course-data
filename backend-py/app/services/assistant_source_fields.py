@@ -1,8 +1,15 @@
 """Last-write safety for newly supported source-backed scalar and URL edits."""
 import math
+import re
 from app.services.assistant_short_requests import EXTRA_FIELDS
 
-SCALARS = (EXTRA_FIELDS | {"sub_category"}) - {"english_requirements"}
+ENGLISH_FIELDS = frozenset({
+    *(test + "_" + skill for test in ("ielts", "pte", "toefl")
+      for skill in ("overall", "listening", "reading", "writing", "speaking")),
+    "cambridge_overall", "duolingo_overall", "duolingo_accepted",
+    "cambridge_accepted", "pte_accepted", "toefl_accepted",
+})
+SCALARS = (EXTRA_FIELDS | {"sub_category"} | ENGLISH_FIELDS) - {"english_requirements"}
 
 
 def missing_payload(payload, row, fields, expand):
@@ -51,7 +58,7 @@ def supported_payload(payload, targets, evidence, source_url):
     from app.services.scrape_assistant_tools import official_url
 
     result = dict(payload)
-    if not set(targets or ()) & EXTRA_FIELDS:
+    if not set(targets or ()) & (EXTRA_FIELDS | ENGLISH_FIELDS):
         return result
     for field, value in list(result.items()):
         if value is None or value == "" or value == []:
@@ -69,6 +76,14 @@ def supported_payload(payload, targets, evidence, source_url):
             valid = (proof.get("decision_status") == "selected" and expected == value
                      and math.isfinite(confidence) and .7 <= confidence <= 1 and bool(method)
                      and not any(word in method for word in ("unknown", "default", "guess", "fallback", "url_slug")))
+            if field in ENGLISH_FIELDS:
+                snippet = str(proof.get("snippet") or "").strip()
+                # A generated "method: field=value" assertion is not a quotation
+                # from the official page, even when its source URL is official.
+                valid = valid and bool(proof.get("source_url")) and bool(snippet) and not re.match(
+                    rf"^{re.escape(method)}\s*:\s*{re.escape(field)}\s*=",
+                    snippet, re.I,
+                )
             if field == "course_website":
                 valid = valid and method == "official_course_url" and (
                     official_url(str(value), source_url) == official_url(proof["source_url"], source_url))

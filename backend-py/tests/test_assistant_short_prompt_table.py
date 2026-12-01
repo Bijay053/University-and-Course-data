@@ -364,7 +364,49 @@ def test_unknown_english_values_do_not_erase_existing_requirements():
     from app.routers.scrape import _targeted_reextract_fields as expand
     fields = expand(["english_requirements"]) | {"english_requirements"}
     assert supported_payload({"ielts_overall": None, "ielts_writing": None, "pte_overall": 62},
-                             fields, {}, ROWS[0]["url"]) == {"pte_overall": 62}
+                             fields, {}, ROWS[0]["url"]) == {}
+
+
+def test_every_expanded_english_field_has_the_last_write_source_guard():
+    from app.services.assistant_source_fields import ENGLISH_FIELDS
+    from app.routers.scrape import _targeted_reextract_fields as expand
+    assert ENGLISH_FIELDS == expand(["english_requirements"])
+
+
+@pytest.mark.parametrize("target", ["english_requirements", "ielts_overall"])
+@pytest.mark.parametrize("bad", [
+    {"method": "uni_config:english_default", "confidence": .4,
+     "snippet": "institutional default from per-uni YAML: ielts_overall=6.0"},
+    {"method": "uni_config:english_default", "confidence": .99},
+    {"method": "openai_primary", "confidence": .75,
+     "snippet": "openai_primary: ielts_overall=6.0"},
+    {"snippet": ""},
+    {"source_url": ""},
+    {"confidence": .4},
+    {"decision_status": "needs_review"},
+    {"value": 7},
+    {"source_url": "https://attacker.example/course"},
+])
+def test_english_repair_rejects_defaults_and_generated_assertions(target, bad):
+    proof = {"value": 6., "method": "english.course_owned", "confidence": .95,
+             "decision_status": "selected", "source_url": ROWS[0]["url"],
+             "snippet": "IELTS Academic: overall score of 6.0."}
+    assert supported_payload({"ielts_overall": 6.}, [target],
+                             {"ielts_overall": {**proof, **bad}}, ROWS[0]["url"]) == {}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ielts_overall", 6.5), ("ielts_writing", 5.5), ("pte_overall", 62),
+    ("pte_reading", 59), ("toefl_listening", 20), ("cambridge_overall", 180),
+    ("duolingo_overall", 110), ("pte_accepted", True),
+])
+def test_english_repair_keeps_matching_selected_official_quotations(field, value):
+    proof = {"value": value, "normalized": {field: value},
+             "method": "english.course_owned", "confidence": .95,
+             "decision_status": "selected", "source_url": ROWS[0]["url"],
+             "snippet": "English entry requirements: " + field + " " + str(value)}
+    assert supported_payload({field: value}, ["english_requirements"],
+                             {field: proof}, ROWS[0]["url"]) == {field: value}
 
 
 @pytest.mark.parametrize("amount", [None, 0, -100, True, float("nan"), float("inf")])
