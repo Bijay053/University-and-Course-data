@@ -58,15 +58,34 @@ def _modern_location_node(html: str, url: str) -> tuple[bool, Tag | None]:
 
 
 def course_location_fact(html: str, url: str) -> tuple[bool, str | None]:
-    """Read all labelled campuses, including the current untabbed template."""
-    _, value = _modern_location_node(html, url)
+    """Read only the current course's validated location fact."""
+    known, value, _, _ = course_location_evidence(html, url)
+    return known, value
+
+
+def course_location_evidence(html: str, url: str) -> tuple[bool, str | None, str, str]:
+    """Use the same identity checks for modern, research and legacy layouts."""
+    handled, value = _modern_location_node(html, url)
+    if not handled:
+        from .aru_research_delivery import course_location_fact as research_location
+        known, campus, quote = research_location(html, url)
+        if known:
+            return True, campus, "location.aru_research_summary", quote
+        from .aru_research_delivery import course_delivery as research_delivery
+        if research_delivery(html, url)[0]:
+            return False, None, "", ""
+        from .aru_legacy_options import course_facts
+        known, facts = course_facts(html, url)
+        if known and facts.get("study_mode"):
+            return True, facts.get("course_location"), "location.aru_course_options", facts.get("_location_snippet", "")
+        return False, None, "", ""
     if value is None:
-        return False, None
+        return False, None, "", ""
     items = value.select(".utopian-course-options__item") or [value]
     texts = [" ".join(item.get_text(" ", strip=True).split()) for item in items]
     if len(items) > 10 or any(len(text) > 160 for text in texts):
-        return False, None
-    return True, ", ".join(text for text in texts if text) or None
+        return False, None, "", ""
+    return True, ", ".join(text for text in texts if text) or None, "location.aru_course_header", value.get_text(" ", strip=True)
 
 
 def course_delivery(html: str, url: str) -> tuple[bool, str | None, str]:

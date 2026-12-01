@@ -65,6 +65,21 @@ def course_delivery(html, url):
         "Course summary locations: " + ", ".join(labels))
 
 
+def course_location_fact(html, url):
+    """Use exactly the summary links authorized by the delivery reader."""
+    handled, mode, _ = course_delivery(html, url)
+    if not handled or mode is None:
+        return False, None, ""
+    if any(key.casefold() in {"option", "mode", "courseoption", "study_mode"}
+           for key in parse_qs(urlsplit(url).query)):
+        return False, None, ""
+    soup = BeautifulSoup(html or "", "html.parser")
+    node = soup.select_one("body > section.course-summary .course-summary__text > .course-summary__locations")
+    labels = [link.get_text(" ", strip=True) for link in node.find_all("a", recursive=False)
+              if urlsplit(urljoin(url, link.get("href") or "")).path.rstrip("/") in CAMPUSES]
+    return True, ", ".join(dict.fromkeys(labels)) or None, node.get_text(" ", strip=True)
+
+
 def course_fee(html, url):
     handled, mode, _ = course_delivery(html, url)
     if not handled:

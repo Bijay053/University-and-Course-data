@@ -51,7 +51,9 @@ def course_facts(html, url):
     if len(matches) != 1:
         return empty
     try:
-        data, _ = json.JSONDecoder().raw_decode(scripts[0][matches[0].end():])
+        config_raw = scripts[0][matches[0].end():]
+        data, config_end = json.JSONDecoder().raw_decode(config_raw)
+        config_raw = config_raw[:config_end]
     except (ValueError, RecursionError):
         return empty
     if not isinstance(data, dict):
@@ -107,6 +109,27 @@ def course_facts(html, url):
         "study_mode": "Blended" if "Blended" in modes or len(modes) > 1 else next(iter(modes)),
         "_delivery_snippet": "CourseOptions.Location: " + ", ".join(dict.fromkeys(labels)),
     }
+    physical = list(dict.fromkeys(label for label in labels if _normal(label) in PHYSICAL))
+    # Keep a literal source span, not reserialized JSON or joined quotations.
+    # Values still come exclusively from the already identity-checked options.
+    spans = []
+    locations_to_quote = []
+    for option in options:
+        if option["Location"] not in locations_to_quote:
+            locations_to_quote.append(option["Location"])
+    for match in re.finditer(r'"Location"\s*:\s*', config_raw):
+        try:
+            value, end = json.JSONDecoder().raw_decode(config_raw[match.end():])
+        except (ValueError, RecursionError):
+            continue
+        if value in locations_to_quote:
+            spans.append((match.start(), match.end() + end))
+            locations_to_quote.remove(value)
+            if not locations_to_quote:
+                break
+    if physical and spans and not locations_to_quote:
+        result["course_location"] = ", ".join(physical)
+        result["_location_snippet"] = config_raw[min(s[0] for s in spans):max(s[1] for s in spans)]
     candidates = []
     for option in options:
         # Campus international prices must not be borrowed by a distance option.

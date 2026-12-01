@@ -40,12 +40,12 @@ def _otago_course_meta_location(html: str, url: str) -> tuple[bool, str | None]:
     return True, (value or None)
 
 
-def _aru_course_header_location(html: str, url: str) -> tuple[bool, str | None]:
+def _aru_course_header_location(html: str, url: str) -> tuple[bool, str | None, str, str]:
     """Share delivery's guarded reader for tabbed and untabbed ARU pages."""
     if urlparse(url or "").netloc.lower() != "www.aru.ac.uk":
-        return False, None
-    from .aru_course_delivery import course_location_fact
-    return course_location_fact(html, url)
+        return False, None, "", ""
+    from .aru_course_delivery import course_location_evidence
+    return course_location_evidence(html, url)
 
 LOCATION_LABEL = re.compile(
     r"^\s*(?:campus(?:\s*locations?)?|location|locations|"
@@ -1805,7 +1805,7 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:  # noqa: ARG00
             re.IGNORECASE,
         )
     ):
-        _aru_fact_present, _aru_raw_location = _aru_course_header_location(html, url)
+        _aru_fact_present, _aru_raw_location, _aru_method, _aru_quote = _aru_course_header_location(html, url)
         if _aru_fact_present:
             _aru_location = _normalise(_aru_raw_location)
             return [
@@ -1814,8 +1814,8 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:  # noqa: ARG00
                     value=_aru_location,
                     normalized={"course_location": _aru_location},
                     confidence=0.99,
-                    method="location.aru_course_header",
-                    snippet=f"ARU course-header Location: {_aru_raw_location or '(empty)'}",
+                    method=_aru_method,
+                    snippet=_aru_quote,
                 )
             ]
         # Do not let the broad fallback promote nav or related-course facts.
