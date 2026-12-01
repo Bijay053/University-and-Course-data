@@ -21,9 +21,8 @@ def requested(prompt):
     )
 
 
-def scope(prompt, samples):
-    """Resolve positive course scope without treating preservation as expansion."""
-    normal = lambda s: " ".join(re.findall(r"\w+", s.casefold()))
+def split_preservation(prompt):
+    """Keep protected course references out of positive selectors."""
     preservation = re.compile(
         r"\b(?:keep|leave|preserve)\b(?:(?![.;]\s)[^;\n])*?\b"
         r"(?:unchanged|untouched|alone|as\s+is|as\s+they\s+are)\b"
@@ -33,6 +32,13 @@ def scope(prompt, samples):
     )
     protected_text = " ".join(m.group(0) for m in preservation.finditer(prompt))
     positive = preservation.sub(" ", prompt)
+    return positive, protected_text
+
+
+def scope(prompt, samples):
+    """Resolve positive course scope without treating preservation as expansion."""
+    normal = lambda s: " ".join(re.findall(r"\w+", s.casefold()))
+    positive, protected_text = split_preservation(prompt)
 
     def references(text):
         ids = {int(v) for v in re.findall(r"\b(?:row|record)\s*#?\s*(\d+)\b", text, re.I)}
@@ -108,21 +114,29 @@ async def check_course(row, home):
 
 async def run(service, thread_id, turn_id, run_id, ctx, prompt):
     online = ctx.get("_eligibilityKind") == "online"
-    label = "online-only" if online else "domestic-only"
+    non_course = ctx.get("_eligibilityKind") == "non_course"
+    label = "non-course information-page" if non_course else "online-only" if online else "domestic-only"
+    cache_key = "_nonCourseEligibilityChecks" if non_course else "_onlineEligibilityChecks" if online else "_eligibilityChecks"
     if online and ctx.get("job", {}).get("id") and re.search(r"\b(?:all|every)\s+(?:pending\s+)?courses?\b", prompt, re.I):
         ctx = {**await service.context(ctx["job"]["id"], provider_wide=True),
                "_eligibilityKind": "online"}
     rows = scope(prompt, ctx["samples"])
+    if non_course:
+        from app.services.assistant_non_course import selection
+        rows = selection(prompt, ctx["samples"])
     if online:
         from app.services.assistant_online_exclusion import selection
         rows = selection(prompt, ctx["samples"])
     if not rows:
         await service.save_research_reply(thread_id, turn_id, run_id, {
             "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
-            "content": ("No unambiguous pending-course selection was established. " if online else
+            "content": ("No matching pending entry was found for the supplied URL. "
+                        "Provide the exact official URL of an information page in this review. "
+                        "Nothing was removed or published." if non_course else
+                       ("No unambiguous pending-course selection was established. " if online else
                         "No pending course matched this request. ") + "Name the course or say "
                        f"'check all pending courses and exclude {label} courses'. "
-                       "No published courses were changed.",
+                       "No published courses were changed."),
             "actions": [], "sources": [],
         }, detail="No matching pending course; nothing changed.")
         return
@@ -160,8 +174,8 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
             ctx = {**ctx, "versions": snapshot["versions"]}
         cached = {}
         for message in thread.messages:
-            if not online or message.get("turnId") == turn_id:
-                cached.update(message.get("_onlineEligibilityChecks" if online else "_eligibilityChecks", {}))
+            if not (online or non_course) or message.get("turnId") == turn_id:
+                cached.update(message.get(cache_key, {}))
     results = {r["id"]: tuple(cached[str(r["id"])]["result"]) for r in rows
                if str(r["id"]) in cached and
                cached[str(r["id"])]["version"] == ctx["versions"][str(r["id"])]}
@@ -177,7 +191,12 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
             row = queue.get_nowait()
             token = _source_context.set((service, thread_id, turn_id, run_id))
             try:
-                if online:
+                if non_course:
+                    from app.services.assistant_non_course import check
+                    quote = await asyncio.wait_for(
+                        check(service, row, ctx["home"]), timeout=min(13, deadline - time.monotonic()))
+                    results[row["id"]] = (quote, "checked")
+                elif online:
                     from app.services.assistant_online_exclusion import check
                     results[row["id"]] = await asyncio.wait_for(
                         check(service, thread_id, turn_id, run_id, row, ctx["home"]),
@@ -203,7 +222,7 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
                 from copy import deepcopy
                 messages = deepcopy(owner.messages)
                 request = next(m for m in reversed(messages) if m["role"] == "user")
-                request.setdefault("_onlineEligibilityChecks" if online else "_eligibilityChecks", {})[str(row["id"])] = {
+                request.setdefault(cache_key, {})[str(row["id"])] = {
                     "version": ctx["versions"][str(row["id"])],
                     "result": results[row["id"]],
                 }
@@ -243,7 +262,8 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
     from app.routers.auth import _payload_for, _perm_keys
 
     online = ctx.get("_eligibilityKind") == "online"
-    label = "online-only" if online else "domestic-only"
+    non_course = ctx.get("_eligibilityKind") == "non_course"
+    label = "non-course information-page" if non_course else "online-only" if online else "domestic-only"
     async with service.AsyncSessionLocal() as db:
         thread = (await db.execute(select(ScrapeAssistantThread).where(
             ScrapeAssistantThread.id == thread_id,
@@ -265,6 +285,16 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
                 not instruction["execute"] or not request.get("autoRun")))
             allowed = allowed and bool(instruction) and (
                 confirmed or bool(request.get("autoRun")) and instruction["execute"])
+        elif non_course:
+            from app.services.assistant_non_course import requested as non_course_requested, selection
+            from app.services.assistant_pending_automation import enabled
+            from app.config import settings
+            needs_preview = not confirmed and (
+                not bool(request.get("autoRun")) or not enabled(settings, thread.actor_id))
+            selected_ids = {r["id"] for r in selection(request.get("content", ""), rows)}
+            allowed = (allowed and non_course_requested(request.get("content", ""))
+                       and selected_ids == {r["id"] for r in rows}
+                       and (confirmed or not needs_preview))
         else:
             needs_preview = False
             allowed = allowed and bool(request.get("autoRun")) and requested(request.get("content", ""))
@@ -336,7 +366,8 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
                              "reason": row.rejection_reason,
                              "reviewedAt": row.reviewed_at.isoformat() if row.reviewed_at else None})
                 row.status = "rejected"
-                row.rejection_reason = f"{'online_only' if online else 'domestic_only'}: {quote} Source: {candidate['url']}"
+                reason_code = "non_course_page" if non_course else "online_only" if online else "domestic_only"
+                row.rejection_reason = f"{reason_code}: {quote} Source: {candidate['url']}"
                 row.reviewed_at = service.now()
                 undo[-1]["excludedVersion"] = service.row_version(row)
                 undo[-1]["excludedReason"] = row.rejection_reason
@@ -356,7 +387,7 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
                 excluded.append(row.id)
                 message = "Excluded from pending approval: " + quote
                 sources.append({"url": candidate["url"], "title": candidate["name"],
-                                "excerpt" if online else "quote": quote})
+                                "excerpt" if online or non_course else "quote": quote})
             elif quote:
                 message = (f"Confirmed {label}; awaiting confirmation."
                            if confirmation else "Retained: permission changed or the record was edited/approved during checking.")
@@ -412,19 +443,19 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
             "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
             "content": summary, "sources": sources, "activity": service.public_activity(items[-40:]),
             "actions": [{
-                "id": uuid.uuid4().hex, "kind": "exclude_online" if online else "exclude_domestic",
+                "id": uuid.uuid4().hex, "kind": "exclude_non_course" if non_course else "exclude_online" if online else "exclude_domestic",
                 "jobId": thread.job_id,
                 "label": ("Update verified delivery and exclude online-only courses" if update_delivery
                           else f"Exclude confirmed {label} pending courses"),
                 "courseCount": operation_count if online else len(rows),
                 "fields": ["study_mode", "course_location"] if update_delivery else [],
                 "state": "proposed" if confirmation else (
-                    "needs_review" if online and any(state in {"unverified", "unavailable", "not checked"}
+                    "needs_review" if (online or non_course) and any(state in {"unverified", "unavailable", "not checked"}
                                                     for _, state in results.values()) else "completed"),
                 "resultSummary": summary, "courseResults": details,
                 "requiresConfirmation": confirmation, "_ctx": {
                     "university_id": ctx["university_id"], "versions": ctx["versions"],
-                    **({"_eligibilityKind": "online"} if online else {}),
+                    **({"_eligibilityKind": "non_course" if non_course else "online"} if online or non_course else {}),
                     "_providerWide": bool(ctx.get("_providerWide")),
                     "_updateDelivery": bool(update_delivery),
                 }, "_rows": rows, "_results": results, "_turnId": turn_id,

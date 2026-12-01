@@ -123,6 +123,9 @@ discovery:
     # Applicant events live inside the otherwise valid undergraduate namespace.
     # Block the exact section and its campus guides, not similarly named courses.
     - '/study/undergraduate/applicants(?:/|[?#]|$)'
+    # Official FAQ: no stand-alone foundation year; this is an information hub.
+    # Keep named degrees with foundation years and genuine Foundation Degrees.
+    - '/study/undergraduate/foundation-years/?(?:[?#]|$)'
     - '/study/open-day'
     - '/study/starting-at'
     - '/about'

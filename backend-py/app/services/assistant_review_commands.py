@@ -35,6 +35,12 @@ async def saved_ielts_status(service, thread_id, turn_id, run_id, ctx, prompt):
 
 
 async def handle_read_or_rule(service, thread_id, turn_id, run_id, ctx, prompt, messages):
+    from app.services.assistant_non_course import requested as non_course_requested
+    if non_course_requested(prompt):
+        from app.services.assistant_eligibility import run
+        await run(service, thread_id, turn_id, run_id,
+                  {**ctx, "_eligibilityKind": "non_course"}, prompt)
+        return True
     from app.services.assistant_delivery_review import handle_linked_delivery_question
     if await handle_linked_delivery_question(service, thread_id, turn_id, run_id, ctx, prompt):
         return True

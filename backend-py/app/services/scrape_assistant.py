@@ -338,6 +338,14 @@ async def investigate(thread_id: str, turn_id: str):
                 if await english_followup.handle(service, (thread_id, turn_id, run_id),
                                                  claimed_thread, requested, conversation_references):
                     return
+            from app.services.assistant_non_course import requested as non_course_requested
+            if non_course_requested(requested["content"]):
+                from app.services import assistant_eligibility
+                ctx = await context(claimed_thread.job_id)
+                ctx["_eligibilityKind"] = "non_course"
+                await assistant_eligibility.run(
+                    service, thread_id, turn_id, run_id, ctx, requested["content"])
+                return
             from app.services.assistant_online_exclusion import intent as online_exclusion_intent
             from app.services.assistant_delivery_review import linked_delivery_question, handle_linked_delivery_question
             if linked_delivery_question(requested["content"]):

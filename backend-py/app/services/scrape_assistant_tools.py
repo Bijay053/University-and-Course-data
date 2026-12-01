@@ -346,6 +346,7 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
             referral as aru_referral, SCHEMA as aru_english_schema,
         )
         aru_scope = aru_referral(html, url)
+        from app.services.assistant_non_course import evidence as non_course_evidence, SCHEMA as non_course_schema
         excerpts = evidence_excerpts(text, facts)
         if aru_scope:
             # Keep the original referral as its own contiguous excerpt; never
@@ -370,6 +371,8 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
             "_deliveryFactsVersion": 1,
             "_onlineExclusionSchema": online_exclusion_schema,
             "_onlineExclusion": online_exclusion_evidence(html, url),
+            "_nonCourseExclusionSchema": non_course_schema,
+            "_nonCourseExclusion": non_course_evidence(html, url),
             "_intakeFactsVersion": INTAKE_FACTS_VERSION,
             "_englishTablesSchema": SCHEMA, "_englishTables": profiles(str(evidence_root)),
             "_aruEnglishScopeVersion": aru_english_schema,
