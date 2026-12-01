@@ -2,11 +2,15 @@
 import math
 import re
 
+ALTERNATIVE_ENGLISH_FIELDS = frozenset({
+    *(test + "_" + skill for test in ("pte", "toefl")
+      for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")),
+})
 EXTRA_FIELDS = frozenset({
     "english_requirements", "academic_level", "academic_score", "other_requirement",
     "description", "course_name", "degree_level", "category", "course_website",
-})
-ALL_FIELDS = EXTRA_FIELDS | {
+}) | ALTERNATIVE_ENGLISH_FIELDS
+ALL_FIELDS = (EXTRA_FIELDS - ALTERNATIVE_ENGLISH_FIELDS) | {
     "international_fee", "duration", "course_location", "study_mode", "intake_months",
 }
 _SUBJECTS = (
@@ -18,6 +22,12 @@ _SUBJECTS = (
     (r"(?:available\s+)?intakes?", {"intake_months"}),
     (r"(?:academic|entry)\s+requirements?", {"academic_level", "academic_score", "other_requirement"}),
     (r"(?:english(?:\s+language)?\s+requir(?:ement|ment)s?(?:\s+scores?)?|ielts\s+(?:requirements?|scores?))", {"english_requirements"}),
+    (r"(?:pte(?:\s*(?:and|/|&)\s*|\s+)toefl|toefl(?:\s*(?:and|/|&)\s*|\s+)pte)"
+     r"(?:\s+(?:requirements?|scores?))?", ALTERNATIVE_ENGLISH_FIELDS),
+    (r"pte(?:\s+(?:requirements?|scores?))?",
+     {field for field in ALTERNATIVE_ENGLISH_FIELDS if field.startswith("pte_")}),
+    (r"toefl(?:\s+(?:requirements?|scores?))?",
+     {field for field in ALTERNATIVE_ENGLISH_FIELDS if field.startswith("toefl_")}),
     (r"(?:course\s+)?description", {"description"}),
     (r"(?:course\s+)?name", {"course_name"}),
     (r"(?:course\s+)?level\s+and\s+classification", {"degree_level", "category"}),
@@ -54,6 +64,20 @@ def location_missing(row):
 def parse(prompt):
     """Recognize complete short commands only; longer qualified requests keep their routes."""
     text = prompt.strip().rstrip(".!").strip()
+    # The IELTS numbers explain a suspected equivalency error. They are neither
+    # course names nor replacement scores, and do not authorize changing IELTS.
+    comparison = re.fullmatch(
+        r"(?:please\s+)?(?:how\s+(?:can|are|is)|why\s+(?:are|is))\s+(?:the\s+)?"
+        r"(?:pte(?:\s*(?:and|/|&)\s*|\s+)toefl|toefl(?:\s*(?:and|/|&)\s*|\s+)pte)"
+        r"(?:\s+(?:scores?|requirements?))?\s+(?:for|at)\s+ielts\s+"
+        r"([0-9](?:\.[05])?)\s+(?:and|&|versus|vs)\s+(?:ielts\s+)?"
+        r"([0-9](?:\.[05])?)\s+(?:the\s+)?same\s*[?,.!]?\s*"
+        r"(?:please\s+)?(?:fix|correct|repair)(?:\s+(?:this|it|them))?",
+        text, re.I,
+    )
+    if (comparison and all(0 <= float(v) <= 9 for v in comparison.groups())
+            and float(comparison[1]) != float(comparison[2])):
+        text = "Update PTE and TOEFL requirements for all courses in this review"
     # Recognize the whole informal instruction, not the word "English" as
     # an award selector. Full matching keeps names, URLs and exclusions out.
     if re.fullmatch(
@@ -168,6 +192,10 @@ def contextual_prompt(prompt, messages):
     # a qualified/read-only request that the strict parser did not recognize.
     if previous and previous["fields"] == {"english_requirements"}:
         return "Update English requirements for all courses in this review."
+    if previous and previous["fields"] and previous["fields"] <= ALTERNATIVE_ENGLISH_FIELDS:
+        tests = [test.upper() for test in ("pte", "toefl")
+                 if any(field.startswith(test + "_") for field in previous["fields"])]
+        return "Update " + " and ".join(tests) + " requirements for all courses in this review."
     return prompt
 
 

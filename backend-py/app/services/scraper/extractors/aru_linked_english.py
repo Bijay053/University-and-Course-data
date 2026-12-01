@@ -153,6 +153,61 @@ def policy_values(policy_text, level):
             match.group(0))
 
 
+def alternative_values(policy_text, level):
+    """Read complete alternative-test rules from the same explicit level block."""
+    policy = text(policy_text)
+    matched = policy_values(policy, level)
+    if not matched:
+        return {}
+    start = policy.index(matched[1])
+    block = re.split(
+        r"\b(?:Undergraduate courses|Postgraduate courses|For undergraduate degrees|"
+        r"Accepted qualifications and tests|If you require a Student visa|Most English tests)\b",
+        policy[start + len(matched[1]):], maxsplit=1, flags=re.I,
+    )[0]
+    if re.search(r"\b(?:except|unless|however|not|instead)\b", block, re.I):
+        return {}
+    prefix = matched[1]
+    found = {}
+    patterns = {
+        "toefl": (
+            r"\bTOEFL iBT\s+(\d{1,3})\s+overall with\s+(\d{1,2})\s+in\s+"
+            r"Writing and Listening,\s*(\d{1,2})\s+in Reading and\s+(\d{1,2})\s+in Speaking\b"
+        ),
+        "pte": (
+            r"\bPearson PTE\s+(?:Academic|\(Academic\))\s+(\d{1,2})\s+overall with\s+"
+            r"(\d{1,2})\s+in each of the four language skills\s*"
+            r"\(listening,\s*speaking,\s*reading and writing\)"
+        ),
+    }
+    for test, pattern in patterns.items():
+        matches = list(re.finditer(pattern, block, re.I))
+        # Repeated, truncated and contradictory rows cannot establish a rule.
+        if len(matches) != 1 or len(re.findall(
+                r"\b" + ("TOEFL" if test == "toefl" else r"(?:Pearson PTE|PTE Academic)") + r"\b",
+                block, re.I)) != 1:
+            continue
+        match = matches[0]
+        scores = list(map(int, match.groups()))
+        overall = scores[0]
+        if test == "pte":
+            if not all(10 <= score <= 90 for score in scores) or scores[1] > overall:
+                continue
+            values = {test + "_overall": overall, **{
+                test + "_" + skill: scores[1] for skill in ("listening", "reading", "writing", "speaking")}}
+        else:
+            if (not 0 <= overall <= 120 or not all(0 <= score <= 30 for score in scores[1:])
+                    or scores[1] * 2 + scores[2] + scores[3] > overall):
+                continue
+            values = {"toefl_overall": overall, "toefl_writing": scores[1],
+                      "toefl_listening": scores[1], "toefl_reading": scores[2],
+                      "toefl_speaking": scores[3]}
+        values[test + "_accepted"] = True
+        quote = prefix + block[:match.end()]
+        found.update({field: (value, quote) for field, value in values.items()})
+    return found
+
+
 def _name_key(value):
     value = re.sub(r"\s*-\s*ARU\s*$", "", value or "", flags=re.I)
     value = re.sub(r"\b(?:degree|course)\b", "", value, flags=re.I)
@@ -229,6 +284,10 @@ async def recover(html, url, payload, evidence, fetch):
     if not matched:
         return False
     values, quote = matched
+    alternatives = alternative_values(soup.get_text(" ", strip=True), scope["level"])
+    if any(re.search(r"\b(?:PTE|Pearson|TOEFL)\b.{0,100}\d", section, re.I)
+           for section in owned_sections(html, url)):
+        alternatives = {}
     # Equal values still need actual selected source evidence for verification.
     evidence[:] = [item for item in evidence if item.get("field_key") not in FIELDS]
     for field, value in values.items():
@@ -238,5 +297,12 @@ async def recover(html, url, payload, evidence, fetch):
                          "source_url": POLICY_URL, "snippet": quote})
     methods = dict(payload.get("extraction_method") or {})
     methods.update({field: "english.aru_linked_central:table" for field in FIELDS})
+    for field, (value, source_quote) in alternatives.items():
+        payload[field] = value
+        evidence[:] = [item for item in evidence if item.get("field_key") != field]
+        evidence.append({"field_key": field, "value": value, "confidence": 0.95,
+                         "method": "english.aru_linked_central:table",
+                         "source_url": POLICY_URL, "snippet": source_quote})
+        methods[field] = "english.aru_linked_central:table"
     payload["extraction_method"] = methods
     return True
