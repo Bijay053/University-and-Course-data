@@ -116,8 +116,17 @@ def parse(prompt):
     if not match:
         return None
     subject, names = match[2], match[3]
-    if names and re.search(r"\b(?:row|record)\s*#?\s*\d", names, re.I):
-        return None
+    if names and re.search(r"\b(?:row|record)\s*#?\s*[+-]?\s*\d", names, re.I):
+        # An explicit continuation must not fall back to award-name matching
+        # or silently expand to the entire review.
+        selector = r"(?:row|record)\s*#?\s*[1-9]\d*"
+        if not re.fullmatch(rf"{selector}(?:\s*(?:,|and|&)\s*{selector})*", names, re.I):
+            return None
+        row_ids = {int(n) for n in re.findall(r"\d+", names)}
+        if len(row_ids) > 500:
+            return None
+    else:
+        row_ids = None
     fee_filter = None
     missing = False
     fee = re.fullmatch(
@@ -138,12 +147,22 @@ def parse(prompt):
         return None
     if names and _REVIEW.fullmatch(names):
         names = None
-    scope = "named" if names else "unspecified" if fields == {"course_name"} else "review"
-    return dict(fields=fields, names=names, scope=scope, missing_only=missing, fee_filter=fee_filter)
+    scope = "rows" if row_ids else "named" if names else "unspecified" if fields == {"course_name"} else "review"
+    result = dict(fields=fields, names=names, scope=scope, missing_only=missing, fee_filter=fee_filter)
+    if row_ids:
+        result["row_ids"] = row_ids
+    return result
 
 
 def resolve(request, samples):
-    if request["scope"] == "review":
+    if request["scope"] == "rows":
+        rows = [row for row in samples if row["id"] in request["row_ids"]]
+        # A missing, foreign, removed or no-longer-pending row invalidates
+        # the whole selection; never execute only a coincidental subset.
+        result = ({"state": "resolved", "rows": rows}
+                  if {row["id"] for row in rows} == request["row_ids"]
+                  else {"state": "unresolved", "rows": []})
+    elif request["scope"] == "review":
         result = {"state": "resolved", "rows": list(samples)}
     elif request["scope"] == "unspecified":
         result = {"state": "resolved" if len(samples) == 1 else "choice" if samples else "unresolved",

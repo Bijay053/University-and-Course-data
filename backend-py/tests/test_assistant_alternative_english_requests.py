@@ -83,6 +83,59 @@ def test_verify_all_fields_still_uses_the_existing_english_umbrella():
     assert not ALL_FIELDS & ALTERNATIVE_ENGLISH_FIELDS
 
 
+@pytest.mark.parametrize("names", ["row 2", "record #2", "row 2 and row 2"])
+def test_explicit_row_scope_preserves_alternative_fields_and_excludes_settled_rows(names):
+    request = parse("Update PTE and TOEFL requirements for " + names)
+    assert request["fields"] == ALTERNATIVE_ENGLISH_FIELDS
+    assert request["scope"] == "rows"
+    assert resolve(request, ROWS) == {"state": "resolved", "rows": [ROWS[1]]}
+
+
+def test_continuation_can_target_237_rows_without_expanding_to_100_settled_rows():
+    rows = [{"id": i, "name": f"Course {i}", "url": f"https://example.edu/{i}"}
+            for i in range(1, 338)]
+    prompt = "Update PTE and TOEFL requirements for " + ", ".join(
+        f"row {i}" for i in range(101, 338))
+    request = parse(prompt)
+    assert resolve(request, rows) == {"state": "resolved", "rows": rows[100:]}
+    assert request["fields"] == ALTERNATIVE_ENGLISH_FIELDS
+    assert not request["missing_only"]
+
+
+def test_unknown_row_invalidates_entire_explicit_selection():
+    request = parse("Update PTE and TOEFL requirements for row 2 and row 999")
+    assert resolve(request, ROWS) == {"state": "unresolved", "rows": []}
+
+
+@pytest.mark.parametrize("selector", [
+    "row 2 and all courses", "row 2 except row 1", "row 2 and Nursing",
+    "row 0", "row -1", "row 2; all courses", "row 2 and row 999 set PTE to 60",
+])
+def test_row_selector_does_not_discard_constraints_or_accept_literal_assignments(selector):
+    assert parse("Update PTE and TOEFL requirements for " + selector) is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_rows_build_only_source_backed_selected_field_action(monkeypatch):
+    from app.services import scrape_assistant as service, assistant_source_cache
+    monkeypatch.setattr(assistant_source_cache, "cached_source",
+                        AsyncMock(return_value={"verified": True}))
+    ctx = {"samples": ROWS, "home": "https://example.edu", "name": "Example University",
+           "versions": {"1": "v1", "2": "v2"}, "config_version": "cfg"}
+    fake = SimpleNamespace(action_proposal=service.action_proposal, now=service.now,
+                           inspect_source=AsyncMock(), save_research_reply=AsyncMock(),
+                           context=AsyncMock(return_value=ctx))
+    prompt = "Update PTE and TOEFL requirements for row 2"
+    assert await route(fake, "t", "turn", "run", "review",
+                       {"content": prompt}, [{"role": "user", "content": prompt}])
+    action, = fake.save_research_reply.call_args.args[3]["actions"]
+    assert action["_ids"] == [2]
+    assert set(action["fields"]) == set(field_recheck_options(action)["forceFields"]) == ALTERNATIVE_ENGLISH_FIELDS
+    assert [row["id"] for row in action["courseScope"]] == [2]
+    assert not action["_officialIeltsRecheck"]
+    assert action["_evidenceUrls"] == [ROWS[1]["url"]]
+
+
 @pytest.mark.asyncio
 async def test_actual_assistant_route_builds_source_gated_existing_only_action(monkeypatch):
     from app.services import scrape_assistant as service, assistant_source_cache
