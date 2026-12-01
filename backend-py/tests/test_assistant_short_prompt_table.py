@@ -24,6 +24,13 @@ TABLE = [
     (f"Update available intakes for {NAME}.", {"intake_months"}, [1]),
     (f"Correct entry requirements for {NAME}.", {"academic_level", "academic_score", "other_requirement"}, [1]),
     (f"Update English requirements for {NAME}.", {"english_requirements"}, [1]),
+    ("there is error english requirment score review all and fix it",
+     {"english_requirements"}, [1, 2, 3]),
+    ("There are errors in English requirement scores, review all courses and fix them.",
+     {"english_requirements"}, [1, 2, 3]),
+    ("Fix English requirement scores for all courses.", {"english_requirements"}, [1, 2, 3]),
+    (f"Correct English language requirements for {NAME}.", {"english_requirements"}, [1]),
+    ("Update IELTS scores for all courses in this review.", {"english_requirements"}, [1, 2, 3]),
     (f"Update the description for {NAME}.", {"description"}, [1]),
     (f"Correct the course level and classification for {NAME}.", {"degree_level", "category"}, [1]),
     (f"Update the official course URL for {NAME}.", {"course_website"}, [1]),
@@ -127,6 +134,75 @@ def test_unnamed_course_name_is_safe_only_for_a_single_existing_course():
     "Correct fees for all courses; keep Nursing unchanged.",
 ])
 def test_complex_negative_document_literal_and_explicit_selectors_keep_existing_handlers(prompt):
+    assert parse(prompt) is None
+
+
+@pytest.mark.parametrize("reply", ["all courses", "All pending courses.", "every courseS in this review"])
+@pytest.mark.asyncio
+async def test_all_courses_answer_keeps_english_field_instead_of_discovering(monkeypatch, reply):
+    from app.services import scrape_assistant as service, assistant_source_cache
+    from app.services.assistant_short_requests import route, contextual_prompt
+    from app.services.assistant_pending_automation import prepare
+    prompt = "there is error english requirment score review all and fix it"
+    messages = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "Which course do you mean?",
+         "courseChoices": [{"title": "English degree course - BA (Hons)",
+                            "url": "https://example.edu/english"}], "courseRequest": prompt},
+        {"role": "user", "content": reply},
+    ]
+    monkeypatch.setattr(assistant_source_cache, "cached_source",
+                        AsyncMock(return_value={"verified": True}))
+    ctx = {"samples": ROWS, "home": "https://example.edu", "name": "Example University",
+           "versions": {str(row["id"]): "v" for row in ROWS}, "config_version": "config"}
+    fake = SimpleNamespace(action_proposal=service.action_proposal, now=service.now,
+                           inspect_source=AsyncMock(), save_research_reply=AsyncMock(),
+                           context=AsyncMock(return_value=ctx))
+    assert await route(fake, "thread", "turn", "run", "review",
+                       {"role": "user", "content": reply}, messages)
+    result = fake.save_research_reply.call_args.args[3]
+    action, = result["actions"]
+    assert action["kind"] == "fix_fields"
+    assert action["_ids"] == [1, 2, 3]
+    assert action["fields"] == ["english_requirements"]
+    assert field_recheck_options(action)["forceFields"] == ["english_requirements"]
+    assert action["_versions"] == ctx["versions"]
+    prepare(result, {"autoRun": True, "content": reply},
+            SimpleNamespace(scrape_assistant_auto_pending_user_ids="1"), 1)
+    assert action["automaticPending"]
+    assert not action["requiresConfirmation"]
+    from app.services.assistant_action_scope import action_forbidden
+    for kind in ("scan_catalogue", "recover_catalogue", "review_courses", "repair_catalogue"):
+        assert action_forbidden(contextual_prompt(reply, messages), kind)
+
+
+@pytest.mark.parametrize("prior", [
+    "Preview English requirements for all courses.",
+    "Do not update English requirements.",
+    "Update English requirements for Nursing; leave Engineering unchanged.",
+    "Update English requirements from https://example.edu/requirements.pdf",
+    "Find missing courses.",
+    "Thanks",
+])
+def test_all_course_followup_never_scans_past_another_topic_or_drops_qualifiers(prior):
+    from app.services.assistant_short_requests import contextual_prompt
+    messages = [
+        {"role": "user", "content": "Update English requirements."},
+        {"role": "user", "content": prior},
+        {"role": "assistant", "content": "Update English requirements for all courses."},
+        {"role": "user", "content": "all courses"},
+    ]
+    assert contextual_prompt("all courses", messages) == "all courses"
+
+
+@pytest.mark.parametrize("prompt", [
+    "there is error english requirment score review all and fix it but leave Nursing unchanged",
+    "there is error english requirment score review all and fix it https://example.edu/course",
+    "there is error english requirment score review all and fix it do not update",
+    "there is error english requirment score review all and fix it set IELTS to 6",
+    "Check English degree course - BA (Hons)",
+])
+def test_informal_english_repair_does_not_swallow_constraints_or_award_requests(prompt):
     assert parse(prompt) is None
 
 

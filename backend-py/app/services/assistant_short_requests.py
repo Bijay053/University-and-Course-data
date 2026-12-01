@@ -17,7 +17,7 @@ _SUBJECTS = (
     (r"(?:course\s+)?duration", {"duration"}),
     (r"(?:available\s+)?intakes?", {"intake_months"}),
     (r"(?:academic|entry)\s+requirements?", {"academic_level", "academic_score", "other_requirement"}),
-    (r"english\s+requirements?", {"english_requirements"}),
+    (r"(?:english(?:\s+language)?\s+requir(?:ement|ment)s?(?:\s+scores?)?|ielts\s+(?:requirements?|scores?))", {"english_requirements"}),
     (r"(?:course\s+)?description", {"description"}),
     (r"(?:course\s+)?name", {"course_name"}),
     (r"(?:course\s+)?level\s+and\s+classification", {"degree_level", "category"}),
@@ -54,6 +54,17 @@ def location_missing(row):
 def parse(prompt):
     """Recognize complete short commands only; longer qualified requests keep their routes."""
     text = prompt.strip().rstrip(".!").strip()
+    # Recognize the whole informal instruction, not the word "English" as
+    # an award selector. Full matching keeps names, URLs and exclusions out.
+    if re.fullmatch(
+        r"(?:please\s+)?there\s+(?:is|are)\s+(?:an?\s+)?(?:errors?|issues?)\s+"
+        r"(?:(?:in|with)\s+)?(?:the\s+)?english(?:\s+language)?\s+"
+        r"requir(?:ement|ment)s?(?:\s+scores?)?\s*[,;]?\s*"
+        r"(?:please\s+)?(?:review|check|verify)\s+all(?:\s+courses)?\s+"
+        r"and\s+(?:fix|correct|repair)(?:\s+(?:it|them))?",
+        text, re.I,
+    ):
+        text = "Update English requirements for all courses in this review"
     if re.search(r"https?://|[.\n;!?]|\b(?:preview|read.only|do not|don't|never)\b", text, re.I):
         return None
     text = re.sub(r"^please\s+", "", text, flags=re.I)
@@ -142,12 +153,31 @@ def fee_matches(row, selector):
     return absent if selector == "missing" else zero if selector == "zero" else absent or zero
 
 
+def contextual_prompt(prompt, messages):
+    """An explicit all-course answer retains only the immediate user's field request."""
+    if not re.fullmatch(
+        r"\s*(?:please\s+)?(?:all|every)\s+(?:existing\s+|pending\s+)?courses"
+        r"(?:\s+in\s+this\s+review)?[.!]?\s*", prompt, re.I,
+    ):
+        return prompt
+    users = [m.get("content", "") for m in messages if m.get("role") == "user"]
+    if users and users[-1] == prompt:
+        users.pop()
+    previous = parse(users[-1]) if users else None
+    # Do not scan past another topic, inherit assistant claims, or broaden
+    # a qualified/read-only request that the strict parser did not recognize.
+    if previous and previous["fields"] == {"english_requirements"}:
+        return "Update English requirements for all courses in this review."
+    return prompt
+
+
 async def route(service, thread_id, turn_id, run_id, job_id, requested, messages):
     """Run complete short commands before legacy cleanup/intake inference."""
+    prompt = contextual_prompt(requested["content"], messages)
     if (requested.get("_documentToken") or requested.get("_documentTokens")
-            or parse(requested["content"]) is None):
+            or parse(prompt) is None):
         return False
     from app.services.assistant_field_edits import handle_field_edit
     ctx = await service.context(job_id)
     return await handle_field_edit(service, thread_id, turn_id, run_id, ctx,
-                                   requested["content"], messages)
+                                   prompt, messages)
