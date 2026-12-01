@@ -321,6 +321,11 @@ async def investigate(thread_id: str, turn_id: str):
             # the same preview/acknowledgement contract, including legacy users.
             from app.services.live_scrape_diagnostics import handle as live_diagnostics
             from app.services import scrape_assistant as service
+            from app.services.assistant_pending_removal import requested as pending_removal_requested, handle as remove_pending
+            if pending_removal_requested(requested["content"]):
+                ctx = await context(claimed_thread.job_id)
+                if await remove_pending(service, thread_id, turn_id, run_id, ctx, requested["content"]):
+                    return
             if requested.get("_documentTokens"):
                 research_deadline.reschedule(asyncio.get_running_loop().time() + 1800)
                 from app.services.assistant_attachment_batch import review as review_attachments

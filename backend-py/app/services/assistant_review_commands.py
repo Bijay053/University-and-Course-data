@@ -35,6 +35,9 @@ async def saved_ielts_status(service, thread_id, turn_id, run_id, ctx, prompt):
 
 
 async def handle_read_or_rule(service, thread_id, turn_id, run_id, ctx, prompt, messages):
+    from app.services.assistant_pending_removal import handle as remove_pending
+    if await remove_pending(service, thread_id, turn_id, run_id, ctx, prompt):
+        return True
     from app.services.assistant_non_course import requested as non_course_requested
     if non_course_requested(prompt):
         from app.services.assistant_eligibility import run

@@ -1,4 +1,4 @@
-"""Information-page removal must act on proof, not permanently delete courses."""
+"""Owned information-page classification and pending-review removal safety."""
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -165,7 +165,7 @@ async def prepare(store, monkeypatch):
 async def test_short_prompt_executes_audited_undoable_exclusion_not_a_text_only_answer(store, monkeypatch, entrypoint):
     ctx = await prepare(store, monkeypatch)
     source = await inspect_source(URL, ctx["home"], raw_body=HTML.encode())
-    checked = AsyncMock(return_value=source)
+    checked = AsyncMock(side_effect=AssertionError("An explicit pending removal must not read the website"))
     monkeypatch.setattr(service, "inspect_source", checked)
     monkeypatch.setattr(service, "context", AsyncMock(return_value=ctx))
     from app.services.scraper.config import context as config_context
@@ -180,11 +180,11 @@ async def test_short_prompt_executes_audited_undoable_exclusion_not_a_text_only_
         await service.investigate("eligibility", "turn")
     else:
         await service._investigate("eligibility", "turn", "owner")
-    checked.assert_awaited_once_with(URL, ctx["home"])
+    checked.assert_not_awaited()
     async with store() as db:
         row = await db.get(ScrapedCourse, 1)
-        assert row.status == "rejected" and row.rejection_reason.startswith("non_course_page:")
-        assert QUOTE in row.rejection_reason and URL in row.rejection_reason
+        assert row.status == "rejected" and row.rejection_reason.startswith("staff_requested_pending_removal:")
+        assert URL in row.rejection_reason
         assert row.course_name == "Foundation Years" and row.international_fee == 9790
         assert service.row_version(await db.get(ScrapedCourse, 2)) == before
         assert len((await db.execute(select(ScrapedCourse))).scalars().all()) == 2
@@ -193,9 +193,9 @@ async def test_short_prompt_executes_audited_undoable_exclusion_not_a_text_only_
         thread = await db.get(ScrapeAssistantThread, "eligibility")
         assert thread.status == "ready"
         reply = thread.messages[-1]
-        assert "Excluded 1 confirmed non-course information-page" in reply["content"]
-        assert reply["sources"][0]["excerpt"] == QUOTE
-        assert reply["actions"][0]["kind"] == "exclude_non_course"
+        assert "Removed 1 pending entry" in reply["content"]
+        assert reply["sources"] == []
+        assert reply["actions"][0]["kind"] == "remove_pending"
         assert reply["actions"][1]["kind"] == "undo_exclusion"
         assert len(reply["actions"][0]["_undo"]) == 1
 
