@@ -203,16 +203,22 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         exact = urldefrag(supplied[0].rstrip(".,);"))[0]
         rows = [r for r in rows if urldefrag(r.get("url") or "")[0] == exact]
     requested_fields = evidence_edit_fields(prompt)
+    from app.services.assistant_short_requests import missing_location_requested, location_missing
+    missing_locations_only = (
+        requested_fields == {"course_location"} and missing_location_requested(prompt)
+    )
     if placeholder_rows is not None:
         rows = placeholder_rows
         requested_fields = {"course_location"}
     if short is None and placeholder_rows is None and not rows and requested_fields and _current_review_request(prompt):
-        rows = ctx["samples"]
+        rows = scope("Fix all courses. " + prompt, ctx["samples"])
     field = "location" if placeholder_rows is not None else evidence_edit_field(prompt, messages)
     if len(requested_fields) > 1:
         field = "multiple"
     if short is not None:
         # These are source-backed refreshes, not literal/single-row intake edits.
+        field = "multiple"
+    if missing_locations_only:
         field = "multiple"
     if not field:
         # On an existing course, an unrecognised field must not become an
@@ -234,6 +240,10 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         # Explicit row/name/URL/preservation scope is already resolved above.
         # "All courses missing fee" must not force a recheck of every filled fee.
         rows = [row for row in rows if fee_missing(row)]
+    if missing_locations_only:
+        # Select before probing sources or building the displayed/queued scope.
+        # An example URL plus "all missing locations" is not an all-row recheck.
+        rows = [row for row in rows if location_missing(row)]
     if not rows and field in {"intake", "intakes"}:
         # A recovery may have moved the course to another pending review.
         # Resolve it without creating yet another row; ambiguous matches stop.
@@ -258,6 +268,9 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             "No pending courses in the requested scope have a missing international fee. "
             "Existing fee values were left unchanged; no repair was queued."
             if missing_fees_only else
+            "No pending courses in the requested scope have a missing course location. "
+            "Existing locations were left unchanged; no repair was queued."
+            if missing_locations_only else
             "No matching pending location placeholders were found in this review. "
             "No course was fetched, created or changed."
             if placeholder_rows is not None else
@@ -291,8 +304,8 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             action.update(_versions=ctx["versions"], _configVersion=ctx["config_version"],
                           _evidenceUrls=sorted(verified_urls),
                           requiresConfirmation=placeholder_rows is not None or len(rows) > 10,
-                          _officialFieldRecheck=[] if missing_fees_only or (short and short["missing_only"]) else sorted(requested_fields),
-                          _missingOnlyFields=sorted(requested_fields) if missing_fees_only or (short and short["missing_only"]) else [],
+                          _officialFieldRecheck=[] if missing_fees_only or missing_locations_only or (short and short["missing_only"]) else sorted(requested_fields),
+                          _missingOnlyFields=sorted(requested_fields) if missing_fees_only or missing_locations_only or (short and short["missing_only"]) else [],
                           _officialIeltsRecheck=(
                               "ielts_overall" in selected_fields
                               and bool(re.match(

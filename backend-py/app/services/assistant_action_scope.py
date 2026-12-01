@@ -4,7 +4,7 @@ from urllib.parse import urldefrag
 
 IMPORTS = {"scan_catalogue", "recover_catalogue", "review_courses", "repair_catalogue"}
 REASON = "Not started: this request concerns existing course fields, not catalogue discovery or importing courses."
-FIELDS = r"\b(?:fees?|tuition|ielts|bands?|english|durations?|locations?|campus|intakes?|study\s+mode|delivery|entry\s+requirements?|course\s+(?:description|name|level|classification|url)|description|classification)\b"
+FIELDS = r"\b(?:fees?|tuition|ielts|bands?|english|durations?|locations?|campus(?:es)?|intakes?|study\s+mode|delivery|entry\s+requirements?|course\s+(?:description|name|level|classification|url)|description|classification)\b"
 
 
 def discovery_negated(prompt):
@@ -37,6 +37,9 @@ def catalogue_forbidden(prompt):
     prompt = re.sub(r"https?://\S+", "", prompt).replace("_", " ")
     if discovery_negated(prompt):
         return True
+    # "Missing course locations" names a field, not missing courses.
+    coverage_text = re.sub(
+        r"\bmissing\s+courses?\s+(?=(?:locations?|campus(?:es)?)\b)", "missing ", prompt, flags=re.I)
     # Positive coverage requests can mention fields as a second goal.
     positive_coverage = re.search(
         r"\b(?:discover|crawl|scrape|find|import|add|fetch)\s+"
@@ -45,7 +48,7 @@ def catalogue_forbidden(prompt):
         r"|\bmissing\s+(?:(?:eligible|international)\s+)?(?:courses?|programmes?|programs?|degrees?)\b"
         r"|\bcourses?\s+(?:are\s+)?not\s+(?:listed|shown|showing|found)\b"
         r"|\b(?:add|import|fetch)\s+(?:this\s+|new\s+|these\s+)?courses?\b",
-        prompt, re.I)
+        coverage_text, re.I)
     named_award = re.search(
         r"\b(?:add|import|fetch)\s+(?:the\s+)?"
         r"(?:bachelor|master|bsc|msc|ba|ma|llm|llb|certificate|diploma)\b",

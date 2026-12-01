@@ -12,6 +12,11 @@ def missing_payload(payload, row, fields, expand):
         group = expand([field]) or set()
         main = getattr(row, field, None)
         absent = main is None or main == "" or main == []
+        if field == "course_location":
+            from app.services.assistant_short_requests import location_missing
+            absent = location_missing({"location": main})
+            if not absent:
+                continue
         if field == "international_fee":
             from app.services.assistant_short_requests import fee_matches
             absent = fee_matches({"fee": main}, "missing_or_zero")

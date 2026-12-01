@@ -25,6 +25,30 @@ _SUBJECTS = (
     (r"(?:all\s+)?(?:details|course\s+information|outdated\s+information)", ALL_FIELDS),
 )
 _REVIEW = re.compile(r"(?:all\s+(?:existing\s+)?courses(?:\s+in\s+this\s+review)?|this\s+review)", re.I)
+_ABSENT = r"(?:missing|blank|empty|absent|unfilled)"
+_LOCATION = r"(?:(?:the|course)\s+)*(?:locations?|campus(?:es)?)"
+_MISSING_LOCATION = (
+    rf"(?:{_ABSENT}\s+{_LOCATION}|{_LOCATION}\s+"
+    rf"(?:(?:is|are|that|which)\s+)*{_ABSENT}|without\s+(?:a\s+)?{_LOCATION})"
+)
+
+
+def missing_location_requested(prompt):
+    """Missing is a positive field condition, never a URL/history keyword."""
+    text = re.sub(r"https?://\S+", " ", prompt, flags=re.I)
+    positive = " ".join(
+        re.split(r"\b(?:do not|don't|dont|never)\b", clause, maxsplit=1, flags=re.I)[0]
+        for clause in re.split(r"[.;!?\n]|\b(?:but|then|however)\b", text, flags=re.I)
+    )
+    return bool(re.search(rf"\b{_MISSING_LOCATION}\b", positive, re.I))
+
+
+def location_missing(row):
+    """Unknown sample keys and populated placeholders are not blank campuses."""
+    if "location" not in row:
+        return False
+    value = row["location"]
+    return value is None or value == [] or isinstance(value, str) and not value.strip()
 
 
 def parse(prompt):
@@ -64,7 +88,11 @@ def parse(prompt):
     fee = re.fullmatch(
         r"(?:all\s+)?(missing(?:\s+or\s+zero)?|zero)\s+"
         r"(?:(?:international|tuition|course)\s+)*fees?", subject, re.I)
-    if fee:
+    location = re.fullmatch(
+        rf"(?:(?:all|the)\s+)*(?:courses?\s+with\s+)?{_MISSING_LOCATION}", subject, re.I)
+    if location:
+        fields, missing = {"course_location"}, True
+    elif fee:
         missing = True
         fee_filter = {"missing": "missing", "zero": "zero", "missing or zero": "missing_or_zero"}[fee[1].casefold()]
         fields = {"international_fee"}
@@ -95,6 +123,8 @@ def resolve(request, samples):
         result = {**result, "rows": [
             row for row in result["rows"] if fee_matches(row, request["fee_filter"])
         ]}
+    if result["state"] == "resolved" and request["missing_only"] and request["fields"] == {"course_location"}:
+        result = {**result, "rows": [row for row in result["rows"] if location_missing(row)]}
     return result
 
 
