@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 
-SCHEMA = 3
+SCHEMA = 4
 POLICY_URL = "https://www.aru.ac.uk/international/entry-requirements"
 FIELDS = tuple("ielts_" + field for field in
                ("overall", "listening", "reading", "writing", "speaking"))
@@ -65,7 +65,11 @@ def _page(html, url):
         return None
     name = text(heading.get_text(" ", strip=True))
     # The legacy template prefixes the H1 with MA/BSc but suffixes the title.
-    subject = re.sub(r"\W+", "", _AWARD.sub("", name).casefold())
+    # Research Business pages prefix the H1 with "Business PhD -", while
+    # their own title contains the identical School name and research awards.
+    identity_name = re.sub(
+        r"^Business\s+PhD\s*[-–—]\s*(?=School\s+of\b)", "", name, flags=re.I)
+    subject = re.sub(r"\W+", "", _AWARD.sub("", identity_name).casefold())
     title_subject = re.sub(r"\W+", "", _AWARD.sub("", title).casefold())
     awards = lambda value: {re.sub(r"\s+", "", m.group(0)).casefold()
                             .replace("postgraduatediploma", "pgdip")
@@ -337,7 +341,10 @@ async def _policy(fetch):
 
 async def recover(html, url, payload, evidence, fetch):
     scope = referral(html, url)
-    if not scope or _EXCEPTION.search(str(payload.get("course_name") or "")):
+    if not scope:
+        from .aru_research_alternatives import recover as recover_research_alternatives
+        return await recover_research_alternatives(html, url, payload, evidence, fetch)
+    if _EXCEPTION.search(str(payload.get("course_name") or "")):
         return False
     if scope.get("legacyAdmissions"):
         from .aru_english_admissions import current_constraints
