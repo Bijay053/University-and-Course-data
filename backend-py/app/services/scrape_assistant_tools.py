@@ -343,15 +343,21 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
                 text = course_title + "\n" + text
         from app.services.assistant_online_exclusion import evidence as online_exclusion_evidence, SCHEMA as online_exclusion_schema
         from app.services.scraper.extractors.aru_linked_english import (
-            referral as aru_referral, SCHEMA as aru_english_schema,
+            referral as aru_referral, owned_sections as aru_sections, SCHEMA as aru_english_schema,
         )
         aru_scope = aru_referral(html, url)
         from app.services.assistant_non_course import evidence as non_course_evidence, SCHEMA as non_course_schema
         excerpts = evidence_excerpts(text, facts)
+        # Identity-checked embedded admissions are independent source blocks,
+        # not text concatenated with unrelated DOM or neighbouring options.
+        for section in aru_sections(html, url):
+            if not any(quote_in_source(section, {"text": item["text"]}) for item in excerpts):
+                excerpts.append({"id": f"q{len(excerpts)}", "text": section})
         if aru_scope:
             # Keep the original referral as its own contiguous excerpt; never
             # append it to text and manufacture a new document boundary.
-            if quote_in_source(aru_scope["quote"], {"text": text}):
+            if (quote_in_source(aru_scope["quote"], {"text": text}) or any(
+                    quote_in_source(aru_scope["quote"], {"text": item["text"]}) for item in excerpts)):
                 if not any(quote_in_source(aru_scope["quote"], {"text": item["text"]})
                            for item in excerpts):
                     excerpts.append({"id": f"q{len(excerpts)}", "text": aru_scope["quote"]})

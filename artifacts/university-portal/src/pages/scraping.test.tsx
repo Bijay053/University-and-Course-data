@@ -1780,6 +1780,23 @@ describe("Scraping repair reviewer", () => {
     })).toBe("No progress");
   });
 
+  it("keeps 161 unresolved IELTS checks partial even when numeric gap analysis is empty", () => {
+    expect(getFixResultHeading({
+      smart: false, total: 176, updated: 15, skipped: 0, errors: 0,
+      beforeIssues: [], afterIssues: [], afterAnalysisComplete: true,
+      requestedFields: ["ielts_overall"],
+      courseResults: [{ id: 1, ok: true, outcome: "no_progress" }],
+    })).toBe("Partially successful");
+  });
+
+  it("does not turn an unchanged English-evidence check into success after reload", () => {
+    expect(getFixResultHeading({
+      total: 1, updated: 0, skipped: 0, errors: 0,
+      afterIssues: [], afterAnalysisComplete: true, requestedFields: ["ielts_overall"],
+      courseResults: [{ id: 1, ok: true, outcome: "no_progress" }],
+    })).toBe("No progress");
+  });
+
   it("uses unchanged requested gaps instead of unrelated updates for the result heading", () => {
     const issue = {
       field: "international_fee",
@@ -2087,6 +2104,8 @@ describe("Scraping repair reviewer", () => {
     }, { timeout: 6000 });
     expect(within(dialog).getByText("Processed 51 of 51")).toBeTruthy();
     expect(within(dialog).getByText("Successful")).toBeTruthy();
+    expect(within(dialog).getByText("· 1 checked — unchanged")).toBeTruthy();
+    expect(within(dialog).queryByText(/1 skipped/)).toBeNull();
     const valueSummary = within(dialog).getByText("Requested values updated").parentElement;
     const sourceSummary = within(dialog).getByText("Sources refreshed — values unchanged").parentElement;
     expect(valueSummary?.textContent).toContain("IELTS, International Fee");

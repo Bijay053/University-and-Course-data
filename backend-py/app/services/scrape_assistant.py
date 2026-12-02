@@ -738,6 +738,7 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
     source_deadline = time.monotonic() + 30
     async def source_check(url, *, deadline=None):
         from app.services.assistant_official_sources import source_check_detail
+        from app.services.scraper.extractors.aru_linked_english import SCHEMA as ARU_ENGLISH_SCHEMA
         started = time.monotonic()
         identifier = uuid.uuid4().hex
         await record_activity(thread_id, turn_id, run_id, event(
@@ -759,7 +760,7 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
                     fresh=bool(re.search(r"\b(fresh|re-?scrape|re-?fetch)\b", prompt, re.I)),
                     **({"html_fee_links_schema": 1} if re.search(
                         r"fee|tuition", prompt, re.I) else {}),
-                    **({"html_english_scope_schema": 1} if re.search(
+                    **({"html_english_scope_schema": ARU_ENGLISH_SCHEMA} if re.search(
                         r"ielts|english|band|language", prompt, re.I) else {}),
                     **({"html_delivery_schema": 1} if re.search(
                         r"\b(?:online|on[- ]campus|study mode|delivery|blended|distance)\b",

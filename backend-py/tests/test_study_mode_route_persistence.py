@@ -150,6 +150,40 @@ async def persisted(operator, sc_id):
         return row, evidence
 
 
+@pytest.mark.parametrize("targets", [["ielts_overall"], ["english_requirements"]])
+async def test_english_only_fix_does_not_quarantine_or_skip_online_pending_course(
+    operator, monkeypatch, targets,
+):
+    sc_id = await seed(operator, "Online")
+    scores = {"ielts_overall": 6.5, **{
+        "ielts_" + skill: 5.5 for skill in ("listening", "reading", "writing", "speaking")}}
+    quote = "IELTS 6.5 overall with a minimum of 5.5 in each component."
+    evidence = [{**candidate(value, field), "method": "regex", "snippet": quote}
+                for field, value in scores.items()]
+    result = await fix(operator, monkeypatch, sc_id, {
+        **scores, "study_mode": "Online", "online_only": True,
+        "international_fee": 99999, "course_location": "Unrelated new campus",
+    }, evidence, targets)
+    row, saved_evidence = await persisted(operator, sc_id)
+    assert result["results"][0]["outcome"] == "updated"
+    assert all(getattr(row, field) == value for field, value in scores.items())
+    assert row.requirement_status["englishComponents"]["state"] == "verified"
+    assert row.status == "pending" and row.study_mode == "Online"
+    assert row.international_fee == 17000 and row.course_location == "Test City"
+    assert "unrelated_review_warning" in row.scrape_warnings
+    assert {e.field_key for e in saved_evidence} == set(scores)
+
+
+async def test_fee_fix_keeps_online_eligibility_quarantine(operator, monkeypatch):
+    sc_id = await seed(operator, "Online")
+    await fix(operator, monkeypatch, sc_id, {
+        "study_mode": "Online", "online_only": True, "international_fee": 99999,
+    }, [], ["international_fee"])
+    row, _ = await persisted(operator, sc_id)
+    assert row.status == "pending" and row.study_mode == "Online"
+    assert row.international_fee is None and row.course_location is None
+
+
 async def test_excel_import_keeps_course_and_valid_details(operator):
     workbook = Workbook()
     workbook.active.append(["Course Name", "Study Mode"])

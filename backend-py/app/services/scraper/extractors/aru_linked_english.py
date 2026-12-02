@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 
-SCHEMA = 2
+SCHEMA = 3
 POLICY_URL = "https://www.aru.ac.uk/international/entry-requirements"
 FIELDS = tuple("ielts_" + field for field in
                ("overall", "listening", "reading", "writing", "speaking"))
@@ -30,7 +30,8 @@ _EXCEPTION = re.compile(
 )
 _AWARD = re.compile(
     r"\b(?:BSc|BA|BEng|MEng|MArch|MRes|MPharm|LLB|MBA|MSc|MA|LLM|PGDip|PGCert|"
-    r"PhD|MPhil|DBA|MBChB|BOptom)\b", re.I,
+    r"PhD|MPhil|DBA|MBChB|BOptom|PG\s+Dip|PG\s+Cert|Postgraduate\s+Diploma|"
+    r"Postgraduate\s+Certificate)\b", re.I,
 )
 _REFERRAL = re.compile(
     r"English language requirements for (undergraduate|postgraduate) courses", re.I,
@@ -54,17 +55,36 @@ def _page(html, url):
         return None
     soup = BeautifulSoup(html or "", "html.parser")
     canonical = soup.find("link", rel="canonical", href=True)
-    if canonical and urljoin(url, canonical["href"]).rstrip("/") != url.split("#", 1)[0].rstrip("/"):
+    if canonical and urljoin(url, canonical["href"]).rstrip("/") != url.split("#", 1)[0].split("?", 1)[0].rstrip("/"):
         return None
-    for node in soup.select("nav, header nav, footer, aside, script, style, form"):
+    for node in soup.select("nav, header nav, footer, aside, style, form"):
         node.decompose()
     title = text(soup.title.get_text(" ", strip=True)) if soup.title else ""
     heading = soup.find("h1")
     if not heading or not _AWARD.search(title):
         return None
     name = text(heading.get_text(" ", strip=True))
-    if not name or re.sub(r"\W+", "", name.casefold()) not in re.sub(r"\W+", "", title.casefold()):
+    # The legacy template prefixes the H1 with MA/BSc but suffixes the title.
+    subject = re.sub(r"\W+", "", _AWARD.sub("", name).casefold())
+    title_subject = re.sub(r"\W+", "", _AWARD.sub("", title).casefold())
+    awards = lambda value: {re.sub(r"\s+", "", m.group(0)).casefold()
+                            .replace("postgraduatediploma", "pgdip")
+                            .replace("postgraduatecertificate", "pgcert")
+                            for m in _AWARD.finditer(value)}
+    if not subject or subject not in title_subject or (awards(name) and not awards(name) & awards(title)):
         return None
+    from .aru_english_admissions import fragments
+    admissions = fragments(soup, url)
+    for node in soup.select("script"):
+        node.decompose()
+    for fragment in admissions:
+        section = soup.new_tag("div", attrs={"class": "accordion__section"})
+        label = soup.new_tag("h2")
+        label.string = "Entry requirements"
+        content = soup.new_tag("div", attrs={"class": "accordion__content rte"})
+        content.append(BeautifulSoup(fragment, "html.parser"))
+        section.extend([label, content])
+        soup.append(section)
     return soup, title, name
 
 
@@ -85,9 +105,9 @@ def owned_sections(html, url):
             continue
         content = accordion.select_one(".accordion__content")
         if content:
-            for paragraph in content.find_all("p"):
+            for paragraph in content.find_all(["p", "li"]):
                 value = text(paragraph.get_text(" ", strip=True))
-                if re.match(r"If English is not your first language\b", value, re.I):
+                if re.match(r"(?:If English is not your first language\b|IELTS\b)", value, re.I):
                     sections.append(value)
     for anchor in soup.find_all("a", href=True):
         if (not anchor.find_parent("header")
@@ -119,8 +139,27 @@ def referral(html, url):
     if _EXCEPTION.search(title):
         return None
     sections = owned_sections(html, url)
-    if not sections or any(re.search(r"\bIELTS\b.{0,100}\d", section, re.I) for section in sections):
+    if not sections:
         return None
+    requirements = {}
+    from .english_test import _ielts
+    for section in sections:
+        if not re.search(r"\bIELTS\b.{0,100}\d", section, re.I):
+            continue
+        # An explicit course rule constrains the linked policy; it is never
+        # discarded just because a generic referral also appears.
+        values = _ielts(section)
+        overalls = {float(v) for v in re.findall(
+            r"\bIELTS\b(?:(?!\bIELTS\b).){0,100}?(?<![\d.])"
+            r"([4-9](?:\.[05])?)(?![\d.])", section, re.I)}
+        if not values.get("overall") or overalls != {values["overall"]}:
+            return None
+        for field, value in values.items():
+            if value is None:
+                continue
+            if field in requirements and requirements[field] != value:
+                return None
+            requirements[field] = value
     found = []
     for anchor in soup.find_all("a", href=True):
         match = _REFERRAL.fullmatch(text(anchor.get_text(" ", strip=True)))
@@ -135,7 +174,8 @@ def referral(html, url):
         if "meet our" not in quote.casefold() or "IELTS requirements" not in quote:
             continue
         found.append({"level": level, "url": POLICY_URL, "quote": quote,
-                      "title": title, "courseTitle": name})
+                      "title": title, "courseTitle": name, "requirements": requirements,
+                      "legacyAdmissions": bool(re.search(r"\bvar\s+configOptions\s*=", html))})
     unique = {(item["level"], item["quote"]): item for item in found}
     return next(iter(unique.values())) if len(unique) == 1 else None
 
@@ -224,8 +264,16 @@ def alternative_values(policy_text, level):
 
 def _name_key(value):
     value = re.sub(r"\s*-\s*ARU\s*$", "", value or "", flags=re.I)
+    awards = sorted({re.sub(r"\s+", "", match.group(0)).casefold()
+                     for match in _AWARD.finditer(value)})
+    value = _AWARD.sub("", value)
     value = re.sub(r"\b(?:degree|course)\b", "", value, flags=re.I)
-    return re.sub(r"[^a-z0-9]", "", value.casefold())
+    return re.sub(r"[^a-z0-9]", "", value.casefold()) + "|".join(awards)
+
+
+def _consistent(scope, values):
+    return all(values.get("ielts_" + field) == value
+               for field, value in scope.get("requirements", {}).items())
 
 
 def comparison(row, course, sources):
@@ -245,6 +293,7 @@ def comparison(row, course, sources):
             or not is_course_url(course.get("url", ""))
             or course["url"].rstrip("/") != str(row.get("url") or "").rstrip("/")
             or scope.get("url") != POLICY_URL
+            or scope.get("legacyAdmissions")
             or f"/study/{scope.get('level')}/" not in urlparse(course["url"]).path
             or _EXCEPTION.search(str(row.get("name") or ""))
             or _name_key(scope.get("title")) != _name_key(row.get("name"))
@@ -256,7 +305,7 @@ def comparison(row, course, sources):
                 or source.get("sourceType") != "html"):
             continue
         matched = policy_values(source.get("text"), scope.get("level"))
-        if matched and has_quote(matched[1], source):
+        if matched and _consistent(scope, matched[0]) and has_quote(matched[1], source):
             found.append((tuple(matched[0][field] for field in FIELDS), matched[1], POLICY_URL))
     return found
 
@@ -290,6 +339,15 @@ async def recover(html, url, payload, evidence, fetch):
     scope = referral(html, url)
     if not scope or _EXCEPTION.search(str(payload.get("course_name") or "")):
         return False
+    if scope.get("legacyAdmissions"):
+        from .aru_english_admissions import current_constraints
+        constraints = await current_constraints(html, url, fetch)
+        if not constraints:
+            return False
+        for field, value in constraints.items():
+            if field in scope["requirements"] and scope["requirements"][field] != value:
+                return False
+        scope["requirements"].update(constraints)
     raw = await _policy(fetch)
     soup = BeautifulSoup(raw, "html.parser")
     for node in soup.select("nav, header, footer, aside, script, style"):
@@ -298,6 +356,8 @@ async def recover(html, url, payload, evidence, fetch):
     if not matched:
         return False
     values, quote = matched
+    if not _consistent(scope, values):
+        return False
     alternatives = alternative_values(soup.get_text(" ", strip=True), scope["level"])
     if any(re.search(r"\b(?:PTE|Pearson|TOEFL)\b.{0,100}\d", section, re.I)
            for section in owned_sections(html, url)):

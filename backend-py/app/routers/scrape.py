@@ -2884,6 +2884,8 @@ async def re_extract_staged(
                 if is_online_only_for_staging(
                     row.course_name or "", raw_pass_payload, source_url=url,
                     partial=True,
+                ) and not (
+                    targeted_fields and targeted_fields <= _ENGLISH_REEXTRACT_FIELDS
                 ):
                     online_only_found = True
                     break

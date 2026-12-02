@@ -6,6 +6,7 @@ not turn a small relevance sample into an executable whole-review proposal.
 import asyncio
 import re
 import time
+from app.services.scraper.extractors.aru_linked_english import SCHEMA as ARU_ENGLISH_SCHEMA
 
 
 def requested(prompt):
@@ -80,7 +81,7 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
         # or change transports to get around an access refusal.
         return await cached_source(
             service, thread_id, turn_id, run_id, url, ctx["home"],
-            inspect_source, 12, html_english_scope_schema=1,
+            inspect_source, 12, html_english_scope_schema=ARU_ENGLISH_SCHEMA,
             fresh=bool(re.search(r"\b(?:fresh|re-?fetch)\b", prompt, re.I)),
         )
 

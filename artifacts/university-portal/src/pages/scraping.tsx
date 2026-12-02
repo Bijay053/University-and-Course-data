@@ -772,6 +772,10 @@ export function annualFeeEquivalentForDisplay(
   return years >= 1 ? Math.round(fee / years) : null;
 }
 
+function requiresEnglishVerification(fields: string[] = []): boolean {
+  return fields.some((field) => field === "english_requirements" || /^(?:ielts|pte|toefl)_/.test(field));
+}
+
 export function getFixResultHeading(result: {
   smart?: boolean;
   courseResults?: BulkFixJob["results"];
@@ -785,6 +789,12 @@ export function getFixResultHeading(result: {
   requestedFields?: string[];
   valueUpdatedFields?: string[];
 }): string {
+  // An empty missing-value analysis cannot establish official verification.
+  // In particular, populated IELTS numbers can still lack selected source proof.
+  if (!result.smart && requiresEnglishVerification(result.requestedFields)
+      && result.courseResults?.some((row) => row.outcome === "no_progress")) {
+    return result.updated > 0 ? "Partially successful" : result.errors > 0 ? "Failed" : "No progress";
+  }
   if (result.smart) {
     if (result.courseResults?.some((row) => UNVERIFIED_FIX_REASONS.has(row.reason_code ?? ""))) return "Resolution not verified";
     if (!result.afterAnalysisComplete) return "Resolution not verified";
@@ -3182,7 +3192,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       alreadyResolved: job.alreadyResolved,
       total: job.total,
       updated: job.completed,
-      skipped: job.smart ? (job.skipped ?? 0) : job.noProgress,
+      skipped: job.skipped ?? 0,
       errors: job.failed,
       noProgressResults: job.results
         .filter((result) => result.outcome === "no_progress")
@@ -5206,7 +5216,10 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               <div className="bg-muted/50 rounded-lg p-3 flex items-center justify-between text-sm">
                 <div className="flex items-center gap-3">
                   <span className="font-medium">Processed {fixResults.smart ? fixResults.total : fixResults.total - fixResults.errors} of {fixResults.total}</span>
-                  {fixResults.skipped > 0 && <span className="text-muted-foreground">· {fixResults.skipped} skipped</span>}
+                  {fixResults.skipped > 0 && <span className="text-muted-foreground">· {fixResults.skipped} not attempted</span>}
+                  {!fixResults.smart && fixResults.noProgressResults.length > 0 && (
+                    <span className="text-amber-700">· {fixResults.noProgressResults.length} checked — {requiresEnglishVerification(fixResults.requestedFields) ? "unresolved" : "unchanged"}</span>
+                  )}
                   {fixResults.errors > 0 && <span className="text-red-600">· {fixResults.errors} failed</span>}
                 </div>
                 <span className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${
@@ -5221,6 +5234,10 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   {getFixResultHeading(fixResults)}
                 </span>
               </div>
+
+              {!fixResults.smart && (
+                <FixFieldCounts results={fixResults.courseResults ?? []} requested={fixResults.requestedFields} />
+              )}
 
               {getFixResultHeading(fixResults) === "No progress" && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
@@ -5245,7 +5262,9 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               )}
               {!fixResults.smart && fixResults.noProgressResults.length > 0 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">No progress</p>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+                    Checked — {requiresEnglishVerification(fixResults.requestedFields) ? "unresolved" : "unchanged"}
+                  </p>
                   <div className="mt-2 space-y-1 text-sm text-amber-800">
                     {fixResults.noProgressResults.map((result) => (
                       <p key={result.id}>
