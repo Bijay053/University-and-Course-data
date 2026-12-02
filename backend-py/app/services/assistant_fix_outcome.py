@@ -1,6 +1,22 @@
 """A finished queue job is not proof of a repaired course."""
 
-FIX_OUTCOME_VERSION = 5
+FIX_OUTCOME_VERSION = 6
+
+
+def _ielts_scope(action):
+    fields = set(action.get("fields") or [])
+    allowed = {"ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"}
+    return bool(fields) and fields <= allowed
+
+
+def _already_clear_candidates(action, job):
+    expected = set(action.get("_ids") or [])
+    results = job.get("results") or []
+    if (not _ielts_scope(action) or not expected or job.get("total") != len(expected)
+            or len(results) != len(expected) or {r.get("id") for r in results} != expected):
+        return set()
+    return {r["id"] for r in results if r.get("outcome") == "already_resolved"
+            and r.get("ok") is True and not r.get("made_progress")}
 
 
 def _ielts_evidence_candidates(action, job):
@@ -28,7 +44,7 @@ async def verified_ielts_ids(db, action, job, university_id):
     from app.models import ScrapedCourse
     from app.services.scraper.requirement_status import effective_requirement_status
 
-    eligible = _ielts_evidence_candidates(action, job)
+    eligible = _ielts_evidence_candidates(action, job) | _already_clear_candidates(action, job)
     if not eligible:
         return set()
     rows = (await db.execute(select(ScrapedCourse).where(
@@ -46,7 +62,8 @@ def fix_outcome(action, job, verified_ids=()):
     results = job.get("results") or []
     expected = set(action.get("_ids") or [])
     requested_fields = set(action.get("fields") or [])
-    verified_ids = set(verified_ids) & _ielts_evidence_candidates(action, job)
+    verified_ids = set(verified_ids) & (
+        _ielts_evidence_candidates(action, job) | _already_clear_candidates(action, job))
     complete = (
         bool(expected) and job.get("total") == len(expected)
         and len(results) == len(expected)
@@ -61,8 +78,11 @@ def fix_outcome(action, job, verified_ids=()):
                    and bool(r.get("made_progress"))
                    and r.get("ok") is not False
                    }
+    if _ielts_scope(action):
+        repaired_ids &= verified_ids
     repaired = len(repaired_ids)
     clear = sum(r.get("outcome") == "already_resolved" and not r.get("made_progress")
+                and (not _ielts_scope(action) or r.get("id") in verified_ids)
                 and r.get("ok") is not False for r in results)
     failed = sum(r.get("ok") is False or r.get("outcome") == "failed" for r in results)
     verified = sum(r.get("id") in verified_ids and r.get("id") not in repaired_ids
@@ -116,9 +136,14 @@ def fix_outcome(action, job, verified_ids=()):
     public = [{
         "id": r.get("id"),
         "url": scope.get(r.get("id"), {}).get("url") or r.get("url") or "",
-        "status": "verified" if r.get("id") in verified_ids else r.get("outcome") or "unverified",
+        "status": ("verified" if r.get("id") in verified_ids else "unverified"
+                   if _ielts_scope(action) and r.get("outcome") == "already_resolved"
+                   else r.get("outcome") or "unverified"),
         "message": ("Requested IELTS requirements are verified against course-specific evidence."
-                    if r.get("id") in verified_ids else str(r.get("reason") or r.get("error") or r.get("outcome")
+                    if r.get("id") in verified_ids else
+                    "Populated IELTS scores do not establish verified requirements. Official evidence remains unresolved."
+                    if _ielts_scope(action) and r.get("outcome") == "already_resolved" else
+                    str(r.get("reason") or r.get("error") or r.get("outcome")
                        or "No verified field result was recorded.")[:700]),
     } for r in results]
     return ("completed" if successful else "needs_review"), summary, public

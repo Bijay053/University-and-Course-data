@@ -63,6 +63,10 @@ def location_missing(row):
 
 def parse(prompt):
     """Recognize complete short commands only; longer qualified requests keep their routes."""
+    from app.services.assistant_unverified_english import request
+    unverified = request(prompt)
+    if unverified:
+        return unverified
     text = prompt.strip().rstrip(".!").strip()
     # The IELTS numbers explain a suspected equivalency error. They are neither
     # course names nor replacement scores, and do not authorize changing IELTS.
@@ -179,6 +183,9 @@ def resolve(request, samples):
         ]}
     if result["state"] == "resolved" and request["missing_only"] and request["fields"] == {"course_location"}:
         result = {**result, "rows": [row for row in result["rows"] if location_missing(row)]}
+    if result["state"] == "resolved" and request.get("unverified_english_only"):
+        result = {**result, "rows": [row for row in result["rows"]
+                                    if row.get("englishVerification") != "verified"]}
     return result
 
 

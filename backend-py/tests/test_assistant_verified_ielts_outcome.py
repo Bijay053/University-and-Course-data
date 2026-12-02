@@ -97,3 +97,33 @@ async def test_no_live_verification_query_for_a_job_without_source_progress():
         r["made_progress"] = False
     assert await verified_ielts_ids(db, plan(), job, 114) == set()
     assert not db.calls
+
+
+def already_clear():
+    return {"total": 3, "results": [
+        {"id": i, "ok": True, "outcome": "already_resolved", "made_progress": False,
+         "reason": "No unresolved issues remain in the selected scope."}
+        for i in (1, 2, 3)]}
+
+
+def test_populated_scores_without_verification_are_not_already_clear():
+    state, text, rows = fix_outcome(plan(), already_clear())
+    assert state == "needs_review"
+    assert "0 already clear" in text
+    assert "3 without verified progress" in text
+    assert all(r["status"] == "unverified" and "evidence remains unresolved" in r["message"] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_already_clear_requires_actual_persisted_verification():
+    from unittest.mock import patch
+    db = Database([SimpleNamespace(id=1), SimpleNamespace(id=2), SimpleNamespace(id=3)])
+    with patch("app.services.scraper.requirement_status.effective_requirement_status",
+               side_effect=lambda row: {"englishComponents": {"state":
+                   "verified" if row.id == 1 else "unverified"}}):
+        verified = await verified_ielts_ids(db, plan(), already_clear(), 93)
+    assert verified == {1}
+    state, text, rows = fix_outcome(plan(), already_clear(), verified)
+    assert state == "needs_review"
+    assert "1 already clear" in text and "2 without verified progress" in text
+    assert rows[0]["status"] == "verified"

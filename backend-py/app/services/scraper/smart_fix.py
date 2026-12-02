@@ -106,11 +106,16 @@ async def include_requested_ielts_bands(analysis, requested, db, course_id):
         return analysis
     fields = ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
     missing = [field for field in fields if getattr(row, field, None) is None]
-    if not missing:
+    unverified = False
+    if hasattr(row, "requirement_status"):
+        from app.services.scraper.requirement_status import effective_requirement_status
+        unverified = effective_requirement_status(row)["englishComponents"]["state"] != "verified"
+    if not missing and not unverified:
         return analysis
     return {**analysis, "issues": [
         *(issue for issue in analysis["issues"] if issue.get("field") != "ielts_overall"),
         {"field": "ielts_overall", "missing": 1, "missing_fields": missing,
+         "verification_required": unverified,
          "label": "IELTS overall and individual bands"},
     ]}
 

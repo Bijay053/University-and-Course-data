@@ -1,0 +1,92 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.services.assistant_short_requests import parse, resolve, route
+from app.services.assistant_field_edits import existing_ielts_recheck, field_recheck_options
+
+EXACT = (
+    "Engineering and the Built Environment MPhil, PhD why this english score is still wrong "
+    "check it and fix it. Check all unverify english score and verify it"
+)
+ROWS = [
+    {"id": 1, "name": "Engineering and the Built Environment MPhil, PhD",
+     "url": "https://www.aru.ac.uk/study/postgraduate/built-environment",
+     "englishVerification": "unverified", "ielts": 6.5},
+    {"id": 2, "name": "Accounting MSc",
+     "url": "https://www.aru.ac.uk/study/postgraduate/accounting",
+     "englishVerification": "verified", "ielts": 6.5},
+    {"id": 3, "name": "Biology MPhil, PhD",
+     "url": "https://www.aru.ac.uk/study/postgraduate/biology",
+     "englishVerification": "missing", "ielts": 6.5},
+]
+
+
+@pytest.mark.parametrize("prompt", [
+    EXACT,
+    "Check all unverified English scores and verify them.",
+    "Verify unverified IELTS scores in this review",
+    "Fix all unverified English requirement scores",
+])
+def test_unverified_review_scope_is_not_limited_to_the_named_example(prompt):
+    request = parse(prompt)
+    assert request["fields"] == {"ielts_overall"}
+    assert request["unverified_english_only"]
+    assert [r["id"] for r in resolve(request, ROWS)["rows"]] == [1, 3]
+
+
+@pytest.mark.parametrize("prompt", [
+    "Check all unverified English scores except Nursing",
+    "Check all unverified English scores but do not change anything",
+    "Check all unverified English scores for row 1",
+    "Check all unverified English scores for Accounting MSc",
+    "Remove all courses. Check all unverified English scores",
+    "Do not fix Engineering. Check all unverified English scores",
+])
+def test_qualified_commands_do_not_expand_into_a_review_wide_write(prompt):
+    assert parse(prompt) is None
+
+
+@pytest.mark.asyncio
+async def test_actual_field_route_forces_only_ielts_for_unverified_rows(monkeypatch):
+    from app.services import scrape_assistant as service, assistant_source_cache
+    from app.services.assistant_action_scope import action_forbidden
+    cached = AsyncMock(return_value={"verified": True})
+    monkeypatch.setattr(assistant_source_cache, "cached_source", cached)
+    saved = AsyncMock()
+    ctx = {"samples": ROWS, "home": "https://www.aru.ac.uk", "name": "ARU",
+           "versions": {str(r["id"]): "version" for r in ROWS}, "config_version": "config"}
+    fake = SimpleNamespace(action_proposal=service.action_proposal, now=service.now,
+                           inspect_source=AsyncMock(), save_research_reply=saved,
+                           context=AsyncMock(return_value=ctx))
+    assert await route(fake, "thread", "turn", "run", "review",
+                       {"content": EXACT}, [])
+    action = saved.call_args.args[3]["actions"][0]
+    assert action["_ids"] == [1, 3]
+    assert action["fields"] == ["ielts_overall"]
+    # IELTS uses the existing non-smart five-score re-extraction mode, not
+    # the forceFields contract for independent scalar fields.
+    assert field_recheck_options(action) == {}
+    assert existing_ielts_recheck(action)
+    from app.routers.scrape import StartBulkFixBody
+    body = StartBulkFixBody(ids=action["_ids"], universityId=93,
+                            targetFields=action["fields"], smart=False,
+                            **field_recheck_options(action))
+    assert body.ids == [1, 3] and body.force_fields == [] and body.smart is False
+    assert len(action["courseScope"]) == 2
+    assert all(action_forbidden(EXACT, kind) for kind in
+               ("scan_catalogue", "recover_catalogue", "review_courses"))
+
+
+@pytest.mark.asyncio
+async def test_all_verified_is_noop_without_fetching(monkeypatch):
+    from app.services import scrape_assistant as service
+    ctx = {"samples": [ROWS[1]], "home": "https://www.aru.ac.uk", "name": "ARU"}
+    fake = SimpleNamespace(now=service.now, save_research_reply=AsyncMock(),
+                           context=AsyncMock(return_value=ctx))
+    assert await route(fake, "t", "turn", "run", "review",
+                       {"content": "Check all unverified English scores"}, [])
+    reply = fake.save_research_reply.call_args.args[3]
+    assert reply["actions"] == []
+    assert "No pending courses" in reply["content"]

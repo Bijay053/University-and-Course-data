@@ -271,6 +271,9 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             "No pending courses in the requested scope have a missing course location. "
             "Existing locations were left unchanged; no repair was queued."
             if missing_locations_only else
+            "No pending courses in this review have unverified IELTS requirements. "
+            "No repair was queued and existing scores were left unchanged."
+            if short and short.get("unverified_english_only") else
             "No matching pending location placeholders were found in this review. "
             "No course was fetched, created or changed."
             if placeholder_rows is not None else
@@ -308,12 +311,7 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                           _missingOnlyFields=sorted(requested_fields) if missing_fees_only or missing_locations_only or (short and short["missing_only"]) else [],
                           _officialIeltsRecheck=(
                               "ielts_overall" in selected_fields
-                              and bool(re.match(
-                                  r"\s*(?:please\s+)?(?:(?:correct|(?:recheck|check)\s+and\s+(?:correct|fix))"
-                                  r"\s+(?:the\s+)?(?:all\s+(?:(?:four|five)\s+)?)?"
-                                  r"(?:incorrect\s+|wrong\s+)?"
-                                  r"|(?:fix|repair)\s+(?:the\s+)?(?:incorrect|wrong)\s+)ielts\b",
-                                  prompt, re.I))),
+                              and not (short and short["missing_only"])),
                           courseScope=[{"id": r["id"], "name": r["name"],
                                         "url": r.get("url")} for r in rows])
             await service.save_research_reply(thread_id, turn_id, run_id, {

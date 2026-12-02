@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 
-SCHEMA = 1
+SCHEMA = 2
 POLICY_URL = "https://www.aru.ac.uk/international/entry-requirements"
 FIELDS = tuple("ielts_" + field for field in
                ("overall", "listening", "reading", "writing", "speaking"))
@@ -63,7 +63,7 @@ def _page(html, url):
     if not heading or not _AWARD.search(title):
         return None
     name = text(heading.get_text(" ", strip=True))
-    if not name or name.casefold() not in title.casefold():
+    if not name or re.sub(r"\W+", "", name.casefold()) not in re.sub(r"\W+", "", title.casefold()):
         return None
     return soup, title, name
 
@@ -75,6 +75,20 @@ def owned_sections(html, url):
         return []
     soup, _, _ = page
     sections = []
+    # Research pages publish their own English rule inside the labelled
+    # admissions accordion, without a separate English-language heading.
+    # Do not scan the whole page: related awards and foundation alternatives
+    # can publish different requirements.
+    for accordion in soup.select(".accordion__section"):
+        heading = accordion.find(["h2", "h3", "h4", "h5", "button"])
+        if not heading or text(heading.get_text(" ", strip=True)).casefold() != "entry requirements":
+            continue
+        content = accordion.select_one(".accordion__content")
+        if content:
+            for paragraph in content.find_all("p"):
+                value = text(paragraph.get_text(" ", strip=True))
+                if re.match(r"If English is not your first language\b", value, re.I):
+                    sections.append(value)
     for anchor in soup.find_all("a", href=True):
         if (not anchor.find_parent("header")
                 and _REFERRAL.fullmatch(text(anchor.get_text(" ", strip=True)))):
