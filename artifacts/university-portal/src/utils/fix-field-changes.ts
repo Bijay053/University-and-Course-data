@@ -5,6 +5,8 @@ export type FixFieldResult = {
   target_fields?: string[];
   updated_fields?: string[] | null;
   refreshed_evidence_fields?: string[] | null;
+  all_updated_fields?: string[] | null;
+  all_refreshed_evidence_fields?: string[] | null;
 };
 
 const metadata = new Set([
@@ -43,11 +45,23 @@ export function fixFieldChanges(
     const scope = requested.length ? requested : row.target_fields ?? [];
     const relevant = (fields?: string[] | null) =>
       (fields ?? []).some((field) => !metadata.has(field) && matches(field, scope));
-    if (relevant(row.updated_fields)) counts.valueUpdated++;
+    const updated = row.all_updated_fields === undefined ? row.updated_fields : row.all_updated_fields;
+    const refreshed = row.all_refreshed_evidence_fields === undefined
+      ? row.refreshed_evidence_fields : row.all_refreshed_evidence_fields;
+    if (relevant(updated)) counts.valueUpdated++;
     else {
       counts.valueUnchanged++;
-      if (relevant(row.refreshed_evidence_fields)) counts.evidenceRefreshedOnly++;
+      if (relevant(refreshed)) counts.evidenceRefreshedOnly++;
     }
   }
   return counts;
+}
+
+/** Legacy issue counters may say no_progress even after requested values changed. */
+export function unchangedFixResults<T extends FixFieldResult>(
+  results: T[], requested: string[] = [],
+): T[] {
+  return results.filter((row) => row.outcome === "no_progress"
+    && row.ok !== false && row.attempted !== false
+    && fixFieldChanges([row], requested).valueUpdated === 0);
 }

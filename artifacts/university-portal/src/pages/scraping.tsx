@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState, useRef, useCallback, useMemo } from "rea
 import { PublishedFeeVariants, feeVariantAuthority, type FeeVariantCarrier } from "@/components/published-fee-variants";
 import { shouldLoadForBackgroundJob } from "@/utils/scraping-poll-guard";
 import { mergeReextractFieldResults } from "@/utils/reextract-field-aggregation";
-import { fixFieldChanges } from "@/utils/fix-field-changes";
+import { fixFieldChanges, unchangedFixResults } from "@/utils/fix-field-changes";
 import { FixFieldCounts } from "@/components/fix-field-counts";
 import { IntakeFeeSchedules, type IntakeFeeScheduleSnapshot } from "@/components/intake-fee-schedules";
 import { groupLegacyCampusRows, legacyCampusGroupName, legacyCampusReviewFees } from "@/utils/legacy-campus-groups";
@@ -643,6 +643,8 @@ interface BulkFixJob {
     recovery_reason_code?: string;
     updated_fields?: string[];
     refreshed_evidence_fields?: string[];
+    all_updated_fields?: string[];
+    all_refreshed_evidence_fields?: string[];
     extraction_passes?: number;
     ai_provider?: string;
     reason?: string;
@@ -793,6 +795,11 @@ export function getFixResultHeading(result: {
   // In particular, populated IELTS numbers can still lack selected source proof.
   if (!result.smart && requiresEnglishVerification(result.requestedFields)
       && result.courseResults?.some((row) => row.outcome === "no_progress")) {
+    const corrected = fixFieldChanges(result.courseResults, result.requestedFields).valueUpdated;
+    if (corrected > 0) {
+      return result.errors > 0 || unchangedFixResults(result.courseResults, result.requestedFields).length > 0
+        ? "Partially successful" : "Field values corrected";
+    }
     return result.updated > 0 ? "Partially successful" : result.errors > 0 ? "Failed" : "No progress";
   }
   if (result.smart) {
@@ -3194,8 +3201,8 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       updated: job.completed,
       skipped: job.skipped ?? 0,
       errors: job.failed,
-      noProgressResults: job.results
-        .filter((result) => result.outcome === "no_progress")
+      noProgressResults: unchangedFixResults(job.results, job.targetFields?.length
+        ? job.targetFields : beforeIssues.map((issue) => issue.field))
         .map((result) => ({
           id: result.id,
           courseName: result.course_name,
@@ -4263,7 +4270,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   <span>{bulkFixJob.queued} queued</span>
                   <span>{bulkFixJob.running} running</span>
                   <FixFieldCounts results={bulkFixJob.results} requested={bulkFixJob.targetFields} />
-                  <span>{bulkFixJob.completed} {bulkFixJob.smart ? "with detected issues resolved" : "completed"}</span>
+                  <span>{bulkFixJob.completed} {bulkFixJob.smart ? "with detected issues resolved" : "reported complete by issue checks"}</span>
                   {bulkFixJob.smart && <span>{bulkFixJob.notAttempted ?? 0} not attempted · {bulkFixJob.skipped ?? 0} skipped · {bulkFixJob.alreadyResolved ?? 0} already resolved</span>}
                   <span className="text-red-700">{bulkFixJob.failed} failed</span>
                 </div>

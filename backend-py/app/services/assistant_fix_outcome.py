@@ -1,6 +1,6 @@
 """A finished queue job is not proof of a repaired course."""
 
-FIX_OUTCOME_VERSION = 6
+FIX_OUTCOME_VERSION = 7
 
 
 def _ielts_scope(action):
@@ -89,11 +89,14 @@ def fix_outcome(action, job, verified_ids=()):
                    and r.get("outcome") != "already_resolved" and r.get("ok") is True
                    for r in results)
     unresolved = len(results) - repaired - clear - failed - verified
-    changed = (
-        field_change_counts(
-            [r for r in results if r.get("id") in expected], requested_fields
-        )["valueUpdated"] if requested_fields else 0
-    )
+    changed_ids = {
+        r.get("id") for r in results if r.get("id") in expected and requested_fields
+        and field_change_counts([r], requested_fields)["valueUpdated"] > 0
+    }
+    changed = len(changed_ids)
+    unchanged = field_change_counts(
+        [r for r in results if r.get("id") in expected], requested_fields
+    )["valueUnchanged"] if requested_fields else 0
     prefix = f"{len(results)}/{len(expected)} selected course results recorded: "
     if verified:
         summary = prefix + f"{verified} courses with requested IELTS evidence verified"
@@ -113,9 +116,9 @@ def fix_outcome(action, job, verified_ids=()):
             summary += f", {repaired} repairs verified"
         if clear:
             summary += f", {clear} already clear"
-        if unresolved:
-            summary += f", {unresolved} awaiting issue-resolution review"
-        summary += f", {failed} failed. No courses were approved or published."
+        summary += f", {unchanged} attempted with requested values unchanged, {failed} failed. "
+        summary += "Value corrections do not establish complete issue resolution or source verification. "
+        summary += "No courses were approved or published."
     else:
         summary = (
             prefix + f"{repaired} repairs verified, {clear} already clear, "
@@ -136,7 +139,8 @@ def fix_outcome(action, job, verified_ids=()):
     public = [{
         "id": r.get("id"),
         "url": scope.get(r.get("id"), {}).get("url") or r.get("url") or "",
-        "status": ("verified" if r.get("id") in verified_ids else "unverified"
+        "status": ("verified" if r.get("id") in verified_ids else "values_corrected"
+                   if r.get("id") in changed_ids else "unverified"
                    if _ielts_scope(action) and r.get("outcome") == "already_resolved"
                    else r.get("outcome") or "unverified"),
         "message": ("Requested IELTS requirements are verified against course-specific evidence."

@@ -27,6 +27,32 @@ import {
   visibleScrapeStatus,
 } from "./scraping";
 
+describe("saved English corrections in legacy no-progress jobs", () => {
+  const corrected = {
+    id: 1, ok: true, attempted: true, outcome: "no_progress" as const,
+    reason_code: "requested_values_updated", updated_fields: ["pte_overall", "toefl_overall"],
+  };
+  it("reports partial progress instead of no progress when requested PTE/TOEFL values were saved", () => {
+    expect(getFixResultHeading({
+      total: 337, updated: 0, skipped: 0, errors: 0,
+      requestedFields: ["pte_overall", "toefl_overall"],
+      courseResults: [corrected, { id: 2, ok: true, outcome: "no_progress" }],
+    })).toBe("Partially successful");
+  });
+  it("labels corrections without claiming full verification when every row changed", () => {
+    expect(getFixResultHeading({
+      total: 1, updated: 0, skipped: 0, errors: 0,
+      requestedFields: ["pte_overall"], courseResults: [corrected],
+    })).toBe("Field values corrected");
+  });
+  it("keeps unverified IELTS and unrelated corrections from being labelled successful", () => {
+    expect(getFixResultHeading({
+      total: 1, updated: 0, skipped: 0, errors: 0,
+      requestedFields: ["ielts_overall"], courseResults: [corrected],
+    })).toBe("No progress");
+  });
+});
+
 describe("annualFeeEquivalentForDisplay", () => {
   it("does not display an unknown fee period as yearly", () => {
     const review = initialReview();
@@ -2167,6 +2193,42 @@ describe("Scraping repair reviewer", () => {
       cleanup();
       vi.useRealTimers();
     }
+  });
+
+  it("reopens saved English corrections without counting them as unchanged or replaying repairs", async () => {
+    const review = initialReview();
+    localStorage.setItem("activeBulkFixJob", "saved-english");
+    const writes: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method && init.method !== "GET") writes.push(url);
+      if (url === "/api/import/history") return jsonResponse([]);
+      if (url.startsWith("/api/courses?")) return jsonResponse({ total: 0 });
+      if (url.endsWith("/course-quality")) return jsonResponse({ courses: [] });
+      if (url === "/api/scrape/staged/repair-job?view=summary") return jsonResponse(review.courses);
+      if (url.startsWith("/api/scrape/staged/fix-jobs?")) return jsonResponse(null);
+      if (url === "/api/scrape/staged/analyze") return jsonResponse({ total: 2, issues: [] });
+      if (url === "/api/scrape/staged/fix-jobs/saved-english") return jsonResponse({
+        jobId: "saved-english", sourceJobId: "repair-job", targetFields: ["pte_overall", "toefl_overall"],
+        status: "completed", total: 2, queued: 0, running: 0, completed: 0,
+        noProgress: 2, failed: 0, processed: 2, skipped: 0, errorMessage: null,
+        results: [
+          { id: 1, ok: true, attempted: true, outcome: "no_progress",
+            updated_fields: ["pte_overall"], reason_code: "requested_values_updated" },
+          { id: 2, ok: true, attempted: true, outcome: "no_progress",
+            updated_fields: [], reason: "Official verification remains unresolved" },
+        ],
+      });
+      return jsonResponse({});
+    }));
+    render(<ScrapingForTest initialReviewState={review} />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "View Fix results" }));
+    const dialog = await screen.findByRole("dialog", { name: "Fix Results" });
+    expect(within(dialog).getByText("Partially successful")).toBeTruthy();
+    expect(within(dialog).getByText("· 1 checked — unresolved")).toBeTruthy();
+    expect(within(dialog).getByText("1 courses with field values corrected")).toBeTruthy();
+    expect(within(dialog).queryByText("· 2 checked — unresolved")).toBeNull();
+    expect(writes.every((url) => url === "/api/scrape/staged/analyze")).toBe(true);
   });
 
   it("restores a completed background Fix with errors and opens its detailed results", async () => {

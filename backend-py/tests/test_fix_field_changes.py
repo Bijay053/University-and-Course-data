@@ -95,9 +95,11 @@ def test_overall_alias_can_report_verified_band_repair_without_replaying_it():
     action = {"_ids": [1], "fields": ["ielts_overall"]}
     result = {"id": 1, "ok": True, "outcome": "completed", "made_progress": True,
               "reason_code": "issues_resolved", "resolved_fields": ["ielts_writing"],
-              "updated_fields": [], "all_updated_fields": ["ielts_writing"]}
+              "updated_fields": [], "all_updated_fields": ["ielts_writing"],
+              "all_refreshed_evidence_fields": ["ielts_writing"]}
     job = {"total": 1, "targetFields": ["ielts_overall"], "results": [result]}
-    state, summary, _ = fix_outcome(action, job)
+    assert fix_outcome(action, job)[0] == "needs_review"
+    state, summary, _ = fix_outcome(action, job, verified_ids={1})
     assert state == "completed"
     assert "1 repairs verified" in summary and "saved on 1 courses" in summary
     action["fields"] = []
@@ -113,7 +115,7 @@ def test_existing_score_correction_reports_saved_values_without_inventing_issue_
         "total": 1, "targetFields": ["ielts_overall"], "results": [result]})
     assert state == "needs_review"
     assert "1 course with requested field values corrected" in summary
-    assert "0 failed" in summary and "awaiting issue-resolution review" in summary
+    assert "0 failed" in summary and "do not establish complete issue resolution" in summary
     assert "repairs verified" not in summary
     assert "without verified progress" not in summary
     assert "Finishing the job did not verify a correction" not in summary
