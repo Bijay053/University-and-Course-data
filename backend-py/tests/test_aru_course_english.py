@@ -126,8 +126,11 @@ async def test_a_higher_current_course_rule_cannot_fall_through_to_standard_poli
     fetch = AsyncMock(side_effect=lambda u: html if u == url else
                       POLICY if u == aru.POLICY_URL else "<p>IELTS 7.0 overall</p>")
     result = await recover_course_alternatives_only(url, name, aru.FIELDS, fetch=fetch)
-    assert result["reason_code"] == "correction_requires_review"
-    assert result["payload"] == {} and result["evidence"] == []
+    # The course's own higher overall is corrected; the standard policy's
+    # 5.5 components are never borrowed for it.
+    assert set(result["payload"]) == {"ielts_overall", "extraction_method"}
+    assert result["payload"]["ielts_overall"] == 7.0
+    assert [e["field_key"] for e in result["evidence"]] == ["ielts_overall"]
 
 
 @pytest.mark.asyncio
@@ -214,3 +217,86 @@ async def test_english_requirements_row_request_uses_course_reader_and_leaves_ot
     assert await recover_course_alternatives_only(
         legacy_url, "Illustration", {"duolingo_overall", "international_fee", "ielts_overall"},
         fetch=fetch) is None
+
+
+@pytest.mark.parametrize("quote,bands", [
+    ("at least IELTS 7.0 (Academic level with no individual score being lower than 6.5) or equivalent", 6.5),
+    ("at least IELTS 6 (Academic level- with no individual score being lower than 5.5) or equivalent", 5.5),
+    ("IELTS 6.5 or equivalent, with nothing lower than 5.5 in any of the four elements", 5.5),
+])
+def test_named_band_floors_apply_to_all_four_components(quote, bands):
+    parsed = scores(quote)
+    assert parsed["ielts_overall"] in (6.0, 6.5, 7.0)
+    assert all(parsed["ielts_" + s] == bands for s in ("listening", "reading", "writing", "speaking"))
+    assert scores("IELTS 6.0 with no individual score lower than 6.5") is None
+
+
+def _tabbed(core, foundation, guids=(GUID,)):
+    inputs = "".join(f'<div class="entry-requirements_astra-data"><input type="hidden" value="{g}"></div>'
+                     for g in guids)
+    block = ('<div class="utopian-accordion-section"><span class="utopian-accordion--button-title">'
+             'Standard entry requirements</span><div>{}</div></div>')
+    old = f'<div class="entry-requirements_astra-data"><input type="hidden" value="{GUID}"></div>'
+    html = page()
+    start = html.index('<section id="entry_requirements"')
+    end = html.index("</section>", start) + len("</section>")
+    section = ('<section id="entry_requirements"><h2>Entry requirements</h2>'
+               '<button class="utopian-tabs-container__tab--btn-main-award" role="tab" '
+               'aria-selected="true" aria-controls="core">PG Dip</button>'
+               '<button class="utopian-tabs-container__tab--btn-foundation" role="tab" '
+               'aria-selected="true" aria-controls="fy">With foundation year</button>'
+               f'<div id="core" role="tabpanel">{block.format(inputs + core)}</div>'
+               f'<div id="fy" role="tabpanel">{block.format(foundation)}</div></section>')
+    assert old in html[start:end]
+    return html[:start] + section + html[end:]
+
+
+@pytest.mark.asyncio
+async def test_empty_widget_uses_main_award_inline_statement_not_foundation_year():
+    html = _tabbed("<ul><li>at least IELTS 7.0 (Academic level with no individual score being lower than 6.5)</li></ul>",
+                   "<ul><li>at least IELTS 5.5 (Academic level)</li></ul>")
+    fetch = AsyncMock(side_effect=lambda u: POLICY if u == aru.POLICY_URL else "  ")
+    result = await recover(html, URL, NAME, fetch)
+    assert result["payload"]["ielts_overall"] == 7.0
+    assert all(result["payload"]["ielts_" + s] == 6.5 for s in ("listening", "reading", "writing", "speaking"))
+
+
+@pytest.mark.asyncio
+async def test_overall_only_course_statement_is_partial_and_only_when_allowed():
+    html = _tabbed("", "<ul><li>at least IELTS 5.5 (Academic level)</li></ul>",
+                   guids=(GUID, "b0079973-3f9c-4de0-a7e6-6200cf265de3"))
+    fetch = AsyncMock(side_effect=lambda u: POLICY if u == aru.POLICY_URL else
+                      ("<ul><li>at least IELTS 7.5 (Academic level)</li></ul>" if u.endswith(GUID) else "\r\n"))
+    assert await recover(html, URL, NAME, fetch) is None
+    result = await recover(html, URL, NAME, fetch, allow_partial=True)
+    assert result["partial"] and result["payload"] == {
+        "ielts_overall": 7.5, "extraction_method": {"ielts_overall": "english.aru_course_entry_panel"}}
+
+
+@pytest.mark.asyncio
+async def test_award_tabs_nested_inside_standard_block_use_only_main_award_panel():
+    html = page()
+    start = html.index('<section id="entry_requirements"')
+    end = html.index("</section>", start) + len("</section>")
+    widget = f'<div class="entry-requirements_astra-data"><input type="hidden" value="{GUID}"></div>'
+    section = ('<section id="entry_requirements"><h2>Entry requirements</h2>'
+               '<div class="utopian-accordion-section"><span class="utopian-accordion--button-title">'
+               'Standard entry requirements</span><div class="utopian-tabs-container">'
+               '<button class="utopian-tabs-container__tab--btn-main-award" role="tab" '
+               'aria-selected="true" aria-controls="core">MSc</button>'
+               '<button class="utopian-tabs-container__tab--btn-extra1" role="tab" '
+               'aria-selected="true" aria-controls="extra1">PGCert</button>'
+               f'<div id="core" role="tabpanel">{widget}<ul><li>at least IELTS 7 (Academic level) '
+               'or equivalent such as an OET Score B</li></ul></div>'
+               '<div id="extra1" role="tabpanel"><ul><li>at least IELTS 6.0 (Academic level)</li></ul>'
+               '</div></div></div></section>')
+    html = html[:start] + section + html[end:]
+    fetch = AsyncMock(side_effect=lambda u: POLICY if u == aru.POLICY_URL else "")
+    assert await recover(html, URL, NAME, fetch) is None
+    result = await recover(html, URL, NAME, fetch, allow_partial=True)
+    assert result["payload"]["ielts_overall"] == 7.0 and result["partial"]
+
+
+def test_score_before_ielts_is_the_overall_only():
+    assert scores("you should meet the minimum English language requirements (6.5 score in IELTS or equivalent).") == {"ielts_overall": 6.5}
+    assert scores("6.5 score in IELTS 7.0 overall") is None or scores("6.5 score in IELTS 7.0 overall") == {"ielts_overall": 7.0}

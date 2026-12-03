@@ -51,7 +51,14 @@ async def recover_course_alternatives_only(url, name, fields, *, fetch=None):
         modern = bool(requested & set(aru.FIELDS)) and "utopian-course-container-id" in html
         if modern:
             from .aru_course_english import recover
-            recovered = await recover(html, url, name, checked_fetch)
+            recovered = await recover(html, url, name, checked_fetch, allow_partial=True)
+            if recovered and recovered.get("partial"):
+                if "ielts_overall" not in requested:
+                    recovered = None
+                else:
+                    # Only the overall is published for this course; correct it
+                    # and leave the unpublished components and equivalents alone.
+                    requested = {"ielts_overall"}
             if not recovered:
                 return {"url": url,
                         "error": "Official sources did not establish a complete course-specific English profile.",

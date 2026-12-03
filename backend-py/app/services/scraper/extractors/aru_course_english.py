@@ -59,8 +59,8 @@ def course_page(html, url):
     return soup, title, heading
 
 
-def entry_source(html, url):
-    """The main award's own widget, never a placement or related-course widget."""
+def _owner(html, url):
+    """The main award's own entry panel, never a placement or related-course panel."""
     if not course_page(html, url) or urlsplit(url).query:
         return None
     soup = BeautifulSoup(html, "html.parser")
@@ -81,19 +81,60 @@ def entry_source(html, url):
         panels = section.find_all(id=tabs[0].get("aria-controls"))
         if len(panels) != 1 or panels[0].get("role") != "tabpanel":
             return None
-        owner = panels[0]
-    else:
-        if section.select('[role="tabpanel"]'):
-            return None
-        owner = section
-    inputs = owner.select(".entry-requirements_astra-data > input")
-    if len(inputs) != 1 or not _GUID.fullmatch(inputs[0].get("value", "")):
+        return panels[0]
+    if section.select('[role="tabpanel"]'):
         return None
-    block = inputs[0].find_parent(class_="utopian-accordion-section")
+    return section
+
+
+def _standard_block(node):
+    block = node.find_parent(class_="utopian-accordion-section")
     label = block.select_one(".utopian-accordion--button-title") if block else None
     if not label or aru.text(label.get_text()).casefold() != "standard entry requirements":
         return None
-    return "https://www.aru.ac.uk/api/utopiancourse/entryrequirements?optionId=" + inputs[0]["value"]
+    return block
+
+
+def entry_sources(html, url):
+    """Every widget endpoint of the main award (one per campus option)."""
+    owner = _owner(html, url)
+    if owner is None:
+        return []
+    inputs = owner.select(".entry-requirements_astra-data > input")
+    if not inputs or len(inputs) > 4:
+        return []
+    found = []
+    for item in inputs:
+        if not _GUID.fullmatch(item.get("value", "")) or not _standard_block(item):
+            return []
+        endpoint = "https://www.aru.ac.uk/api/utopiancourse/entryrequirements?optionId=" + item["value"]
+        if endpoint not in found:
+            found.append(endpoint)
+    return found
+
+
+def inline_standard_claims(html, url):
+    """Server-rendered IELTS statements inside the main award's standard panel."""
+    owner = _owner(html, url)
+    if owner is None:
+        return []
+    claims = []
+    # ARU nests award tab panels inside the Standard accordion, and older
+    # layouts nest the accordion inside the panel; accept either, but only
+    # statements inside the main award's own panel and Standard block.
+    for para in owner.find_all(["p", "li"]):
+        if para.find(["p", "li"]) or not _standard_block(para):
+            continue
+        quote = aru.text(para.get_text(" ", strip=True))
+        if re.search(r"\bIELTS\b", quote, re.I) and quote not in claims:
+            claims.append(quote)
+    return claims
+
+
+def entry_source(html, url):
+    """The main award's own widget, never a placement or related-course widget."""
+    sources = entry_sources(html, url)
+    return sources[0] if len(sources) == 1 else None
 
 
 def scores(quote):
@@ -103,12 +144,27 @@ def scores(quote):
     text = re.sub(r"(?<=\d)\.\s+([05])\b", r".\1", aru.text(quote))
     if not re.search(r"\bIELTS\b", text, re.I):
         return {}
+    # "(6.5 score in IELTS or equivalent)" places the single overall first.
+    text = re.sub(r"(?<![\d.])([4-9](?:\.[05])?)\s+(?:overall\s+)?score\s+in\s+(IELTS)\b(?!\s*[\d(])",
+                  r"\2 \1", text, count=1, flags=re.I)
     text = re.split(r"\bIELTS\b", text, maxsplit=1, flags=re.I)[1]
     if re.search(r"\bIELTS\b.{0,100}\d", text, re.I):
         return None
     if re.search(r"\b(?:except|unless|either|combination|combine|remaining|two sittings)\b", text, re.I):
         return None
     found = _ielts("IELTS " + text) or {}
+    floor = re.search(
+        r"\b(?:no\s+(?:individual\s+)?(?:score|element|component|band|skill)s?\s+(?:being\s+)?"
+        r"(?:lower|less)\s+than|no\s+(?:individual\s+)?(?:score|element|component|band|skill)s?\s+below|"
+        r"nothing\s+(?:lower|less)\s+than)\s+([4-9](?:\.[05])?)(?![\d.])", text, re.I)
+    if floor and found.get("overall") is not None:
+        value = float(floor[1])
+        if value > found["overall"]:
+            return None
+        for skill in ("listening", "reading", "writing", "speaking"):
+            if found.get(skill) is not None and found[skill] != value:
+                return None
+            found[skill] = value
     grouped = re.compile(
         rf"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])\s+in\s+(?:the\s+)?"
         rf"({_SKILL}(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*){_SKILL})*)"
@@ -144,7 +200,7 @@ def _referral(html, url):
     return matches[0] if len(matches) == 1 else None
 
 
-async def recover(html, url, name, fetch):
+async def recover(html, url, name, fetch, *, allow_partial=False):
     """Return only fully supported IELTS fields and their original quotations."""
     page = course_page(html, url)
     awards = lambda value: {re.sub(r"\s+", "", m.group()).casefold()
@@ -154,10 +210,10 @@ async def recover(html, url, name, fetch):
     if (not page or _subject(name) not in {_subject(page[2]), _subject(page[1])}
             or not awards(name) <= awards(page[1] + " " + page[2])):
         return None
-    source = entry_source(html, url)
+    sources = entry_sources(html, url)
     claims = []
     section = page[0].select_one("#utopian-course-container-id #entry_requirements")
-    if section is not None and section.select(".entry-requirements_astra-data") and not source:
+    if section is not None and section.select(".entry-requirements_astra-data") and not sources:
         return None
     if section is not None:
         for block in section.select(".utopian-accordion-section"):
@@ -165,17 +221,21 @@ async def recover(html, url, name, fetch):
             if label and aru.text(label.get_text()).casefold() == "english language requirements":
                 claims.extend((aru.text(p.get_text(" ", strip=True)), url)
                               for p in block.find_all(["p", "li"]))
-    if source:
-        fragment = await fetch(source)
-        if not fragment or not fragment.strip():
-            return None
-        soup = BeautifulSoup(fragment or "", "html.parser")
-        for node in soup.select("nav, header, footer, aside, script, style, form"):
-            node.decompose()
-        for para in soup.find_all(["p", "li"]):
-            quote = aru.text(para.get_text(" ", strip=True))
-            if re.search(r"\bIELTS\b", quote, re.I):
-                claims.append((quote, source))
+    if sources:
+        # Each campus option has its own widget; an empty widget means the
+        # statement is already rendered inside the main award's own panel.
+        for source in sources:
+            fragment = await fetch(source)
+            if not fragment or not fragment.strip():
+                continue
+            soup = BeautifulSoup(fragment, "html.parser")
+            for node in soup.select("nav, header, footer, aside, script, style, form"):
+                node.decompose()
+            for para in soup.find_all(["p", "li"]):
+                quote = aru.text(para.get_text(" ", strip=True))
+                if re.search(r"\bIELTS\b", quote, re.I):
+                    claims.append((quote, source))
+        claims.extend((quote, url) for quote in inline_standard_claims(html, url))
     elif "utopian-course-container-id" not in html:
         claims.extend((quote, url) for quote in aru.owned_sections(html, url))
     values, proof = {}, {}
@@ -232,6 +292,15 @@ async def recover(html, url, name, fetch):
                                     "method": "english.aru_linked_central:table",
                                     "source_url": aru.POLICY_URL, "snippet": match[1]}
     if not set(aru.FIELDS) <= values.keys():
+        own = proof.get("ielts_overall")
+        if (allow_partial and values.get("ielts_overall") is not None and own
+                and own["method"] == "english.aru_course_entry_panel"
+                and not any(values.get(f) is not None for f in aru.FIELDS if f != "ielts_overall")):
+            # The course publishes only an overall score: correct the overall
+            # from its own panel and leave the unpublished components alone.
+            return {"payload": {"ielts_overall": values["ielts_overall"],
+                                "extraction_method": {"ielts_overall": own["method"]}},
+                    "evidence": [own], "partial": True}
         return None
     if not any(re.search(r"\b(?:PTE|Pearson|TOEFL)\b.{0,100}\d", quote, re.I)
                for quote, _ in claims):
