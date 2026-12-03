@@ -135,3 +135,24 @@ async def test_informal_route_queues_one_bounded_english_action_with_three_sourc
     assert existing_ielts_recheck(action)
     assert set(field_recheck_options(action)["forceFields"]) == ALTERNATIVE_ENGLISH_FIELDS
     assert cached.await_count <= 3
+
+
+EXAMPLE_AND_OTHERS = ("Public Health Promotion degree - MSc is not verified \n"
+                      "there are other courses as well ielts unversified fix it")
+
+
+def test_example_course_plus_other_unverified_courses_targets_only_unverified_rows():
+    request = parse(EXAMPLE_AND_OTHERS)
+    assert request["unverified_english_only"] and request["fields"] == {"ielts_overall"}
+    assert [r["id"] for r in resolve(request, ROWS)["rows"]] == [1, 3]
+
+
+@pytest.mark.parametrize("prompt", [
+    EXAMPLE_AND_OTHERS + " except Nursing",
+    "Public Health Promotion degree - MSc is not verified \nthere are other courses as well ielts unversified delete them",
+    "Public Health Promotion degree - MSc is not verified \nthere are other courses as well fix it",
+    "Public Health Promotion degree - MSc is not verified \napprove other courses as well ielts unverified fix it",
+])
+def test_example_and_others_form_rejects_selectors_and_other_actions(prompt):
+    request = parse(prompt)
+    assert request is None or not request.get("unverified_english_only")

@@ -5,7 +5,7 @@ _ALTERNATIVES = frozenset(
     test + "_" + skill for test in ("pte", "toefl")
     for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")
 )
-_UNVERIFIED = r"(?:unverified|unverify|un-verified|not\s+verified)"
+_UNVERIFIED = r"(?:unverified|unverify|un-verified|unversified|unverfied|unverifed|not\s+verified)"
 _ALT_TEST = r"(?:pte|toefl|tofel)"
 
 
@@ -53,9 +53,39 @@ def _informal(text):
                 missing_only=False, fee_filter=None, unverified_english_only=True)
 
 
+_UNSAFE = (r"https?://|\b(?:row|record)\s*#?\s*\d|#\d|\b(?:except|excluding|exclude|only|"
+           r"preview|read[- ]only|do not|don't|dont|never|without|remove|delete|"
+           r"approve|publish|add|discover)\b")
+
+
+def _example_and_others(text):
+    """"<course> is not verified. There are other courses as well, IELTS
+    unverified, fix it" names one example and asks for every unverified
+    course. Scope to the unverified cohort; never the whole review."""
+    if re.search(_UNSAFE, text, re.I):
+        return None
+    parts = [p.strip() for p in re.split(r"[.!?\n]+\s*", text) if p.strip()]
+    if len(parts) < 2:
+        return None
+    if not re.fullmatch(rf"[\w ,'()&-]+?\s+(?:is|are)\s+(?:still\s+)?{_UNVERIFIED}",
+                        parts[0], re.I):
+        return None
+    rest = " ".join(parts[1:])
+    if not re.fullmatch(
+        rf"(?:and\s+)?(?:there\s+are|also)?\s*(?:other|more)\s+courses?\s+(?:as\s+well|too|also)?\s*"
+        rf"(?:(?:with|have|has)\s+)?(?:(?:english|ielts)\s+)?(?:scores?\s+)?(?:are\s+|is\s+)?"
+        rf"(?:{_UNVERIFIED})?\s*(?:(?:english|ielts)\s+)?(?:scores?\s+)?(?:{_UNVERIFIED})?\s*,?\s*"
+        rf"(?:please\s+)?(?:fix|verify|check|correct)\s+(?:it|them|all|those|these)(?:\s+please)?",
+        rest, re.I,
+    ) or not re.search(_UNVERIFIED, rest, re.I) or not re.search(r"\b(?:ielts|english)\b", rest, re.I):
+        return None
+    return dict(fields={"ielts_overall"}, names=None, scope="review",
+                missing_only=False, fee_filter=None, unverified_english_only=True)
+
+
 def request(prompt):
     text = prompt.strip().rstrip(".!").strip()
-    informal = _informal(text)
+    informal = _informal(text) or _example_and_others(text)
     if informal:
         return informal
     # A named example can precede an explicit review-wide instruction. Do not
