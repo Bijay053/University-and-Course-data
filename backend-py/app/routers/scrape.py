@@ -2832,7 +2832,7 @@ async def re_extract_staged(
                     )
                     if pass_out is not None and pass_out.get("error"):
                         last_error = pass_out["error"]
-                        recovery_reason_code = "source_recovery_failed"
+                        recovery_reason_code = pass_out.get("reason_code") or "source_recovery_failed"
                         break
                 if (
                     pass_out is None

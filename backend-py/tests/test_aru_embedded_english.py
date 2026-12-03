@@ -57,6 +57,16 @@ def fetch_with_widget(overall=6.5, *, year="2026/7", group="Main", raw=None):
     return AsyncMock(side_effect=fetch)
 
 
+def test_multi_award_and_honours_prefixes_keep_exact_legacy_course_identity():
+    from bs4 import BeautifulSoup
+    from app.services.scraper.extractors.aru_english_admissions import course_options
+    for prefix in ("MA, PG Cert", "BA (Hons)"):
+        html = page(heading=prefix + " Illustration")
+        assert course_options(BeautifulSoup(html, "html.parser"), URL)
+    html = page(heading="Related Subject MA Illustration")
+    assert not course_options(BeautifulSoup(html, "html.parser"), URL)
+
+
 @pytest.mark.asyncio
 async def test_real_legacy_shape_recovers_only_linked_official_policy():
     aru._POLICIES.clear()

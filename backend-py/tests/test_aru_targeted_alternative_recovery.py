@@ -34,7 +34,7 @@ async def test_source_only_path_returns_all_twelve_selected_fields_without_ielts
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields,url", [
-    ({"ielts_overall"}, URL), ({"international_fee"}, URL),
+    ({"description"}, URL), ({"international_fee"}, URL),
     (set(), URL), (FIELDS, "https://example.com/study/postgraduate/test"),
 ])
 async def test_unrelated_requests_do_not_fetch(fields, url):

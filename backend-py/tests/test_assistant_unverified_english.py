@@ -90,3 +90,48 @@ async def test_all_verified_is_noop_without_fetching(monkeypatch):
     reply = fake.save_research_reply.call_args.args[3]
     assert reply["actions"] == []
     assert "No pending courses" in reply["content"]
+
+
+USER_PROMPT = ("there is still error in ielts verify all unverified score aldo there is error "
+               "in PTE and Tofel which does not match enquivalent")
+
+
+def test_informal_unverified_and_equivalence_request_targets_only_unverified_rows():
+    from app.services.assistant_short_requests import ALTERNATIVE_ENGLISH_FIELDS
+    request = parse(USER_PROMPT)
+    assert request["unverified_english_only"] and request["scope"] == "review"
+    assert request["fields"] == {"ielts_overall"} | ALTERNATIVE_ENGLISH_FIELDS
+    assert [r["id"] for r in resolve(request, ROWS)["rows"]] == [1, 3]
+
+
+@pytest.mark.parametrize("prompt", [
+    USER_PROMPT + " except Nursing",
+    USER_PROMPT + " for Accounting MSc",
+    USER_PROMPT + " but do not change anything",
+    "there is still error in ielts verify all unverified score and remove all courses",
+    "verify all unverified score https://www.aru.ac.uk/study/postgraduate/accounting",
+])
+def test_informal_form_still_rejects_selectors_and_other_actions(prompt):
+    request = parse(prompt)
+    assert request is None or not request.get("unverified_english_only")
+
+
+@pytest.mark.asyncio
+async def test_informal_route_queues_one_bounded_english_action_with_three_source_samples(monkeypatch):
+    from app.services import scrape_assistant as service, assistant_source_cache
+    from app.services.assistant_short_requests import ALTERNATIVE_ENGLISH_FIELDS
+    cached = AsyncMock(return_value={"verified": True})
+    monkeypatch.setattr(assistant_source_cache, "cached_source", cached)
+    saved = AsyncMock()
+    ctx = {"samples": ROWS, "home": "https://www.aru.ac.uk", "name": "ARU",
+           "versions": {str(r["id"]): "version" for r in ROWS}, "config_version": "config"}
+    fake = SimpleNamespace(action_proposal=service.action_proposal, now=service.now,
+                           inspect_source=AsyncMock(), save_research_reply=saved,
+                           context=AsyncMock(return_value=ctx))
+    assert await route(fake, "thread", "turn", "run", "review", {"content": USER_PROMPT}, [])
+    action = saved.call_args.args[3]["actions"][0]
+    assert action["_ids"] == [1, 3]
+    assert set(action["fields"]) == {"ielts_overall"} | ALTERNATIVE_ENGLISH_FIELDS
+    assert existing_ielts_recheck(action)
+    assert set(field_recheck_options(action)["forceFields"]) == ALTERNATIVE_ENGLISH_FIELDS
+    assert cached.await_count <= 3

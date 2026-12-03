@@ -1,9 +1,63 @@
 """Strict review-wide English verification requests, distinct from award names."""
 import re
 
+_ALTERNATIVES = frozenset(
+    test + "_" + skill for test in ("pte", "toefl")
+    for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")
+)
+_UNVERIFIED = r"(?:unverified|unverify|un-verified|not\s+verified)"
+_ALT_TEST = r"(?:pte|toefl|tofel)"
+
+
+def _informal(text):
+    """Recognize one informal review-wide request about unverified scores.
+
+    Example: "there is still error in ielts verify all unverified score also
+    there is error in PTE and Tofel which does not match equivalent".
+    It must ask to verify/fix *unverified* scores and contain no selector,
+    exclusion, URL or read-only wording that would make a review-wide write
+    unsafe.
+    """
+    if re.search(
+        r"https?://|\b(?:row|record)\s*#?\s*\d|\b(?:except|excluding|exclude|only|"
+        r"preview|read[- ]only|do not|don't|dont|never|without|remove|delete|"
+        r"approve|publish|add|discover)\b|#\d",
+        text, re.I,
+    ):
+        return None
+    if not re.search(
+        rf"\b(?:verify|check|fix|correct|update|review)\s+(?:all\s+)?(?:the\s+)?"
+        rf"{_UNVERIFIED}\s+(?:(?:english(?:\s+language)?|ielts)\s+)?"
+        rf"(?:requirements?\s+)?scores?\b",
+        text, re.I,
+    ):
+        return None
+    # Every remaining clause must be about English score errors; any other
+    # words could be an unrecognized course or field selector.
+    allowed = {
+        "there", "is", "are", "still", "an", "a", "error", "errors", "issue", "issues",
+        "problem", "problems", "mistake", "mistakes", "in", "with", "also", "aldo", "and",
+        "please", "the", "all", "score", "scores", "requirement", "requirements", "english",
+        "language", "ielts", "pte", "toefl", "tofel", "which", "that", "does", "do", "not",
+        "match", "matches", "equivalent", "equivalence", "equivalency", "enquivalent",
+        "equivelent", "wrong", "incorrect", "verify", "check", "fix", "correct", "update",
+        "review", "it", "them", "unverified", "unverify", "un", "verified", "to", "for", "this",
+    }
+    rest = [w for w in re.findall(r"[^\W_]+", text.casefold()) if w not in allowed]
+    if rest:
+        return None
+    fields = {"ielts_overall"}
+    if re.search(rf"\b{_ALT_TEST}\b", text, re.I):
+        fields |= _ALTERNATIVES
+    return dict(fields=fields, names=None, scope="review",
+                missing_only=False, fee_filter=None, unverified_english_only=True)
+
 
 def request(prompt):
     text = prompt.strip().rstrip(".!").strip()
+    informal = _informal(text)
+    if informal:
+        return informal
     # A named example can precede an explicit review-wide instruction. Do not
     # inherit its single-course scope or discard exclusions/read-only wording.
     parts = re.split(r"[.!?\n]+\s*", text)

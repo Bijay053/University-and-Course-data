@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 
-SCHEMA = 4
+SCHEMA = 5
 POLICY_URL = "https://www.aru.ac.uk/international/entry-requirements"
 FIELDS = tuple("ielts_" + field for field in
                ("overall", "listening", "reading", "writing", "speaking"))

@@ -32,11 +32,17 @@ def course_options(soup, url):
     heading = _key(roots[0].h1.get_text(" ", strip=True))
     if not title or not heading.endswith(title):
         return []
-    if heading[:-len(title)].strip() not in {
+    prefix = heading[:-len(title)].strip()
+    if prefix not in {
         "", "ma", "msc", "ba", "bsc", "beng", "meng", "mba", "llm", "llb",
         "mphil", "phd", "mres", "pg cert", "pg dip", "fda", "fdsc",
     }:
-        return []
+        from .aru_linked_english import _AWARD
+        # Multiple own awards and "(Hons)" are credential prefixes, not a
+        # different course. Subject/marketing words must still fail closed.
+        remainder = re.sub(r"\bhons\b", "", _AWARD.sub("", prefix), flags=re.I)
+        if remainder.strip():
+            return []
     options = data.get("CourseOptions")
     if not isinstance(options, list) or not 0 < len(options) <= 80 or not all(
         isinstance(o, dict) for o in options
@@ -111,7 +117,7 @@ def fragments(soup, url):
     return list(variants[0]) if variants and all(v == variants[0] for v in variants) else []
 
 
-async def current_constraints(html, url, fetch):
+async def current_profile(html, url, fetch):
     """Use the same course/year/mode endpoint as ARU's own entry widget.
 
     A generic referral cannot bypass this course-specific override source.
@@ -135,7 +141,7 @@ async def current_constraints(html, url, fetch):
         requests[endpoint] = year
     if not 0 < len(requests) <= 8:
         return None
-    constraints = {}
+    constraints, proof = {}, {}
     for endpoint, year in requests.items():
         try:
             raw = await asyncio.wait_for(fetch(endpoint), 15)
@@ -173,10 +179,18 @@ async def current_constraints(html, url, fetch):
                         if field in current and current[field] != value:
                             return None
                         current[field] = value
+                        proof[field] = {"field_key": "ielts_" + field, "value": value,
+                                        "confidence": .95, "method": "english.aru_course_entry_panel:json",
+                                        "source_url": endpoint, "snippet": quote}
         if not current:
             return None
         for field, value in current.items():
             if field in constraints and constraints[field] != value:
                 return None
             constraints[field] = value
-    return constraints
+    return {"values": constraints, "evidence": list(proof.values())}
+
+
+async def current_constraints(html, url, fetch):
+    profile = await current_profile(html, url, fetch)
+    return profile["values"] if profile else None
