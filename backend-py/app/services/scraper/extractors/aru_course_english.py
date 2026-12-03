@@ -12,7 +12,7 @@ _SKILL = r"(?:listening|reading|writing|speaking)"
 _GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _AWARD = re.compile(
     aru._AWARD.pattern +
-    r"|\b(?:BEd|MOptom|MPH|MCh|MNurs|MVetPhys|FdSc|FdA|DipHE|"
+    r"|\b(?:BEd|MOptom|MPH|MCh|MNurs|MVetPhys|FdSc|FdA|DipHE|BOst|MOst|"
     r"Master\s+of\s+Surgery|Graduate\s+Diploma|Graduate\s+Certificate|University\s+Certificate)\b",
     re.I)
 
@@ -21,6 +21,18 @@ def _subject(value):
     value = re.sub(r"\s*[-|]\s*ARU\s*$", "", value or "", flags=re.I)
     value = re.sub(r"\b(?:hons|honours|degree|course)\b", "", _AWARD.sub("", value), flags=re.I)
     return tuple(sorted(re.findall(r"\w+", value.casefold())))
+
+
+def same_course(name, page):
+    """The staged name is this page's course (title or H1 subject)."""
+    subjects = {_subject(page[1]), _subject(page[2])}
+    if _subject(name) in subjects:
+        return True
+    # "Early Years and Education (Foundation)" is the FdA foundation degree,
+    # never a "with Foundation Year" variant of another award.
+    bare = re.sub(r"\s*\(\s*foundation\s*\)\s*$", "", name or "", flags=re.I)
+    return (bare != (name or "") and bool(re.search(r"\b(?:FdA|FdSc)\b", page[1]))
+            and _subject(bare) in subjects)
 
 
 def course_page(html, url):
@@ -90,7 +102,11 @@ def _owner(html, url):
 def _standard_block(node):
     block = node.find_parent(class_="utopian-accordion-section")
     label = block.select_one(".utopian-accordion--button-title") if block else None
-    if not label or aru.text(label.get_text()).casefold() != "standard entry requirements":
+    # ARU labels the main award's admissions block "Standard entry
+    # requirements", "Entry requirements" or (single-audience layouts)
+    # "UK students"; notes, interviews and contextual-offer blocks never count.
+    if not label or aru.text(label.get_text()).casefold() not in {
+            "standard entry requirements", "entry requirements", "uk students"}:
         return None
     return block
 
@@ -294,7 +310,8 @@ async def recover(html, url, name, fetch, *, allow_partial=False):
     if not set(aru.FIELDS) <= values.keys():
         own = proof.get("ielts_overall")
         if (allow_partial and values.get("ielts_overall") is not None and own
-                and own["method"] == "english.aru_course_entry_panel"
+                and own["method"] in {"english.aru_course_entry_panel",
+                                      "english.aru_course_entry_panel:json"}
                 and not any(values.get(f) is not None for f in aru.FIELDS if f != "ielts_overall")):
             # The course publishes only an overall score: correct the overall
             # from its own panel and leave the unpublished components alone.

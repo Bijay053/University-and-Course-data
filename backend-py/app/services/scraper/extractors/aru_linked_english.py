@@ -4,6 +4,7 @@ The URL or stored degree level alone is never applicability evidence. Profession
 research, foundation and conflicting courses need their own requirements.
 """
 import asyncio
+import json
 import re
 import time
 from urllib.parse import urljoin, urlparse
@@ -75,6 +76,20 @@ def _page(html, url):
                             .replace("postgraduatediploma", "pgdip")
                             .replace("postgraduatecertificate", "pgcert")
                             for m in _AWARD.finditer(value)}
+    if subject and subject not in title_subject:
+        # ARU's <title> can carry a typo ("Programing") while the H1 and the
+        # page's single JSON-LD Course agree. Accept only that exact agreement.
+        named = []
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                data = json.loads(script.get_text())
+            except (ValueError, RecursionError):
+                continue
+            named.extend(node.get("name") for node in (data if isinstance(data, list) else [data])
+                         if isinstance(node, dict) and node.get("@type") == "Course")
+        if (len(named) == 1 and isinstance(named[0], str)
+                and re.sub(r"\W+", "", _AWARD.sub("", named[0]).casefold()) == subject):
+            title_subject = subject
     if not subject or subject not in title_subject or (awards(name) and not awards(name) & awards(title)):
         return None
     from .aru_english_admissions import fragments

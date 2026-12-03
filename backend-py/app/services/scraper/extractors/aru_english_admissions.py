@@ -75,9 +75,14 @@ def course_options(soup, url):
     return [o for o in options if year(o) == latest]
 
 
+_LEVEL_REFERRAL = re.compile(
+    r"English language requirements for (undergraduate|postgraduate) courses", re.I)
+
+
 def fragments(soup, url):
     options = course_options(soup, url)
-    variants = []
+    namespace = re.match(r"/study/(undergraduate|postgraduate)/", urlsplit(url).path)
+    variants, stray = [], set()
     for option in options:
         sections = option.get("EntryRequirementsInformation")
         if not isinstance(sections, list):
@@ -108,11 +113,20 @@ def fragments(soup, url):
                 explicit = [p for p in parsed.find_all(["p", "li"]) if re.match(
                     r"(?:IELTS\b|If English is not your first language\b)",
                     p.get_text(" ", strip=True), re.I)]
+                levels = {m.lower() for m in _LEVEL_REFERRAL.findall(parsed.get_text(" ", strip=True))}
+                if namespace and levels and namespace[1] not in levels:
+                    # A referral to the other study level's policy on a course in
+                    # this level's catalogue is an option content error, not a
+                    # requirement for this course. It cannot set or veto one.
+                    stray.add(len(variants))
+                    continue
                 if english_heading:
                     found.append(str(parsed))
                 else:
                     found.extend(str(p) for p in explicit)
         variants.append(tuple(dict.fromkeys(found)))
+    # An option emptied only by dropping a wrong-level referral is silent.
+    variants = [v for i, v in enumerate(variants) if v or i not in stray]
     # A generic page cannot choose between conflicting current options.
     return list(variants[0]) if variants and all(v == variants[0] for v in variants) else []
 
@@ -131,9 +145,11 @@ async def current_profile(html, url, fetch):
         code = option.get("AstraCode")
         mode = (option.get("ModeOfStudy") or {}).get("ModeOfStudyCode")
         ucas = option.get("UcasCode") or ""
-        if (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,30}", code)
+        # Joint-award options list several Astra codes; "N/A" is ARU's own
+        # placeholder for options without a UCAS code.
+        if (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,30}(?:,[A-Za-z0-9-]{1,30}){0,5}", code)
                 or not isinstance(mode, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,10}", mode)
-                or not isinstance(ucas, str) or not re.fullmatch(r"[A-Za-z0-9-]{0,15}", ucas)):
+                or not isinstance(ucas, str) or not re.fullmatch(r"[A-Za-z0-9-]{0,15}|N/A", ucas)):
             return None
         year = max(int(y["Name"]) for y in option["EntryRequirementYears"])
         params = {"astraCode": code, "academicYears": str(year), "moaCode": mode, "ucasCode": ucas}
@@ -141,13 +157,18 @@ async def current_profile(html, url, fetch):
         requests[endpoint] = year
     if not 0 < len(requests) <= 8:
         return None
-    constraints, proof = {}, {}
+    constraints, proof, empty = {}, {}, 0
     for endpoint, year in requests.items():
         try:
             raw = await asyncio.wait_for(fetch(endpoint), 15)
             data = json.loads(raw)
         except (ValueError, TypeError, TimeoutError):
             return None
+        if data == []:
+            # ARU's widget has no override for this option; the page then shows
+            # the option's own CMS entry text, which the caller reads instead.
+            empty += 1
+            continue
         if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
             return None
         next_year = str(year + 1)
@@ -188,6 +209,12 @@ async def current_profile(html, url, fetch):
             if field in constraints and constraints[field] != value:
                 return None
             constraints[field] = value
+    if empty:
+        # Never mix overridden and CMS-text options: either every selected
+        # option has an override, or none has one.
+        if empty != len(requests):
+            return None
+        return {"values": {}, "evidence": [], "empty": True}
     return {"values": constraints, "evidence": list(proof.values())}
 
 

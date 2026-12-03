@@ -2793,6 +2793,10 @@ async def re_extract_staged(
         selected_evidence_by_field: dict[str, dict] = {}
         other_evidence: dict[tuple, dict] = {}
         intake_clear_requested = False
+        # Fields an official course reader proved unpublished on the course's
+        # own page and every admissions widget; only these may be emptied.
+        proven_clear_fields: set[str] = set()
+        official_reader_result = False
         extraction_passes = 0
         last_error = "extractor returned empty payload"
         retry_merge_fields: set[str] | None = None
@@ -2834,6 +2838,9 @@ async def re_extract_staged(
                         last_error = pass_out["error"]
                         recovery_reason_code = pass_out.get("reason_code") or "source_recovery_failed"
                         break
+                    if pass_out is not None:
+                        official_reader_result = True
+                        proven_clear_fields = set(pass_out.get("clear") or ()) & targeted_fields
                 if (
                     pass_out is None
                     and pass_number == 1
@@ -2957,6 +2964,10 @@ async def re_extract_staged(
                     )
                     other_evidence[signature] = item
 
+            if official_reader_result and proven_clear_fields:
+                # The course-owned reader proved these values unpublished; a
+                # general re-extraction must not refill them with generic data.
+                break
             unresolved = [
                 field_key
                 for field_key in _ONE_GO_RETRY_FIELDS
@@ -3078,6 +3089,9 @@ async def re_extract_staged(
             from app.services.assistant_source_fields import supported_payload
             payload = supported_payload(payload, targeted_fields | requested_field_keys,
                                         selected_evidence_by_field, url)
+            for field_key in proven_clear_fields:
+                if field_key not in payload:
+                    payload[field_key] = None
             selected_evidence_by_field = {
                 field_key: evidence
                 for field_key, evidence in selected_evidence_by_field.items()
