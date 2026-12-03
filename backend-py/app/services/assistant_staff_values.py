@@ -48,6 +48,34 @@ class StaffRequest:
     missing_only: set = dataclass_field(default_factory=set)
     append_fields: set = dataclass_field(default_factory=set)
     review_only: bool = False
+    remove_parts: tuple = ()
+
+
+_REMOVE_LOCATION = re.compile(
+    r"\s*(?:please\s+)?(?:remove|delete|strip|drop|take\s+out)\s+(.+?)\s+from\s+(?:the\s+|all\s+)?"
+    r"(?:course\s+)?locations?(?:\s+(?:field|column|values?))?"
+    r"(?:\s+(?:in|for|on|across)\s+(?:all\s+(?:pending\s+)?courses|(?:this|the\s+current|the)\s+review))?"
+    r"\s*[.!]?\s*", re.I)
+
+
+def location_removal(prompt):
+    """Literal labels to strip from every pending course location, or None."""
+    match = _REMOVE_LOCATION.fullmatch(prompt.replace("’", "'"))
+    if not match:
+        return None
+    parts = [p.strip(" \"'") for p in re.split(r"\s*(?:,|/|&|;|\band\b)\s*", match[1], flags=re.I)]
+    parts = [p for p in parts if p]
+    if not parts or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9 '\-]{0,60}", p) for p in parts):
+        return None
+    return tuple(dict.fromkeys(parts))
+
+
+def location_without(existing, parts):
+    """Remove whole comma-separated labels only; never edit inside a campus name."""
+    drop = {p.casefold() for p in parts}
+    kept = [p.strip() for p in str(existing or "").split(",")
+            if p.strip() and p.strip().casefold() not in drop]
+    return ", ".join(kept) or None
 
 
 def location_union(existing, incoming):
@@ -98,6 +126,9 @@ def parse(prompt, messages=()):
             request.review_only = True
             request.missing_only = {"intake_months"}
         return request
+    removal = location_removal(prompt)
+    if removal:
+        return StaffRequest({"course_location": None}, True, prompt, remove_parts=removal)
     append = re.fullmatch(
         r"\s*add\s+([A-Za-z][A-Za-z '\-]{0,60}?)\s+to\s+(?:all|every)\s+course\s+locations?[.!]?\s*", prompt, re.I)
     if append:

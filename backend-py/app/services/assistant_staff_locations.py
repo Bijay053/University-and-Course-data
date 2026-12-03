@@ -101,7 +101,9 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
                     or version(service, proof, "evidence") != target.get("evidenceVersion")):
                 raise ValueError("Staff evidence changed; undo refused")
             proofs[row.id] = proof
-        if target["kind"]=="pending" and not undo:
+        if target["kind"]=="pending" and not undo and not action.get("_remove"):
+            # A removal only deletes the staff-named labels, so it cannot
+            # contradict the official campuses that remain on the row.
             evidence=(await db.execute(select(ScrapedFieldEvidence).where(
                 ScrapedFieldEvidence.scraped_course_id==row.id,
                 ScrapedFieldEvidence.field_key=="course_location",
@@ -118,7 +120,8 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
         before=row.course_location
         if not undo and target["kind"]=="pending":
             target["oldMethods"]=deepcopy(row.extraction_method)
-        row.course_location=target["before"] if undo else action["_value"]
+        new_value=None if undo else _new_value(action,target)
+        row.course_location=target["before"] if undo else new_value
         if target["kind"]=="pending":
             methods=dict(row.extraction_method or {})
             if undo:
@@ -129,7 +132,7 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
             else:
                 methods["course_location"]="staff-provided"
                 proof=ScrapedFieldEvidence(scraped_course_id=row.id,field_key="course_location",
-                extraction_method="staff-provided",normalized_value=action["_value"],
+                extraction_method="staff-provided",normalized_value=new_value,
                 snippet=action["_instruction"],source_url=None,selected=True,
                 validation_status="staff-provided",confidence=None)
                 db.add(proof)
@@ -146,7 +149,7 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
     await db.flush()
     for row,target in locked:
         await db.refresh(row)
-        if row.course_location!=(target["before"] if undo else action["_value"]):
+        if row.course_location!=(target["before"] if undo else _new_value(action,target)):
             raise ValueError("Location read-back did not match")
         if not undo:
             target["version"]=version(service,row,target["kind"])
@@ -154,8 +157,75 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
     if not undo:
         action["_undoTargets"]=targets
     action["state"]="completed"
-    action["resultSummary"]=(f"Restored {len(locked)} prior locations and provenance, with audit records." if undo else
-        f"Saved {len(locked)} locations as {action['_value']} (staff-provided), with audit records.")
+    if undo:
+        action["resultSummary"]=f"Restored {len(locked)} prior locations and provenance, with audit records."
+    elif action.get("_remove"):
+        action["resultSummary"]=(f"Removed {', '.join(action['_remove'])} from {len(locked)} course locations "
+                                 "(staff-provided), with audit records. No courses were re-scraped.")
+    else:
+        action["resultSummary"]=f"Saved {len(locked)} locations as {action['_value']} (staff-provided), with audit records."
+
+
+def _new_value(action,target):
+    return target["after"] if "after" in target else action.get("_value")
+
+
+async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
+    """Strip staff-named labels from pending locations; no discovery or re-extraction."""
+    from app.models.scrape_assistant import ScrapeAssistantThread
+    from app.models.user import User
+    from app.permissions import user_has_permission
+    from app.routers.auth import _payload_for,_perm_keys
+    from app.services.assistant_staff_values import location_without
+    async with service.AsyncSessionLocal() as db:
+        thread=(await db.execute(select(ScrapeAssistantThread).where(
+            ScrapeAssistantThread.id==thread_id,ScrapeAssistantThread.turn_id==turn_id,
+            ScrapeAssistantThread.run_id==run_id,ScrapeAssistantThread.status=="researching",
+        ).with_for_update())).scalar_one_or_none()
+        if not thread:
+            raise ValueError("Location request was superseded")
+        actor=await db.get(User,thread.actor_id)
+        if not actor or not actor.is_active or not user_has_permission(_payload_for(actor,_perm_keys(actor)),"scraping.trigger"):
+            raise PermissionError("Editing permission is unavailable")
+        # Only the pending review is in scope; published courses are untouched.
+        query=(select(ScrapedCourse).where(ScrapedCourse.university_id==ctx["university_id"],
+                                           ScrapedCourse.status.in_(service.REVIEW_STATUSES))
+               .order_by(ScrapedCourse.id))
+        targets=[]
+        for row in (await db.execute(query)).scalars():
+            after=location_without(row.course_location,parts)
+            if after==row.course_location or not row.course_location:
+                continue
+            targets.append({"id":row.id,"kind":"pending","name":row.course_name,"before":row.course_location,
+                            "after":after,"version":version(service,row,"pending")})
+        action={"id":uuid.uuid4().hex,"kind":"staff_location","label":"Remove labels from course locations",
+                "fields":["course_location"],"courseCount":len(targets),"state":"proposed",
+                "requiresConfirmation":False,"publishedCount":0,
+                "_targets":targets,"_value":None,"_remove":list(parts),"_instruction":prompt,"_turnId":turn_id,
+                "_actorId":thread.actor_id,"_universityId":ctx["university_id"]}
+        content=f"No pending course location contains {', '.join(parts)}. Nothing changed."
+        if targets:
+            try:
+                # An explicit literal removal on pending rows is applied directly,
+                # with an undo; it never re-scrapes or re-extracts any course.
+                await apply(service,db,action,ctx["university_id"],thread.actor_id,confirmed=True)
+            except ValueError as exc:
+                await db.rollback()
+                await service.save_research_reply(thread_id,turn_id,run_id,{
+                    "role":"assistant","turnId":turn_id,"createdAt":service.now().isoformat(),
+                    "content":"No location changed: "+str(exc),"sources":[],"actions":[],
+                },detail="Location removal refused.")
+                return True
+            content=action["resultSummary"]+"\n\n"+"\n".join(
+                f"- {t['id']}: {t['name']} — {t['before']} → {t['after'] or 'empty'}" for t in targets[:60])
+            if len(targets)>60:
+                content+=f"\n- …and {len(targets)-60} more"
+        thread.messages=list(thread.messages)+[{"role":"assistant","turnId":turn_id,
+            "createdAt":service.now().isoformat(),"content":content,"sources":[],
+            "actions":[action,undo_proposal(action)] if targets else []}]
+        thread.status,thread.phase,thread.updated_at="ready","Location labels removed without re-scraping",service.now()
+        await db.commit()
+    return True
 
 
 def undo_proposal(action):
@@ -174,6 +244,8 @@ async def handle(service,thread_id,turn_id,run_id,ctx,prompt,messages):
     if request and (request.error or request.append_fields or request.review_only or set(request.values) != {"course_location"}):
         from app.services.assistant_staff_edits import handle as staff_edits
         return await staff_edits(service, thread_id, turn_id, run_id, ctx, prompt, messages)
+    if request and request.remove_parts:
+        return await _handle_removal(service, thread_id, turn_id, run_id, ctx, prompt, request.remove_parts)
     if request:
         parsed = request.values["course_location"], request.all_courses
     else:
