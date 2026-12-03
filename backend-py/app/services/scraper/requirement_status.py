@@ -228,7 +228,31 @@ def _component_evidence_matches(field: str, value: Any, snippet: str) -> bool:
         rf"|\bno\s+(?:individual\s+)?(?:component|band|skill|section|element|sub[ -]?score)\s+"
         rf"(?:below\s+{score}\b|(?:less|lower)\s+than\s+{score}\b)"
     )
-    return bool(re.search(all_band, text, re.I))
+    if re.search(all_band, text, re.I):
+        return True
+
+    # Published four-skill floors such as "no individual score being lower
+    # than 6.5", "nothing lower than 5.5 in any of the four elements" and
+    # "at least 5.5 in each of the four skills". A plain "no score" (which
+    # may mean the overall) is not accepted, and exceptions void the floor.
+    four_floor = re.search(
+        rf"\bno\s+individual\s+(?:score|band|component|skill|element)s?\s+(?:being\s+)?"
+        rf"(?:(?:less|lower)\s+than|below)\s+{score}(?!\.?\d)"
+        rf"|\bnothing\s+(?:less|lower)\s+than\s+{score}(?!\.?\d)\s+in\s+any\s+of\s+the\s+four\s+"
+        rf"(?:elements|components|skills|bands|sections)\b"
+        rf"|\b(?:at\s+least|minimum(?:\s+of)?)\s+{score}(?!\.?\d)\s+in\s+(?:each|all|any)\s+of\s+the\s+four\s+"
+        rf"(?:elements|components|skills|bands|sections)\b",
+        text, re.I,
+    )
+    if not four_floor:
+        return False
+    tail = text[four_floor.end():four_floor.end() + 180]
+    tail = re.split(r"\b(?:TOEFL|Pearson|PTE)\b", tail, maxsplit=1, flags=re.I)[0]
+    return not re.search(
+        r"\b(?:except|however|but|apart\s+from|other\s+than)\b"
+        r"|\b(?:writing|speaking|reading|listening)\b\s*(?:of|at|:|-)?\s*[4-9](?:\.[05])?\b",
+        tail, re.I,
+    )
 
 
 def is_bounded_qualification_requirement(text: Any) -> bool:
