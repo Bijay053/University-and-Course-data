@@ -2820,8 +2820,23 @@ async def re_extract_staged(
                 recovery_reason_code = "fresh_central_evidence_checked"
             try:
                 pass_out = None
+                if pass_number == 1 and targeted_fields:
+                    from app.services.scraper.extractors.aru_alternative_recovery import (
+                        recover_course_alternatives_only,
+                    )
+                    pass_out = await _asyncio.wait_for(
+                        recover_course_alternatives_only(
+                            url, row.course_name or "", targeted_fields,
+                        ),
+                        timeout=min(90.0, max(1.0, operation_deadline - _time.monotonic())),
+                    )
+                    if pass_out is not None and pass_out.get("error"):
+                        last_error = pass_out["error"]
+                        recovery_reason_code = "source_recovery_failed"
+                        break
                 if (
-                    pass_number == 1
+                    pass_out is None
+                    and pass_number == 1
                     and targeted_fields is not None
                     and "international_fee" in targeted_fields
                     and targeted_fields <= {"international_fee", "fee_year", "fee_term", "currency"}

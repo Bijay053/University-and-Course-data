@@ -146,7 +146,11 @@ def official_url(url: str, official_home: str) -> str:
     return value._replace(fragment="").geturl()
 
 
-async def public_request(url: str, *, method="GET", body=None, params=None, user_agent=None) -> bytes:
+async def public_request(url: str, *, method="GET", body=None, params=None, user_agent=None,
+                         timeout_seconds=9) -> bytes:
+    if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+            or not 1 <= timeout_seconds <= 40):
+        raise ValueError("Source timeout must be between 1 and 40 seconds.")
     if method not in {"GET", "POST"}:
         raise ValueError("Unsupported research method.")
     value = urlsplit(url)
@@ -155,7 +159,8 @@ async def public_request(url: str, *, method="GET", body=None, params=None, user
     transport = httpx.AsyncHTTPTransport(retries=0)
     transport._pool._network_backend = PublicNetworkBackend()
     async with httpx.AsyncClient(
-        transport=transport, follow_redirects=False, trust_env=False, timeout=httpx.Timeout(9, connect=4),
+        transport=transport, follow_redirects=False, trust_env=False,
+        timeout=httpx.Timeout(timeout_seconds, connect=min(4, timeout_seconds)),
         headers={"User-Agent": user_agent or "StudyInfoCentre-SourceVerifier/1.0"},
     ) as client:
         if method == "GET" and value.path != "/robots.txt":

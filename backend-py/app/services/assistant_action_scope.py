@@ -92,12 +92,31 @@ def action_request(messages, action_id):
 
 def fence_reply(reply, prompt):
     blocked = []
+    instruction = re.sub(r"https?://\S+", "", prompt)
+    alternatives_only = bool(re.match(
+        r"^\s*(?:please\s+)?(?:fix|correct|repair|update|verify)\s+"
+        r"(?:the\s+)?(?:PTE\s*(?:and|/|&)\s*TOEFL|TOEFL\s*(?:and|/|&)\s*PTE)\b",
+        instruction, re.I,
+    )) and not re.search(
+        r"\b(?:fix|correct|repair|update|verify|check)\s+(?:the\s+)?IELTS\b", instruction, re.I)
+    allowed_alternatives = {test + "_" + skill for test in ("pte", "toefl")
+                            for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")}
     for action in reply.get("actions", []):
-        if action.get("state") == "proposed" and action_forbidden(prompt, action.get("kind"), action):
-            action.update(state="error", error=REASON)
-            blocked.append(action)
+        if action.get("state") != "proposed":
+            continue
+        wrong_fields = (alternatives_only and action.get("kind") == "fix_fields"
+                        and (not action.get("fields")
+                             or not set(action["fields"]) <= allowed_alternatives))
+        reason = (
+            "Not started: PTE/TOEFL were requested, but the proposed action targets other fields."
+            if wrong_fields else REASON if action_forbidden(prompt, action.get("kind"), action) else None
+        )
+        if reason:
+            action.update(state="error", error=reason)
+            blocked.append(reason)
     if blocked:
+        explanation = " ".join(dict.fromkeys(blocked))
         if len(blocked) == len(reply.get("actions", [])):
-            reply["content"] = REASON + " No course was fetched or created."
+            reply["content"] = explanation + " No course was fetched or created."
         else:
-            reply["content"] += "\n\n" + REASON
+            reply["content"] += "\n\n" + explanation
