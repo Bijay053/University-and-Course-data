@@ -9,10 +9,16 @@ from . import aru_linked_english as aru
 FIELDS = frozenset(test + "_" + skill for test in ("pte", "toefl")
                    for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted"))
 ENGLISH_FIELDS = FIELDS | frozenset(aru.FIELDS)
+OTHER_ENGLISH_TESTS = frozenset({"cambridge_accepted", "cambridge_overall",
+                                 "duolingo_accepted", "duolingo_overall"})
 
 
 async def recover_course_alternatives_only(url, name, fields, *, fetch=None):
     requested = set(fields or ())
+    if requested & set(aru.FIELDS) and requested - ENGLISH_FIELDS <= OTHER_ENGLISH_TESTS:
+        # "English requirements" also names tests ARU's reader cannot prove.
+        # Recover IELTS/PTE/TOEFL here and leave the other tests unchanged.
+        requested &= ENGLISH_FIELDS
     if not requested or not requested <= ENGLISH_FIELDS or not aru.is_course_url(url):
         return None
     if fetch is None:
@@ -66,7 +72,9 @@ async def recover_course_alternatives_only(url, name, fields, *, fetch=None):
                 payload["extraction_method"] = methods
                 evidence[:] = [e for e in evidence if e.get("field_key") not in aru.FIELDS]
                 evidence.extend(recovered["evidence"])
-        if modern and requested & FIELDS and not requested <= payload.keys():
+        if (requested & set(aru.FIELDS) and requested & FIELDS
+                and requested & set(aru.FIELDS) <= payload.keys()
+                and not requested <= payload.keys()):
             # A verified course-specific IELTS profile must not be discarded
             # because its PTE/TOEFL equivalents are unpublished or exceptional;
             # those alternative values are left unchanged.

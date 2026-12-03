@@ -146,6 +146,26 @@ async def test_current_legacy_widget_can_prove_higher_components_without_the_sta
                and e["snippet"] == quote for e in result["evidence"])
 
 
+
+@pytest.mark.asyncio
+async def test_combined_ielts_and_alternative_request_keeps_higher_legacy_ielts_profile():
+    """History-style courses: a higher own IELTS rule must still be written when
+    the generic PTE/TOEFL equivalents do not apply; alternatives stay unchanged."""
+    from app.services.scraper.extractors.aru_alternative_recovery import FIELDS
+    from tests.test_aru_embedded_english import page as legacy_page, URL as legacy_url
+    html = legacy_page()
+    quote = "IELTS 6.5 with no element lower than 6.5 (Academic level)."
+    body = json.dumps([{"AcademicYear": "2026/7", "GroupItems": [
+        {"GroupName": "Main", "Text": [quote]}]}])
+    fetch = AsyncMock(side_effect=lambda u: html if u == legacy_url else
+                      POLICY if u == aru.POLICY_URL else body)
+    result = await recover_course_alternatives_only(
+        legacy_url, "Illustration", set(aru.FIELDS) | FIELDS, fetch=fetch)
+    assert result and not result.get("error")
+    assert set(result["payload"]) == set(aru.FIELDS) | {"extraction_method"}
+    assert all(result["payload"][field] == 6.5 for field in aru.FIELDS)
+    assert not any(e["field_key"] in FIELDS for e in result["evidence"])
+
 def test_only_the_main_award_widget_is_used_even_when_placement_is_open():
     old = f'<div class="entry-requirements_astra-data"><input type="hidden" value="{GUID}"></div>'
     new = ('<button class="utopian-tabs-container__tab--btn-main-award" role="tab" '
@@ -173,3 +193,24 @@ async def test_unrelated_award_and_contradictory_source_scores_are_rejected():
     fetch.reset_mock()
     assert await recover(page(), URL, NAME + " MBA", fetch) is None
     fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_english_requirements_row_request_uses_course_reader_and_leaves_other_tests():
+    from app.routers.scrape import _targeted_reextract_fields
+    from tests.test_aru_embedded_english import page as legacy_page, URL as legacy_url
+    html = legacy_page()
+    quote = "IELTS 6.5 with no element lower than 6.5 (Academic level)."
+    body = json.dumps([{"AcademicYear": "2026/7", "GroupItems": [
+        {"GroupName": "Main", "Text": [quote]}]}])
+    fetch = AsyncMock(side_effect=lambda u: html if u == legacy_url else
+                      POLICY if u == aru.POLICY_URL else body)
+    fields = _targeted_reextract_fields(["english_requirements"])
+    assert "duolingo_overall" in fields
+    result = await recover_course_alternatives_only(legacy_url, "Illustration", fields, fetch=fetch)
+    assert result and not result.get("error")
+    assert all(result["payload"][field] == 6.5 for field in aru.FIELDS)
+    assert not any(k.startswith(("duolingo", "cambridge")) for k in result["payload"])
+    assert await recover_course_alternatives_only(
+        legacy_url, "Illustration", {"duolingo_overall", "international_fee", "ielts_overall"},
+        fetch=fetch) is None
