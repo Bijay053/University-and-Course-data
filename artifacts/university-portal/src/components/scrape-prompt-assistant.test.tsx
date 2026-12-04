@@ -441,6 +441,24 @@ describe("ScrapePromptAssistant", () => {
     expect(JSON.parse(String(init?.body))).toEqual({ prompt: "Why are fees missing?" });
   });
 
+  it("shows prompt suggestions on @ and saves the current prompt for later", async () => {
+    localStorage.clear();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json(empty));
+    render(<ScrapePromptAssistant jobId="j-suggest" />);
+    const input = await screen.findByTestId("input-assistant-prompt") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "my saved instruction" } });
+    fireEvent.click(screen.getByTestId("button-save-prompt"));
+    expect(screen.getByTestId("text-saved-prompt-notice").textContent).toContain("Prompt saved");
+    fireEvent.change(input, { target: { value: "@part", selectionStart: 5 } });
+    const list = screen.getByTestId("assistant-prompt-suggestions");
+    expect(list.textContent).toContain("remove Part time only courses from pending courses list");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("remove Part time only courses from pending courses list");
+    expect(screen.queryByTestId("assistant-prompt-suggestions")).toBeNull();
+    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+    expect(screen.getByTestId("suggestion-0").textContent).toContain("my saved instruction");
+  });
+
   it("rehydrates history with safe source links", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json({ ...empty, status: "ready", messages: [
       { role: "assistant", content: "IELTS 6.5 found.", createdAt: "2024-01-01T00:00:00Z",

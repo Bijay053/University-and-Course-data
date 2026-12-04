@@ -11,7 +11,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { AlertCircle, ArrowDown, ArrowUp, ExternalLink, FileText, GraduationCap, Loader2, RotateCw, Paperclip, ShieldAlert, Sparkles, Wrench, X } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowUp, Bookmark, BookmarkCheck, ExternalLink, FileText, GraduationCap, Loader2, RotateCw, Paperclip, ShieldAlert, Sparkles, Wrench, X } from "lucide-react";
 import { DocumentReviewView, type DocumentReview } from "./assistant-document-review";
 import { getFetchErrorMessage, readResponseJson } from "@/lib/readResponseJson";
 import { useAuth } from "@/context/auth";
@@ -21,6 +21,7 @@ import { CatalogueComparisonView, type CatalogueComparison } from "./assistant-c
 import { AssistantRepairPreview, type RepairCourseScope, type RepairPreview } from "./assistant-repair-preview";
 import { AssistantIntakeConsolidation, type IntakeConsolidation } from "./assistant-intake-consolidation";
 import { startVisiblePolling } from "@/lib/visible-polling";
+import { PromptSuggestionList, filterSuggestions, mentionAt, useSavedPrompts } from "./assistant-prompt-suggestions";
 
 export { safeSourceUrl };
 
@@ -314,6 +315,31 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
   const nearBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  // "@" opens prompt suggestions (saved first, then built-in ones).
+  const savedPrompts = useSavedPrompts(identity);
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const suggestions = mention ? filterSuggestions(savedPrompts.prompts, mention.query) : [];
+  const updateMention = (text: string, caret: number) => {
+    const next = mentionAt(text, caret);
+    setMention(next);
+    if (!next || next.query !== mention?.query) setMentionIndex(0);
+  };
+  const pickSuggestion = (text: string) => {
+    if (!mention) return;
+    const caret = inputRef.current?.selectionStart ?? prompt.length;
+    const next = prompt.slice(0, mention.start) + text + prompt.slice(caret);
+    setPrompt(next);
+    setMention(null);
+    const end = mention.start + text.length;
+    requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.setSelectionRange(end, end); });
+  };
+  const saveCurrentPrompt = () => {
+    const ok = savedPrompts.save(prompt);
+    setSavedNotice(ok ? "Prompt saved. Type @ to use it." : "This prompt is already saved.");
+    window.setTimeout(() => setSavedNotice(null), 2500);
+  };
   const fileRef = useRef<HTMLInputElement | null>(null);
   const base = `/api/scrape/jobs/${encodeURIComponent(jobId)}/assistant`;
   const uploads = useAssistantAttachments(viewKey, base, validateDocument);
@@ -890,12 +916,19 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
           {uploads.error && <p role="alert" data-testid="assistant-attachment-error" className="mb-2 text-xs text-red-700">{uploads.error}</p>}
           <input ref={fileRef} type="file" multiple accept="application/pdf,image/png,image/jpeg,.pdf,.png,.jpg,.jpeg" className="hidden" data-testid="input-assistant-document"
             onChange={e => { uploads.add(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
+          <div className="relative">
+          {mention && (
+            <PromptSuggestionList items={suggestions} active={Math.min(mentionIndex, Math.max(suggestions.length - 1, 0))}
+              onPick={pickSuggestion} onRemove={savedPrompts.remove} onHover={setMentionIndex} />
+          )}
           <div className="flex items-end gap-2 rounded-2xl border border-slate-300 bg-white px-3 py-2 focus-within:border-teal-600 focus-within:ring-2 focus-within:ring-teal-600/20 motion-safe:transition-shadow">
             <textarea
               ref={inputRef}
               id={`assistant-prompt-${jobId}`}
               value={prompt}
-              onChange={e => setPrompt(e.target.value)}
+              onChange={e => { setPrompt(e.target.value); updateMention(e.target.value, e.target.selectionStart ?? e.target.value.length); }}
+              onClick={e => updateMention(e.currentTarget.value, e.currentTarget.selectionStart ?? 0)}
+              onBlur={() => setMention(null)}
               onPaste={e => {
                 if (disabled || submitting) return;
                 const items = Array.from(e.clipboardData.items ?? []);
@@ -912,6 +945,14 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                 }));
               }}
               onKeyDown={e => {
+                if (mention) {
+                  if (e.key === "Escape") { e.preventDefault(); setMention(null); return; }
+                  if (suggestions.length && e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => (i + 1) % suggestions.length); return; }
+                  if (suggestions.length && e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => (i - 1 + suggestions.length) % suggestions.length); return; }
+                  if (suggestions.length && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))) {
+                    e.preventDefault(); pickSuggestion(suggestions[Math.min(mentionIndex, suggestions.length - 1)].text); return;
+                  }
+                }
                 if (e.key !== "Enter" || e.shiftKey) return;
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 e.preventDefault();
@@ -924,6 +965,12 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
               className="max-h-60 min-h-[24px] flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:opacity-60"
               data-testid="input-assistant-prompt"
             />
+            <Button type="button" size="icon" variant="ghost" aria-label="Save this prompt as a suggestion"
+              title="Save prompt as a suggestion (type @ to use it)"
+              className="h-8 w-8 shrink-0 rounded-full text-teal-800 hover:bg-teal-50"
+              disabled={!prompt.trim()} onClick={saveCurrentPrompt} data-testid="button-save-prompt">
+              {savedNotice?.startsWith("Prompt saved") ? <BookmarkCheck className="h-4 w-4" aria-hidden /> : <Bookmark className="h-4 w-4" aria-hidden />}
+            </Button>
             <Button type="button" size="icon" variant="ghost" aria-label="Attach up to 5 PDFs or images (2 MB each)"
               className="h-8 w-8 shrink-0 rounded-full text-teal-800 hover:bg-teal-50"
               disabled={disabled || submitting} onClick={() => fileRef.current?.click()} data-testid="button-attach-document">
@@ -935,7 +982,9 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
               {busy ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden /> : <ArrowUp className="h-4 w-4" aria-hidden />}
             </Button>
           </div>
-          <p id={`assistant-hint-${jobId}`} className="mt-1.5 text-[11px] text-slate-500">Enter to send, Shift+Enter for a new line. Paste images or attach up to 5 PDF, PNG or JPEG files, 2 MB each.</p>
+          </div>
+          {savedNotice && <p role="status" className="mt-1 text-[11.5px] text-teal-800" data-testid="text-saved-prompt-notice">{savedNotice}</p>}
+          <p id={`assistant-hint-${jobId}`} className="mt-1.5 text-[11px] text-slate-500">Type @ for prompt suggestions. Enter to send, Shift+Enter for a new line. Paste images or attach up to 5 PDF, PNG or JPEG files, 2 MB each.</p>
           {submitError && (
             <p role="alert" className="mt-1 text-[12px] text-red-700" data-testid="assistant-submit-error">{submitError}</p>
           )}
