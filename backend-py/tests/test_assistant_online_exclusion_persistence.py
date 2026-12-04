@@ -10,6 +10,11 @@ from app.services import scrape_assistant as service
 from tests.test_assistant_eligibility import seed_thread, store, assistant_postgres
 
 
+# A plain category removal uses stored Study Mode; these tests cover the
+# explicit official-page check path.
+PAGE_CHECK = "check pages and reject online only courses"
+
+
 async def setup(store, count=3, prompt="reject online only courses", auto=True):
     await seed_thread(store)
     async with store() as db:
@@ -115,7 +120,7 @@ async def test_complaint_checks_every_row_and_only_prepares_confirmation(store, 
 
 @pytest.mark.asyncio
 async def test_interrupted_check_continues_without_rechecking_settled_rows(store, monkeypatch):
-    ctx = await setup(store)
+    ctx = await setup(store, prompt=PAGE_CHECK)
     clock = [0]
     called = []
     async def check(*args):
@@ -125,7 +130,7 @@ async def test_interrupted_check_continues_without_rechecking_settled_rows(store
         return None, "mixed_mode"
     monkeypatch.setattr(eligibility, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(online, "check", check)
-    await eligibility.run(service, "eligibility", "turn", "owner", ctx, "reject online only courses")
+    await eligibility.run(service, "eligibility", "turn", "owner", ctx, PAGE_CHECK)
     async with store() as db:
         thread = await db.get(ScrapeAssistantThread, "eligibility")
         assert thread.status == "queued"
@@ -133,7 +138,7 @@ async def test_interrupted_check_continues_without_rechecking_settled_rows(store
         thread.run_id, thread.status = "continued", "researching"
         await db.commit()
     monkeypatch.setattr(eligibility.time, "monotonic", lambda: 0)
-    await eligibility.run(service, "eligibility", "turn", "continued", ctx, "reject online only courses")
+    await eligibility.run(service, "eligibility", "turn", "continued", ctx, PAGE_CHECK)
     assert sorted(called) == [1, 2, 3]
     async with store() as db:
         thread = await db.get(ScrapeAssistantThread, "eligibility")
@@ -142,7 +147,7 @@ async def test_interrupted_check_continues_without_rechecking_settled_rows(store
 
 @pytest.mark.asyncio
 async def test_continuation_preserves_original_versions_even_when_context_is_refreshed(store, monkeypatch):
-    ctx = await setup(store, count=1)
+    ctx = await setup(store, count=1, prompt=PAGE_CHECK)
     # Simulate a saved, interrupted check followed by a staff delivery edit.
     async with store() as db:
         thread = await db.get(ScrapeAssistantThread, "eligibility")
@@ -156,7 +161,7 @@ async def test_continuation_preserves_original_versions_even_when_context_is_ref
     async def check(*args):
         return "Location: Online", "checked"
     monkeypatch.setattr(online, "check", check)
-    await eligibility.run(service, "eligibility", "turn", "owner", refreshed, "reject online only courses")
+    await eligibility.run(service, "eligibility", "turn", "owner", refreshed, PAGE_CHECK)
     async with store() as db:
         row = await db.get(ScrapedCourse, 1)
         assert row.status == "pending" and row.study_mode == "On Campus"
@@ -165,7 +170,7 @@ async def test_continuation_preserves_original_versions_even_when_context_is_ref
 @pytest.mark.asyncio
 @pytest.mark.parametrize("engine", ["legacy", "v2"])
 async def test_real_turn_dispatch_runs_existing_row_operation_before_either_model_engine(store, monkeypatch, engine):
-    ctx = await setup(store, count=1)
+    ctx = await setup(store, count=1, prompt=PAGE_CHECK)
     async with store() as db:
         thread = await db.get(ScrapeAssistantThread, "eligibility")
         thread.messages = [dict(thread.messages[0], _engine=engine)]

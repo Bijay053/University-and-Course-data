@@ -129,8 +129,15 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
         from app.services.assistant_non_course import selection
         rows = selection(prompt, ctx["samples"])
     if online:
-        from app.services.assistant_online_exclusion import selection
+        from app.services.assistant_online_exclusion import selection, stored_mode_results
         rows = selection(prompt, ctx["samples"])
+        stored = stored_mode_results(prompt, rows, ctx["samples"])
+        if stored is not None:
+            # A category removal uses the Study Mode already in the pending
+            # review; it never re-fetches or re-scrapes course pages.
+            await persist(service, thread_id, turn_id, run_id,
+                          {**ctx, "_storedMode": True}, rows, stored)
+            return
     if not rows:
         await service.save_research_reply(thread_id, turn_id, run_id, {
             "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
@@ -422,24 +429,33 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
                 raise RuntimeError("Exclusion persistence could not be verified")
         checked = sum(state in {"checked", "mixed_mode", "on_campus", "unverified"}
                       for _, state in results.values())
-        summary = (f"Checked {checked}/{len(rows)} requested pending records. "
-                   f"Excluded {len(excluded)} confirmed {label} records; "
-                   f"retained {len(rows) - len(excluded)}. "
-                   "Retained records are not automatically verified as internationally eligible. "
-                   "Nothing was permanently deleted or published.")
-        if online:
-            counts = {state: sum(s == state for _, s in results.values())
-                      for state in {"mixed_mode", "on_campus", "unverified", "unavailable"}}
-            summary += (f" Mixed delivery: {counts['mixed_mode']}; on-campus: {counts['on_campus']}; "
-                        f"unverified: {counts['unverified']}; unavailable: {counts['unavailable']}. "
-                        + ("All existing pending reviews for this university were in scope; "
-                         if ctx.get("_providerWide") else "Only this existing pending review was checked; ")
-                        + "no catalogue discovery was run.")
-            if update_delivery:
-                summary += f" Verified mode/location fields updated on {len(updated)} records."
-        if not allowed and (candidates or not online):
-            summary += (" Review and confirm the evidenced exclusions below." if confirmation else
-                        " Changes were blocked because automatic execution or permission was unavailable.")
+        if ctx.get("_storedMode"):
+            summary = (f"Removed {len(excluded)} online-only courses from the pending list "
+                       "(Study Mode: Online). Undo is available."
+                       if excluded else "No pending course has Study Mode Online. Nothing changed.")
+            if not allowed and candidates:
+                summary = (f"{candidates} pending courses have Study Mode Online. "
+                           + ("Confirm below to remove them." if confirmation else
+                              "Not removed: automatic changes or permission were unavailable."))
+        else:
+            summary = (f"Checked {checked}/{len(rows)} requested pending records. "
+                       f"Excluded {len(excluded)} confirmed {label} records; "
+                       f"retained {len(rows) - len(excluded)}. "
+                       "Retained records are not automatically verified as internationally eligible. "
+                       "Nothing was permanently deleted or published.")
+            if online:
+                counts = {state: sum(s == state for _, s in results.values())
+                          for state in {"mixed_mode", "on_campus", "unverified", "unavailable"}}
+                summary += (f" Mixed delivery: {counts['mixed_mode']}; on-campus: {counts['on_campus']}; "
+                            f"unverified: {counts['unverified']}; unavailable: {counts['unavailable']}. "
+                            + ("All existing pending reviews for this university were in scope; "
+                             if ctx.get("_providerWide") else "Only this existing pending review was checked; ")
+                            + "no catalogue discovery was run.")
+                if update_delivery:
+                    summary += f" Verified mode/location fields updated on {len(updated)} records."
+            if not allowed and (candidates or not online):
+                summary += (" Review and confirm the evidenced exclusions below." if confirmation else
+                            " Changes were blocked because automatic execution or permission was unavailable.")
         items = [dict(i) for i in thread.activity]
         service.finish_running(items)
         items.append(service.event("Eligibility results saved", status="completed", detail=summary))
@@ -462,6 +478,7 @@ async def persist(service, thread_id, turn_id, run_id, ctx, rows, results, *, co
                     **({"_eligibilityKind": "non_course" if non_course else "online"} if online or non_course else {}),
                     "_providerWide": bool(ctx.get("_providerWide")),
                     "_updateDelivery": bool(update_delivery),
+                    "_storedMode": bool(ctx.get("_storedMode")),
                 }, "_rows": rows, "_results": results, "_turnId": turn_id,
                 "_configVersion": ctx.get("config_version"), "_undo": undo,
             }],

@@ -89,6 +89,29 @@ def selection(prompt, samples):
     return samples if re.search(r"\b(?:courses|records|rows|all|every)\b", positive, re.I) else []
 
 
+def stored_mode_results(prompt, rows, samples):
+    """Category removals ("remove online only courses") use stored pending data.
+
+    Returns per-row results without fetching pages, or None when the request
+    names specific rows/URLs/courses or asks to correct delivery fields, which
+    still need the official-page check.
+    """
+    if not re.match(r"\s*(?:please\s+)?(?:remove|exclude|reject|delete)\b", prompt, re.I):
+        return None
+    if not rows or len(rows) != len(samples) or re.search(
+            r"https?://|\b(?:rows?|records?|ids?)\s*#?\s*\d"
+            r"|\b(?:add|update|correct|set|verify|check)\b", prompt, re.I):
+        return None
+    results = {}
+    for row in rows:
+        mode = (row.get("studyMode") or "").strip()
+        if mode.casefold() == "online":
+            results[row["id"]] = ("Study Mode: Online (stored pending value)", "checked")
+        else:
+            results[row["id"]] = (None, "mixed_mode" if mode.casefold() == "blended" else "on_campus")
+    return results
+
+
 def evidence(html, url):
     """Derive a bounded proof from course-owned DOM, not joined cache excerpts."""
     from app.services.scraper.extractors.course_header_delivery import course_header_delivery, _mode

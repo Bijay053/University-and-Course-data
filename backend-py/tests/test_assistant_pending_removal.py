@@ -199,20 +199,39 @@ def test_online_only_category_goes_to_online_exclusion_not_named_removal(prompt)
 
 
 @pytest.mark.asyncio
-async def test_online_only_category_checks_whole_pending_review():
+async def test_online_only_category_uses_stored_mode_without_fetching(monkeypatch):
     from types import SimpleNamespace
-    from app.services import assistant_eligibility
-    calls, replies = [], []
+    from app.services import assistant_eligibility, assistant_online_exclusion
+    rows = [{"id": 1, "name": "A", "url": "https://x/a", "studyMode": "Online"},
+            {"id": 2, "name": "B", "url": "https://x/b", "studyMode": "On Campus"},
+            {"id": 3, "name": "C", "url": "https://x/c", "studyMode": "Blended"}]
+    calls, persisted = [], []
 
     async def context(job_id, *, provider_wide=False):
         calls.append(provider_wide)
-        return {"samples": [], "job": {"id": job_id}}
+        return {"samples": rows, "job": {"id": job_id}, "versions": {}}
 
-    async def save_research_reply(*args, **kwargs):
-        replies.append(args)
-    service = SimpleNamespace(context=context, save_research_reply=save_research_reply,
-                              now=lambda: __import__("datetime").datetime(2026, 1, 1))
+    async def no_fetch(*args, **kwargs):
+        raise AssertionError("category removal must not fetch course pages")
+
+    async def persist(service, thread_id, turn_id, run_id, ctx, selected, results, **kw):
+        persisted.append((ctx.get("_storedMode"), [r["id"] for r in selected], results))
+    monkeypatch.setattr(assistant_online_exclusion, "check", no_fetch)
+    monkeypatch.setattr(assistant_eligibility, "persist", persist)
+    service = SimpleNamespace(context=context)
     await assistant_eligibility.run(service, "t", "turn", "run",
                                     {"samples": [], "job": {"id": "job"}, "_eligibilityKind": "online"},
                                     "remove online only courses from pending courses list")
-    assert calls == [True] and replies
+    assert calls == [True]
+    stored, ids, results = persisted[0]
+    assert stored and ids == [1, 2, 3]
+    assert results[1][1] == "checked" and results[1][0]
+    assert results[2] == (None, "on_campus") and results[3] == (None, "mixed_mode")
+
+
+def test_named_or_verify_requests_still_use_official_pages():
+    from app.services.assistant_online_exclusion import stored_mode_results
+    rows = [{"id": 1, "studyMode": "Online"}, {"id": 2, "studyMode": "On Campus"}]
+    assert stored_mode_results("remove online only courses", rows, rows)
+    assert stored_mode_results("check all pending courses and exclude online-only courses", rows, rows) is None
+    assert stored_mode_results("remove online-only course https://x/a", rows[:1], rows) is None
