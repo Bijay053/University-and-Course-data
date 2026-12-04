@@ -26,7 +26,8 @@ def requested(prompt):
     # A category such as "online only courses" belongs to the online-exclusion
     # handler, which finds the matching rows itself; it is not a named entry.
     from app.services.assistant_online_exclusion import intent as online_intent
-    if online_intent(prompt, []):
+    from app.services.assistant_stored_category import category
+    if online_intent(prompt, []) or category(prompt):
         return False
     command = bool(re.search(
         r"(?:^|[.!?\n]\s*)\s*(?:please\s+|(?:can|could|would)\s+you\s+(?:please\s+)?)?"

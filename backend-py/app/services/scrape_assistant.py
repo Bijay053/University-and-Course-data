@@ -322,6 +322,11 @@ async def investigate(thread_id: str, turn_id: str):
             from app.services.live_scrape_diagnostics import handle as live_diagnostics
             from app.services import scrape_assistant as service
             from app.services.assistant_pending_removal import requested as pending_removal_requested, handle as remove_pending
+            from app.services import assistant_stored_category
+            if assistant_stored_category.category(requested["content"]):
+                ctx = await context(claimed_thread.job_id)
+                if await assistant_stored_category.handle(service, thread_id, turn_id, run_id, ctx, requested["content"]):
+                    return
             if pending_removal_requested(requested["content"]):
                 ctx = await context(claimed_thread.job_id)
                 if await remove_pending(service, thread_id, turn_id, run_id, ctx, requested["content"]):

@@ -736,8 +736,9 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         from datetime import datetime
         from app.models import ScrapeFeedback
         records = (await db.execute(select(ScrapedCourse).where(
+            # Pending lists span a university's resume chain; ids, university
+            # and the exact excluded version fence the restore.
             ScrapedCourse.id.in_([r["id"] for r in action["_undo"]]),
-            ScrapedCourse.scrape_job_id == job_id,
             ScrapedCourse.university_id == job.university_id,
         ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
         originals = {r["id"]: r for r in action["_undo"]}
