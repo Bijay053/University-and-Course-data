@@ -117,7 +117,11 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
     non_course = ctx.get("_eligibilityKind") == "non_course"
     label = "non-course information-page" if non_course else "online-only" if online else "domestic-only"
     cache_key = "_nonCourseEligibilityChecks" if non_course else "_onlineEligibilityChecks" if online else "_eligibilityChecks"
-    if online and ctx.get("job", {}).get("id") and re.search(r"\b(?:all|every)\s+(?:pending\s+)?courses?\b", prompt, re.I):
+    # "online only courses" names a category, so it covers the whole pending
+    # review, not only the conversational research sample.
+    if online and ctx.get("job", {}).get("id") and re.search(
+            r"\b(?:all|every)\s+(?:pending\s+)?courses?\b|\bonline[- ]only\s+(?:courses|records|rows)\b",
+            prompt, re.I):
         ctx = {**await service.context(ctx["job"]["id"], provider_wide=True),
                "_eligibilityKind": "online"}
     rows = scope(prompt, ctx["samples"])

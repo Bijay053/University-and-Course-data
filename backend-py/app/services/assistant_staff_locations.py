@@ -216,10 +216,11 @@ async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
                     "content":"No location changed: "+str(exc),"sources":[],"actions":[],
                 },detail="Location removal refused.")
                 return True
-            content=action["resultSummary"]+"\n\n"+"\n".join(
-                f"- {t['id']}: {t['name']} — {t['before']} → {t['after'] or 'empty'}" for t in targets[:60])
-            if len(targets)>60:
-                content+=f"\n- …and {len(targets)-60} more"
+            # Keep the reply as short as the request; row details live in the audit log.
+            emptied=sum(not t["after"] for t in targets)
+            content=f"Removed {', '.join(parts)} from Course Location in {len(targets)} courses."
+            if emptied:
+                content+=(" 1 course now has no location." if emptied==1 else f" {emptied} courses now have no location.")
         thread.messages=list(thread.messages)+[{"role":"assistant","turnId":turn_id,
             "createdAt":service.now().isoformat(),"content":content,"sources":[],
             "actions":[action,undo_proposal(action)] if targets else []}]

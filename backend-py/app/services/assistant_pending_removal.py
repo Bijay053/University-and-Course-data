@@ -23,6 +23,11 @@ def requested(prompt):
     positive, _ = _positive(prompt)
     from app.services.assistant_non_course import requested as non_course_requested
     text = re.sub(r"https://[^\s<>]+", " ", positive)
+    # A category such as "online only courses" belongs to the online-exclusion
+    # handler, which finds the matching rows itself; it is not a named entry.
+    from app.services.assistant_online_exclusion import intent as online_intent
+    if online_intent(prompt, []):
+        return False
     command = bool(re.search(
         r"(?:^|[.!?\n]\s*)\s*(?:please\s+|(?:can|could|would)\s+you\s+(?:please\s+)?)?"
         r"(?:remove|delete|exclude|reject)\b"

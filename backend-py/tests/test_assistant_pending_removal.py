@@ -185,3 +185,34 @@ async def test_direct_removal_is_idempotent_and_undo_restores_pending_state(stor
         row = await db.get(ScrapedCourse, 1)
         assert row.status == "pending" and row.rejection_reason is None and row.reviewed_at is None
         assert row.course_name == "Foundation Years" and row.international_fee == 9790
+
+
+@pytest.mark.parametrize("prompt", [
+    "remove online only courses from pending courses list",
+    "Remove online-only courses from the pending list",
+])
+def test_online_only_category_goes_to_online_exclusion_not_named_removal(prompt):
+    from app.services.assistant_pending_removal import requested
+    from app.services.assistant_online_exclusion import intent
+    assert not requested(prompt)
+    assert intent(prompt, []) and intent(prompt, [])["execute"]
+
+
+@pytest.mark.asyncio
+async def test_online_only_category_checks_whole_pending_review():
+    from types import SimpleNamespace
+    from app.services import assistant_eligibility
+    calls, replies = [], []
+
+    async def context(job_id, *, provider_wide=False):
+        calls.append(provider_wide)
+        return {"samples": [], "job": {"id": job_id}}
+
+    async def save_research_reply(*args, **kwargs):
+        replies.append(args)
+    service = SimpleNamespace(context=context, save_research_reply=save_research_reply,
+                              now=lambda: __import__("datetime").datetime(2026, 1, 1))
+    await assistant_eligibility.run(service, "t", "turn", "run",
+                                    {"samples": [], "job": {"id": "job"}, "_eligibilityKind": "online"},
+                                    "remove online only courses from pending courses list")
+    assert calls == [True] and replies

@@ -78,7 +78,8 @@ async def test_removal_applies_to_pending_rows_only_with_audit_and_undo(store):
         thread = await db.get(ScrapeAssistantThread, "eligibility")
         action, undo = thread.messages[-1]["actions"]
         assert action["state"] == "completed" and action["courseCount"] == 14
-        assert "No courses were re-scraped" in thread.messages[-1]["content"]
+        assert thread.messages[-1]["content"] == (
+            "Removed Distance learning, Blended learning from Course Location in 14 courses. 1 course now has no location.")
         audits = (await db.execute(select(CourseAuditLog))).scalars().all()
         assert len(audits) == 14 and all(a.field_key == "course_location" for a in audits)
         await confirm_action("source", undo["id"], ConfirmBody(confirm=True), db, {"id": 77})
