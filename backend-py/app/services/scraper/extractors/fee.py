@@ -1142,6 +1142,68 @@ _ROW_PARTTIME_RE = re.compile(r"Part[\s\-]?time",                re.IGNORECASE)
 _ROW_YEAR_RE    = re.compile(r"20(\d{2})")
 
 
+_FEE_STATUS_HDR_RE = re.compile(r"^\s*fee\s+status\s*$", re.IGNORECASE)
+_ACADEMIC_YEAR_HDR_RE = re.compile(r"^\s*(20\d{2})\s*[/\-–]\s*(?:20)?\d{2}\s*$")
+_UK_HOME_STATUS_RE = re.compile(
+    r"\b(?:Scotland|Scottish|England|Wales|Northern\s+Ireland|N\.?\s*Ireland|"
+    r"Home|UK|RUK|Rest\s+of\s+(?:the\s+)?UK)\b",
+    re.IGNORECASE,
+)
+
+
+_FEE_STATUS_INTL_UNPUBLISHED = object()
+
+
+def _fee_status_year_table(
+    rows: "list[list[str]]",
+) -> "tuple[int, int, str] | object | None":
+    """Return (year, amount, ctx) for a Fee Status × academic-year table.
+
+    Requires a header row ``Fee Status | YYYY/YY | ...``, at least one
+    home-status row (Scotland / England / Home …) and an exact
+    ``International`` / ``Overseas`` row label.  Returns ``None`` when the
+    layout does not match or the International row has no published amount
+    (e.g. all TBC) — an unpublished fee is not evidence of no offering;
+    the caller receives ``_FEE_STATUS_INTL_UNPUBLISHED`` and fails closed
+    instead of letting the text scanner borrow a home-status amount.
+    """
+    header = rows[0]
+    if len(header) < 2 or not _FEE_STATUS_HDR_RE.match(header[0]):
+        return None
+    year_cols: dict[int, int] = {}
+    for ci, cell in enumerate(header[1:], start=1):
+        m = _ACADEMIC_YEAR_HDR_RE.match(cell)
+        if m:
+            year_cols[ci] = int(m.group(1))
+    if not year_cols:
+        return None
+    intl_row = None
+    has_home = False
+    for row in rows[1:]:
+        label = row[0] if row else ""
+        if re.fullmatch(r"\s*(?:International|Overseas)\s*", label, re.IGNORECASE):
+            if intl_row is not None:
+                return None  # ambiguous: several International rows
+            intl_row = row
+        elif _UK_HOME_STATUS_RE.search(label) and not _ROW_INTL_RE.search(label):
+            has_home = True
+    if intl_row is None or not has_home:
+        return None
+    best: "tuple[int, int, str] | None" = None
+    for ci, year in year_cols.items():
+        if ci >= len(intl_row):
+            continue
+        am = _AMOUNT_RE.search(intl_row[ci])
+        if not am:
+            continue
+        amount = _parse_amount(am.group(2) or am.group(3) or "")
+        if amount is None or amount < 5_000:
+            continue
+        if best is None or year > best[0]:
+            best = (year, amount, f"fee-status table {header[ci]}: International | {intl_row[ci]}")
+    return best if best is not None else _FEE_STATUS_INTL_UNPUBLISHED
+
+
 def _extract_fee_table_row(
     html: str,
 ) -> "tuple[int, str] | object | None":
@@ -1170,6 +1232,7 @@ def _extract_fee_table_row(
     best_amount: int | None = None
     best_ctx: str | None = None
     found_fee_table = False
+    fee_status_unpublished = False
 
     for table in soup.find_all("table"):
         # Flatten each <tr> into a list of stripped cell-text values.
@@ -1183,6 +1246,29 @@ def _extract_fee_table_row(
                 rows.append(cells)
 
         if len(rows) < 2:
+            continue
+
+        # ── Fee-status × academic-year layout (Scottish universities) ─────────
+        # Abertay publishes, e.g.:
+        #   Fee Status | 2026/27 | 2027/28
+        #   Scotland   | £7,900  | £8,300
+        #   England/Wales/N Ireland/Rep of Ireland | £10,400 | £10,400
+        #   International | £18,950 | £18,950*
+        # No row says Full/Part time, so the row-label check below never
+        # fires and the flat-text scanner picked the first (Scotland) amount
+        # because an "International" heading precedes the table.  Read the
+        # International row by column, latest year with a published amount.
+        _fs = _fee_status_year_table(rows)
+        if _fs is _FEE_STATUS_INTL_UNPUBLISHED:
+            fee_status_unpublished = True
+            continue
+        if _fs is not None:
+            _fs_year, _fs_amount, _fs_ctx = _fs
+            found_fee_table = True
+            if _fs_year > best_year or (
+                _fs_year == best_year and _fs_amount > (best_amount or 0)
+            ):
+                best_year, best_amount, best_ctx = _fs_year, _fs_amount, _fs_ctx
             continue
 
         # A table qualifies as a structured fee table when ≥1 data row
@@ -1341,6 +1427,8 @@ def _extract_fee_table_row(
                 best_amount = amount
                 best_ctx = row_text
 
+    if best_amount is None and fee_status_unpublished:
+        return _FEE_STATUS_INTL_UNPUBLISHED
     if not found_fee_table:
         return None
     if best_amount is None:
@@ -3424,6 +3512,10 @@ async def extract(
         _fee_table_host.endswith(".ac.uk") or _fee_table_host == "ac.uk"
     )
     _table_result = _extract_fee_table_row(html) if _is_uk_fee_table_host else None
+    if _table_result is _FEE_STATUS_INTL_UNPUBLISHED:
+        # International row present but not yet priced (e.g. TBC): no fee,
+        # and never fall through to home-status amounts on the same page.
+        return []
     if _table_result is _FEE_TABLE_FOUND_NO_INTL:
         # Structured fee table exists but has NO International + Full-time row
         # (e.g. a part-time-only course like HNC Building Studies — Home /
