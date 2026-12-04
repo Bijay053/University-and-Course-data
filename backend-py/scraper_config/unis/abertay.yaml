@@ -1,0 +1,67 @@
+# Abertay University (Dundee, Scotland)
+# Hostname: www.abertay.ac.uk
+#
+# ── Why this file exists ─────────────────────────────────────────────────────
+# Abertay has no sitemap.xml (404).  Without seeds, discovery BFS-crawled
+# /courses/undergraduate, general /study-apply/ pages and the tuition-fees
+# page, and found only 52 raw candidates (≈10 of 56 undergraduate degrees),
+# so most courses offered to international students were never scraped.
+#
+# The full catalogue is the Funnelback-powered /course-search listing:
+# "140 results", 10 per page, pages ?pageNumber=1 … 14 (verified 2026-12-04):
+#   undergraduate 56, postgraduate-taught 34, postgraduate-research 33,
+#   online-masters-degrees 14, preparation-courses 3.
+# Each result card links through search.abertay.ac.uk/s/redirect?…&url=<target>;
+# _unwrap_funnelback_redirect() resolves these to
+# https://www.abertay.ac.uk/course-search/<level>/<slug>/ before filtering.
+#
+# Preparation courses (Ahead, college transition, pre-sessional English) are
+# not degree programmes and are excluded.  Online masters stay discoverable;
+# the global online-only filter keeps them for flagged review only.
+# ─────────────────────────────────────────────────────────────────────────────
+
+discovery:
+  skip_sitemap_fallback: true
+  use_wayback: false
+  skip_browser_discovery: true
+
+  seed_urls:
+    - https://www.abertay.ac.uk/course-search?pageNumber=1
+    - https://www.abertay.ac.uk/course-search?pageNumber=2
+    - https://www.abertay.ac.uk/course-search?pageNumber=3
+    - https://www.abertay.ac.uk/course-search?pageNumber=4
+    - https://www.abertay.ac.uk/course-search?pageNumber=5
+    - https://www.abertay.ac.uk/course-search?pageNumber=6
+    - https://www.abertay.ac.uk/course-search?pageNumber=7
+    - https://www.abertay.ac.uk/course-search?pageNumber=8
+    - https://www.abertay.ac.uk/course-search?pageNumber=9
+    - https://www.abertay.ac.uk/course-search?pageNumber=10
+    - https://www.abertay.ac.uk/course-search?pageNumber=11
+    - https://www.abertay.ac.uk/course-search?pageNumber=12
+    - https://www.abertay.ac.uk/course-search?pageNumber=13
+    - https://www.abertay.ac.uk/course-search?pageNumber=14
+    - https://www.abertay.ac.uk/course-search?pageNumber=15
+    - https://www.abertay.ac.uk/course-search?pageNumber=16
+
+  listing_only_patterns:
+    - '(?i)/course-search/?(\?.*)?$'
+
+  allow_url_patterns:
+    - '(?i)/course-search'
+
+  force_candidate_url_patterns:
+    - '(?i)/course-search/(undergraduate|postgraduate-taught|postgraduate-research|online-masters-degrees)/[a-z0-9-]+/?$'
+
+  course_detail_url_patterns:
+    - '(?i)/course-search/(undergraduate|postgraduate-taught|postgraduate-research|online-masters-degrees)/[a-z0-9-]+/?$'
+
+  block_url_patterns:
+    - '(?i)/course-search/preparation-courses/'
+    - '(?i)studyLevel='
+
+  bfs_page_budget: 30
+  expected_min_courses: 120
+
+extraction:
+  fees:
+    default_currency: GBP
