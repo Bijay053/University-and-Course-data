@@ -70,5 +70,17 @@ extraction:
     # whose H1 carries a subtitle instead of "MSc by Research, MPhil, PhD"
     # (e.g. food-drink-science-technology, human-nutrition-…).
     skip_degree_qualifier_check: true
+  study_mode:
+    # Every Abertay page carries "chat online" / "Apply online" utility copy
+    # and campus marketing ("Made on Campus"), so the keyword rule labelled
+    # 31 undergraduate, 33 research and 6 taught campus courses Online.
+    suppress_nav_rule: true
+  text_cleaning:
+    field_overrides:
+      # Abertay's dedicated Online Master's catalogue section is the
+      # university's own delivery classification for these programmes.
+      - url_regex: '/course-search/online-masters-degrees/[a-z0-9-]+/?$'
+        field: study_mode
+        value: Online
   fees:
     default_currency: GBP

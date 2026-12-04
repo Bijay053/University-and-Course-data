@@ -85,3 +85,16 @@ def test_verified_recipe_wins_over_production_generated_stub(tmp_path):
 
 def test_exact_course_pages_skip_name_only_qualifier_rejection():
     assert _cfg().extraction.staging.skip_degree_qualifier_check is True
+
+
+def test_study_mode_keyword_rule_suppressed_and_online_section_authoritative():
+    import re
+    cfg = _cfg()
+    assert cfg.extraction.study_mode.suppress_nav_rule is True
+    overrides = cfg.extraction.text_cleaning.field_overrides
+    assert [(o.field, o.value) for o in overrides] == [("study_mode", "Online")]
+    rx = overrides[0].url_regex
+    assert re.search(rx, "https://www.abertay.ac.uk/course-search/online-masters-degrees/mba-with-fintech/")
+    for campus in ("undergraduate/strength-and-conditioning", "postgraduate-taught/global-mba",
+                   "postgraduate-research/marketing"):
+        assert not re.search(rx, f"https://www.abertay.ac.uk/course-search/{campus}/")
