@@ -5,7 +5,7 @@ _ALTERNATIVES = frozenset(
     test + "_" + skill for test in ("pte", "toefl")
     for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")
 )
-_UNVERIFIED = r"(?:unverified|unverify|un-verified|unversified|unverfied|unverifed|not\s+verified)"
+_UNVERIFIED = r"(?:unverified|unverify|un-verified|unversified|universified|univerified|unverfied|unverifed|not\s+verified)"
 _ALT_TEST = r"(?:pte|toefl|tofel)"
 
 
@@ -83,9 +83,29 @@ def _example_and_others(text):
                 missing_only=False, fee_filter=None, unverified_english_only=True)
 
 
+def _which_unverified(text):
+    """"verify ielts which is only unverified in pending courses": the
+    "only" limits the request to the unverified cohort; it never widens it."""
+    if re.search(r"https?://|\b(?:row|record)\s*#?\s*\d|#\d|\b(?:except|excluding|exclude|"
+                 r"preview|read[- ]only|do not|don't|dont|never|without|remove|delete|"
+                 r"approve|publish|add|discover)\b", text, re.I):
+        return None
+    if not re.fullmatch(
+        rf"(?:please\s+)?(?:verify|check|fix|correct|review)\s+(?:all\s+)?(?:the\s+)?"
+        rf"(?:english(?:\s+language)?\s+|ielts\s+)(?:requirements?\s+)?(?:scores?\s+)?"
+        rf"(?:which|that|where)\s+(?:is|are)\s+(?:only\s+|still\s+)?{_UNVERIFIED}"
+        rf"(?:\s+(?:in|from|for|on)\s+(?:the\s+|this\s+)?"
+        rf"(?:pending(?:\s+(?:courses?|list|review|courses?\s+list))?|review|list))?",
+        text, re.I,
+    ):
+        return None
+    return dict(fields={"ielts_overall"}, names=None, scope="review",
+                missing_only=False, fee_filter=None, unverified_english_only=True)
+
+
 def request(prompt):
     text = prompt.strip().rstrip(".!").strip()
-    informal = _informal(text) or _example_and_others(text)
+    informal = _informal(text) or _example_and_others(text) or _which_unverified(text)
     if informal:
         return informal
     # A named example can precede an explicit review-wide instruction. Do not

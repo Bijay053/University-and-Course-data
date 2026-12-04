@@ -28,6 +28,9 @@ ROWS = [
     "Check all unverified English scores and verify them.",
     "Verify unverified IELTS scores in this review",
     "Fix all unverified English requirement scores",
+    "verify ielts which is only universified in pending courses",
+    "verify IELTS which is only unverified in pending courses",
+    "check ielts scores that are unverified",
 ])
 def test_unverified_review_scope_is_not_limited_to_the_named_example(prompt):
     request = parse(prompt)
@@ -156,3 +159,12 @@ def test_example_course_plus_other_unverified_courses_targets_only_unverified_ro
 def test_example_and_others_form_rejects_selectors_and_other_actions(prompt):
     request = parse(prompt)
     assert request is None or not request.get("unverified_english_only")
+
+
+@pytest.mark.parametrize("prompt", [
+    "verify ielts which is only unverified in pending courses except Nursing",
+    "verify ielts which is only unverified in row 12",
+    "verify ielts which is unverified and remove the rest",
+])
+def test_which_unverified_form_rejects_selectors_and_other_actions(prompt):
+    assert not (parse(prompt) or {}).get("unverified_english_only")
