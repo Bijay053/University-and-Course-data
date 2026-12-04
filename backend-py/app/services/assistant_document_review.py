@@ -375,7 +375,7 @@ async def review(thread_id, turn_id, run_id, thread, message, *, _source=None, _
                     from app.services.scraper.requirement_status import effective_requirement_status
                     profile = checked_profile(row, candidate, source, page)
                     if (profile and not profile.get("bandConstraint")
-                            and effective_requirement_status(row)["englishComponents"]["state"] != "verified"):
+                            and effective_requirement_status(row)["englishComponents"]["state"] not in ("verified", "overall_only")):
                         fixed_profile = {k: profile[k] for k in ("id", "scores", "headerQuote", "quote")}
                 changes = [{**c, "oldValue": getattr(row, c["field"])} for c in changes
                            if fixed_profile or getattr(row, c["field"]) != c["newValue"]]

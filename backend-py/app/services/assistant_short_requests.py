@@ -185,7 +185,7 @@ def resolve(request, samples):
         result = {**result, "rows": [row for row in result["rows"] if location_missing(row)]}
     if result["state"] == "resolved" and request.get("unverified_english_only"):
         result = {**result, "rows": [row for row in result["rows"]
-                                    if row.get("englishVerification") != "verified"]}
+                                    if row.get("englishVerification") not in ("verified", "overall_only")]}
     return result
 
 

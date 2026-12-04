@@ -1679,6 +1679,19 @@ describe("Scraping repair reviewer", () => {
     expect(requirementRepairFields({ requirementStatus: status })).toEqual(["english_requirements"]);
   });
 
+  it("keeps the overall-only IELTS state without requesting a band repair", () => {
+    const status = normalizeRequirementStatus({
+      academic: { state: "missing" },
+      englishComponents: {
+        state: "overall_only",
+        sourceUrl: "https://uni.test/entry",
+        missingFields: ["ielts_listening", "ielts_speaking", "ielts_writing", "ielts_reading"],
+      },
+    });
+    expect(status?.englishComponents.state).toBe("overall_only");
+    expect(requirementRepairFields({ requirementStatus: status })).not.toContain("english_requirements");
+  });
+
   it("renders qualification evidence and IELTS component gaps even with an overall score", async () => {
     const review = initialReview();
     review.courses = [{

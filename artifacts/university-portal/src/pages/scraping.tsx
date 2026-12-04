@@ -316,7 +316,7 @@ const SAVED_FEE_FIELDS = [
   "feeVariants", "fee_variants", "intakeFeeSchedules", "extractionMethod", "extraction_method",
 ] as const satisfies readonly (keyof StagedCourse)[];
 type RequirementState = "numeric" | "qualification_based" | "missing" | "unverified";
-type EnglishRequirementState = "verified" | "missing" | "not_required" | "unknown";
+type EnglishRequirementState = "verified" | "overall_only" | "missing" | "not_required" | "unknown";
 type CourseRequirementStatus = {
   academic: {
     state: RequirementState;
@@ -346,7 +346,7 @@ export function normalizeRequirementStatus(value: unknown): CourseRequirementSta
     : {};
   const missingFieldsValue = englishRaw.missingFields ?? englishRaw.missing_fields;
   const academicStates = new Set<RequirementState>(["numeric", "qualification_based", "missing", "unverified"]);
-  const englishStates = new Set<EnglishRequirementState>(["verified", "missing", "not_required", "unknown"]);
+  const englishStates = new Set<EnglishRequirementState>(["verified", "overall_only", "missing", "not_required", "unknown"]);
   const academicState = academicRaw.state;
   const englishState = englishRaw.state;
   if (!academicStates.has(academicState as RequirementState)
@@ -4697,6 +4697,14 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                                   IELTS verified
                                 </span>
                               )}
+                              {course.requirementStatus?.englishComponents.state === "overall_only" && (
+                                <span
+                                  className="text-[10px] font-medium leading-tight text-green-700"
+                                  title="The official course page states this IELTS overall score and publishes no band scores. Band fields are left blank, not defaulted."
+                                >
+                                  IELTS verified (overall only)
+                                </span>
+                              )}
                               {course.requirementStatus?.englishComponents.state === "unknown" && (
                                 <span
                                   className="mt-0.5 text-[10px] font-medium text-amber-700"
@@ -4705,7 +4713,8 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                                   Unverified
                                 </span>
                               )}
-                              {course.requirementStatus?.englishComponents.missingFields?.length ? (
+                              {course.requirementStatus?.englishComponents.state !== "overall_only"
+                                && course.requirementStatus?.englishComponents.missingFields?.length ? (
                                 <span className="mt-0.5 max-w-[130px] text-[10px] font-medium leading-tight text-amber-700">
                                   Missing: {course.requirementStatus.englishComponents.missingFields
                                     .map(readableRequirementField).join(", ")}

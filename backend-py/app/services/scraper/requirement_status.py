@@ -255,6 +255,45 @@ def _component_evidence_matches(field: str, value: Any, snippet: str) -> bool:
     )
 
 
+_OVERALL_ONLY_COMPONENT_WORDS = re.compile(
+    r"\b(?:listening|reading|writing|speaking|components?|bands?|elements?|skills?|"
+    r"sub-?scores?|sections?|modules?|each|individual|any)\b",
+    re.I,
+)
+_OVERALL_ONLY_SYNTHETIC = re.compile(
+    r"\b(?:default|restored|not\s+independently\s+verified|yaml|openai|gemini|"
+    r"fallback|inferred|assumed)\b|^[\w.-]+:\s",
+    re.I,
+)
+_OVERALL_ONLY_CUE = re.compile(
+    r"\b(?:at\s+least|minimum|required?|requirement|expected|demonstrate|"
+    r"score\s+of|level)\b",
+    re.I,
+)
+
+
+def _overall_only_statement_matches(value: Any, snippet: str) -> bool:
+    """A complete official sentence stating an IELTS overall and no component rule.
+
+    Used only when every component field is blank: it records that the cited
+    course statement publishes an overall score alone. It never fills or
+    implies component scores, and a truncated, synthetic or band-mentioning
+    citation is not proof.
+    """
+    score = _score_pattern(value)
+    text = _text(snippet)
+    return bool(
+        score
+        and 20 <= len(text) < 1990
+        and re.search(r"[.!]$", text)
+        and re.search(r"\bIELTS\b", text)
+        and re.search(score, text)
+        and _OVERALL_ONLY_CUE.search(text)
+        and not _OVERALL_ONLY_COMPONENT_WORDS.search(text)
+        and not _OVERALL_ONLY_SYNTHETIC.search(text)
+    )
+
+
 def is_bounded_qualification_requirement(text: Any) -> bool:
     """Accept only concise, admission-scoped, genuine qualification language."""
     normalized = _text(text)
@@ -391,7 +430,42 @@ def build_requirement_status(
     ]
     overall = getattr(row, "ielts_overall", None)
     english: dict[str, Any]
-    if overall is not None and missing_fields:
+    if (
+        overall is not None
+        and len(missing_fields) == len(IELTS_COMPONENT_FIELDS)
+        and all(getattr(row, field, None) is None for field in IELTS_COMPONENT_FIELDS)
+    ):
+        # Staff decision: an official course statement that publishes only an
+        # overall IELTS score is verified as "overall_only". Component fields
+        # stay blank and are listed as not published, never defaulted.
+        official_base = _valid_url(source_url)
+        proof = next((
+            (url, snippet)
+            for url, snippet in _evidence_for(
+                evidence, "ielts_overall", fallback_url=source_url,
+            )
+            if official_base and _site_key(url) == _site_key(official_base)
+            and _overall_only_statement_matches(overall, snippet)
+            and not any(
+                _is_ai_method(str(item.get("method") or "").casefold())
+                for item in (evidence or ())
+                if isinstance(item, dict) and item.get("field_key") == "ielts_overall"
+                and _text(item.get("snippet") or item.get("value"))[:2000] == snippet
+            )
+        ), None)
+        if proof:
+            english = {"state": "overall_only", "sourceUrl": proof[0],
+                       "missingFields": missing_fields}
+            english["_fingerprint"] = _english_fingerprint(row, source_url=proof[0])
+        elif previous_english.get("state") == "overall_only" and (
+            _valid_url(previous_english.get("sourceUrl"))
+            and previous_english.get("_fingerprint") == _english_fingerprint(
+                row, source_url=_valid_url(previous_english.get("sourceUrl")))
+        ):
+            english = dict(previous_english)
+        else:
+            english = {"state": "missing", "missingFields": missing_fields}
+    elif overall is not None and missing_fields:
         english = {"state": "missing", "missingFields": missing_fields}
     elif overall is None:
         # Absence never proves that IELTS components are not required. There is

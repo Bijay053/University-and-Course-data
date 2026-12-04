@@ -97,7 +97,7 @@ async def handle(service, ids, thread, message, references):
             url = historical[2]
     rows = ctx["samples"]
     overall = sum(r.get("ielts") is not None for r in rows)
-    verified = sum(r.get("englishVerification") == "verified" for r in rows)
+    verified = sum(r.get("englishVerification") in ("verified", "overall_only") for r in rows)
     prefix = (f"In this review, {overall} of {len(rows)} pending rows have a stored overall IELTS "
               f"score; {verified} have verified English component requirements. An overall score "
               "and verified component requirements are separate. ")

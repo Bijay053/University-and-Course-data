@@ -53,7 +53,7 @@ async def verified_ielts_ids(db, action, job, university_id):
         ScrapedCourse.course_id.is_(None),
     ))).scalars().all()
     return {r.id for r in rows if r.id in eligible
-            and effective_requirement_status(r)["englishComponents"]["state"] == "verified"}
+            and effective_requirement_status(r)["englishComponents"]["state"] in ("verified", "overall_only")}
 
 
 def fix_outcome(action, job, verified_ids=()):

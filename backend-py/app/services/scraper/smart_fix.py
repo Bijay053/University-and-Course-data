@@ -109,7 +109,7 @@ async def include_requested_ielts_bands(analysis, requested, db, course_id):
     unverified = False
     if hasattr(row, "requirement_status"):
         from app.services.scraper.requirement_status import effective_requirement_status
-        unverified = effective_requirement_status(row)["englishComponents"]["state"] != "verified"
+        unverified = effective_requirement_status(row)["englishComponents"]["state"] not in ("verified", "overall_only")
     if not missing and not unverified:
         return analysis
     return {**analysis, "issues": [

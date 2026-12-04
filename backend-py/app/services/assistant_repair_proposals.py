@@ -28,7 +28,7 @@ def propose_verified_ielts_preview(service, prompt, ctx, sources):
     supported = [
         item for item in candidate.get("repairPreview", [])
         if item["status"] == "supported" and (
-            rows[item["id"]].get("englishVerification") != "verified"
+            rows[item["id"]].get("englishVerification") not in ("verified", "overall_only")
             or any(change["oldValue"] != change["newValue"] for change in item["changes"])
         )
     ]

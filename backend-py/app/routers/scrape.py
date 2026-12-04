@@ -3434,6 +3434,19 @@ async def re_extract_staged(
                 # Semantic resolution of the requested score applicability is
                 # real progress even though no numeric score was invented.
                 progress_fields.add("academic_score")
+            old_english_state = (
+                (previous_requirement_status or {}).get("englishComponents") or {}
+            ).get("state")
+            new_english_state = (
+                (refreshed_requirement_status or {}).get("englishComponents") or {}
+            ).get("state")
+            if (
+                new_english_state in {"verified", "overall_only"}
+                and old_english_state != new_english_state
+            ):
+                # Verifying the saved IELTS against the official statement is
+                # progress even when the score itself is unchanged.
+                progress_fields.add("ielts_overall")
         if targeted_fields is not None:
             progress_fields &= targeted_fields
         made_progress = bool(progress_fields)
