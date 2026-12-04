@@ -63,5 +63,12 @@ discovery:
   expected_min_courses: 120
 
 extraction:
+  staging:
+    # Discovery admits only exact /course-search/<level>/<slug>/ pages, so the
+    # name-only qualifier check is redundant here.  It wrongly rejected
+    # "Professional Masters in Games Development (Mprof)" and research pages
+    # whose H1 carries a subtitle instead of "MSc by Research, MPhil, PhD"
+    # (e.g. food-drink-science-technology, human-nutrition-…).
+    skip_degree_qualifier_check: true
   fees:
     default_currency: GBP

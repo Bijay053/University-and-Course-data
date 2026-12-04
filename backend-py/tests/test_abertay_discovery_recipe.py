@@ -81,3 +81,7 @@ def test_verified_recipe_wins_over_production_generated_stub(tmp_path):
         slug="abertay", university_id=117,
         scrape_url="https://www.abertay.ac.uk", unis_dir=tmp_path)
     assert path.name == "abertay.yaml"
+
+
+def test_exact_course_pages_skip_name_only_qualifier_rejection():
+    assert _cfg().extraction.staging.skip_degree_qualifier_check is True
