@@ -1,6 +1,6 @@
 """A finished queue job is not proof of a repaired course."""
 
-FIX_OUTCOME_VERSION = 7
+FIX_OUTCOME_VERSION = 8
 
 
 def _ielts_scope(action):
@@ -34,7 +34,11 @@ def _ielts_evidence_candidates(action, job):
         if r.get("ok") is True and r.get("made_progress") is True
         and r.get("outcome") in {"completed", "updated"}
         and any(matches_scope(field, fields) for field in (
-            r.get("all_refreshed_evidence_fields") or r.get("refreshed_evidence_fields") or []))
+            (r.get("all_refreshed_evidence_fields") or r.get("refreshed_evidence_fields") or [])
+            # A re-extraction that newly verified the saved IELTS against the
+            # official statement reports it as progress without new evidence.
+            + (["ielts_overall"] if r.get("english_state_verified") in ("verified", "overall_only")
+               else [])))
     }
 
 

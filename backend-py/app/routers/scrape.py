@@ -3415,6 +3415,7 @@ async def re_extract_staged(
             errors += 1
             continue
 
+        english_state_verified = None
         progress_fields = (
             set(changed_fields) | provenance_changed_fields
         )
@@ -3447,6 +3448,7 @@ async def re_extract_staged(
                 # Verifying the saved IELTS against the official statement is
                 # progress even when the score itself is unchanged.
                 progress_fields.add("ielts_overall")
+                english_state_verified = new_english_state
         if targeted_fields is not None:
             progress_fields &= targeted_fields
         made_progress = bool(progress_fields)
@@ -3458,6 +3460,7 @@ async def re_extract_staged(
             "progress_fields": sorted(progress_fields),
             "made_progress": made_progress,
             "outcome": "updated" if made_progress else "no_progress",
+            "english_state_verified": english_state_verified,
             "new_completeness": row.completeness,
             "extraction_passes": extraction_passes,
             "ai_provider": "openai",

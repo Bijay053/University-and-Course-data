@@ -53,3 +53,18 @@ def test_unsafe_citations_stay_missing():
     assert _state(STATEMENT, url="https://www.example.com/aru") == "missing"
     assert _state(STATEMENT, listening=6.5) == "missing"                     # partly filled
     assert build_requirement_status(row(), evidence=None, source_url=URL)["englishComponents"]["state"] == "missing"
+
+
+def test_overall_only_progress_counts_as_verified_ielts_result():
+    from app.services.assistant_fix_outcome import _ielts_evidence_candidates, fix_outcome
+    action = {"fields": ["ielts_overall"], "_ids": [1, 2]}
+    job = {"total": 2, "results": [
+        {"id": 1, "ok": True, "made_progress": True, "outcome": "completed",
+         "progress_fields": ["ielts_overall"], "refreshed_evidence_fields": [],
+         "english_state_verified": "overall_only"},
+        {"id": 2, "ok": True, "made_progress": False, "outcome": "no_progress"},
+    ]}
+    assert _ielts_evidence_candidates(action, job) == {1}
+    summary = fix_outcome(action, job, verified_ids={1})
+    text = summary["summary"] if isinstance(summary, dict) else str(summary)
+    assert "1 courses with requested IELTS evidence verified" in text
