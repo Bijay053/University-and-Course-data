@@ -562,6 +562,24 @@ _RECENTLY_VIEWED_RE = re.compile(
 )
 
 
+# Student-finance eligibility rules ("a loan of up to £12,858 if your course
+# starts on or after 1 August 2025") describe when funding rules apply, not
+# when this course starts.  Worcester's postgraduate pages carry this sentence
+# and no start date, so the month scan staged "August" as the intake.
+_FUNDING_ELIGIBILITY_DATE_RE = re.compile(
+    r"\b(?:courses?|programmes?|studies|study)\s+(?:starts?|started|starting|begins?|commences?)"
+    r"\s+on\s+or\s+(?:after|before)\s+(?:\d{1,2}(?:st|nd|rd|th)?\s+)?"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:\s+\d{1,2}(?:st|nd|rd|th)?,?)?"
+    r"(?:\s+(?:19|20)\d{2})?",
+    re.IGNORECASE,
+)
+
+
+def _strip_funding_eligibility_dates(text: str) -> str:
+    """Remove loan/funding eligibility cut-off dates before month scanning."""
+    return _FUNDING_ELIGIBILITY_DATE_RE.sub(" ", text)
+
+
 def _strip_recently_viewed(text: str) -> str:
     """Remove 'Recently viewed' sidebar sections from plain text.
 
@@ -729,6 +747,10 @@ async def _extract_raw(html: str, url: str) -> list[ExtractionResult]:
     _is_ecu = _host in _ECU_HOSTS
     _is_waikato = _host in _WAIKATO_HOSTS
     _is_swinburne = _host in _SWINBURNE_HOSTS
+    # Semester/session → month fallbacks encode the Australian academic
+    # calendar.  On UK pages "Semester 1/2/3" appears in module listings and
+    # would become February/July/October intakes, so skip them there.
+    _uses_au_calendar_fallback = not (_host.split(":")[0].endswith(".uk"))
     _is_scu = _host in _SCU_HOSTS
 
     # ── Candidate accumulator (regression fix 2026-05-28) ────────────────
@@ -813,6 +835,7 @@ async def _extract_raw(html: str, url: str) -> list[ExtractionResult]:
     # widget; leaving it in causes months from unrelated courses to be
     # captured as this course's own intake dates.
     text = _strip_recently_viewed(text)
+    text = _strip_funding_eligibility_dates(text)
 
     # Swinburne's authoritative course-summary card publishes intake as
     # "Semester 1" / "Semester 2", while the rest of the page contains many
@@ -1112,7 +1135,7 @@ async def _extract_raw(html: str, url: str) -> list[ExtractionResult]:
     # Fires only when passes 1 & 2 found nothing — handles pages that expose
     # "Semester 1" / "Semester 2" availability labels with no explicit dates
     # (e.g. ECU's "Availability & Campus" pivot table).
-    if not months:
+    if not months and _uses_au_calendar_fallback:
         for m in _SEMESTER_RE.finditer(text):
             mapped = _SEMESTER_MONTH_MAP.get(m.group(1))
             if mapped and mapped not in months:
@@ -1120,7 +1143,7 @@ async def _extract_raw(html: str, url: str) -> list[ExtractionResult]:
 
     # Pass 4: named-session → month mapping (UOW-style "Autumn Session" /
     # "Spring Session").  Fires only when passes 1-3 found nothing.
-    if not months:
+    if not months and _uses_au_calendar_fallback:
         for m in _SESSION_RE.finditer(text):
             mapped = _SESSION_MONTH_MAP.get(m.group(1).lower())
             if mapped and mapped not in months:

@@ -152,7 +152,9 @@ _JCU_CAMPUS_TOKEN_RE = re.compile(
 )
 
 _LOCATION_WINDOW = re.compile(
-    r"\b(?:(?:campus\s+)?locations?|available\s+at)\s*[:\-]?\s*([^\n]{0,220}?)"
+    # "location(?:s\b)?": adjacent DOM text can collapse to "locationSep 2027";
+    # a bare "s?" would consume the "S" of the following month.
+    r"\b(?:(?:campus\s+)?location(?:s\b)?|available\s+at)\s*[:\-]?\s*([^\n]{0,220}?)"
     r"(?=\b(?:intakes?|duration|fees?|student\s*type|learning\s*mode|study\s*modes?|delivery|attendance)\b|$)",
     re.I,
 )
@@ -545,6 +547,27 @@ def _is_only_delivery_method(text: str) -> bool:
     return not stripped
 
 
+# Combined "Start date and location" facts (e.g. Worcester: "Sep 2027 -
+# Worcester") prefix every campus with its intake.  The date belongs to
+# intake_months, never to course_location.  Requires a 4-digit year and a
+# separator so ordinary campus names are untouched.
+_INTAKE_DATE_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+)?"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+)?"
+    r"(?:19|20)\d{2}\s*(?:[-\u2013\u2014:|]\s*|$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_intake_date_prefixes(text: str) -> str:
+    parts = [_INTAKE_DATE_PREFIX_RE.sub("", p).strip() for p in text.split(",")]
+    out: list[str] = []
+    for p in parts:
+        if p and p.casefold() not in {o.casefold() for o in out}:
+            out.append(p)
+    return ", ".join(out)
+
+
 def _normalise(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -573,6 +596,7 @@ def _normalise(raw: str | None) -> str | None:
     #   "Hobart Semester 1, Semester 2 Launceston Semester 1" → "Hobart, Launceston"
     #   "Study Period" (no campus at all) → "" → return None below
     cleaned = _strip_period_labels(cleaned)
+    cleaned = _strip_intake_date_prefixes(cleaned)
     if not cleaned:
         return None
     # Expand campus short-codes (e.g. "SYD | MEL | BNE" → "Sydney, Melbourne, Brisbane")
