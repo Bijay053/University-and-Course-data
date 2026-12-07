@@ -65,6 +65,13 @@ def _current_review_request(prompt):
     return bool(words) and words <= allowed
 
 
+def missing_value_request(prompt):
+    """Blank-value recovery is a different operation from malformed-value repair."""
+    return bool(re.search(r"\b(?:missing|blank|empty|no)\s+(?:\w+\s+){0,2}"
+                          r"(?:intakes?|locations?|campus(?:es)?|fees?|tuition|ielts|study\s+modes?)\b"
+                          r"|\b(?:fill|backfill)\b", prompt, re.I))
+
+
 def field_recheck_options(action):
     """Only server-generated, selected-field rechecks may revisit populated values."""
     from app.services.assistant_short_requests import EXTRA_FIELDS
@@ -212,7 +219,41 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         requested_fields = {"course_location"}
     if short is None and placeholder_rows is None and not rows and requested_fields and _current_review_request(prompt):
         rows = scope("Fix all courses. " + prompt, ctx["samples"])
+    anomaly_note = ""
+    if (short is None and placeholder_rows is None and not rows and requested_fields
+            and not missing_value_request(prompt)):
+        from app.services.assistant_field_anomalies import SAMPLE_KEYS, bug_report_requested, handle as repair_anomalies
+        from app.services.scrape_assistant_autorun import execution_requested
+        if (requested_fields & set(SAMPLE_KEYS) and execution_requested(prompt)
+                and (bug_report_requested(prompt) or _current_review_request(prompt))):
+            # A symptom report ("why is there a date in the location") names a
+            # field, not a course. Select malformed rows across this review.
+            from app.services.assistant_field_anomalies import actor_automatic
+            outcome = await repair_anomalies(service, thread_id, turn_id, run_id, ctx,
+                                             requested_fields & set(SAMPLE_KEYS),
+                                             await actor_automatic(service, thread_id))
+            if outcome is None:
+                return True
+            if not outcome["rows"]:
+                await service.save_research_reply(thread_id, turn_id, run_id, {
+                    "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
+                    "content": outcome["summary"], "sources": [],
+                    "actions": ([{"id": uuid.uuid4().hex, "kind": "fix_fields", "state": "completed",
+                                  "label": "Cleaned malformed values",
+                                  "fields": sorted({i["field"] for i in outcome["applied"]}),
+                                  "courseCount": len({i["id"] for i in outcome["applied"]}),
+                                  "jobId": ctx["job"]["id"],
+                                  "resultSummary": f"{len(outcome['applied'])} value(s) cleaned"}]
+                                if outcome["applied"] else []),
+                }, detail="Review-wide field check completed.")
+                return True
+            rows = outcome["rows"]
+            requested_fields = outcome["fields"]
+            ctx = {**ctx, "versions": outcome["versions"]}
+            anomaly_note = outcome["summary"] + "\n\n"
     field = "location" if placeholder_rows is not None else evidence_edit_field(prompt, messages)
+    if anomaly_note:
+        field = "multiple"
     if len(requested_fields) > 1:
         field = "multiple"
     if short is not None:
@@ -316,7 +357,7 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                                         "url": r.get("url")} for r in rows])
             await service.save_research_reply(thread_id, turn_id, run_id, {
                 "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
-                "content": (
+                "content": anomaly_note + (
                     "Prepared IELTS recovery for existing pending rows. Each course will be checked "
                     "against its own applicable official requirements, including Listening, Reading, "
                     "Writing and Speaking; the example course's scores will not be copied to other "
