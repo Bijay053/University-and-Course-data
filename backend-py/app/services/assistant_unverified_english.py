@@ -28,7 +28,9 @@ def _informal(text):
     if not re.search(
         rf"\b(?:verify|check|fix|correct|update|review)\s+(?:all\s+)?(?:the\s+)?"
         rf"{_UNVERIFIED}\s+(?:(?:english(?:\s+language)?|ielts)\s+)?"
-        rf"(?:requirements?\s+)?scores?\b",
+        rf"(?:requirements?\s+)?scores?\b"
+        rf"|\b(?:verify|check|fix|correct|update|review)\s+(?:all\s+)?(?:the\s+)?"
+        rf"{_UNVERIFIED}\s+(?:english(?:\s+language)?|ielts)\b",
         text, re.I,
     ):
         return None
@@ -120,8 +122,8 @@ def request(prompt):
     if not re.fullmatch(
         r"(?:please\s+)?(?:check|verify|review|fix|correct|update)\s+"
         r"(?:all\s+)?(?:unverified|unverify|un-verified)\s+"
-        r"(?:english(?:\s+language)?|ielts)(?:\s+requirements?)?\s+scores?"
-        r"(?:\s+(?:in|for)\s+this\s+review)?"
+        r"(?:english(?:\s+language)?|ielts)(?:\s+requirements?)?(?:\s+scores?)?"
+        r"(?:\s+(?:in|for)\s+(?:this|the)\s+(?:review|pending\s+courses?))?"
         r"(?:\s+and\s+(?:verify|fix|correct|update)\s+(?:it|them))?",
         directive, re.I,
     ):

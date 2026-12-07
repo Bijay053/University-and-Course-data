@@ -168,3 +168,27 @@ def test_example_and_others_form_rejects_selectors_and_other_actions(prompt):
 ])
 def test_which_unverified_form_rejects_selectors_and_other_actions(prompt):
     assert not (parse(prompt) or {}).get("unverified_english_only")
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize("prompt", [
+    "verify all unverified ielts", "Verify all unverified IELTS.", "fix unverified ielts",
+    "check all unverified IELTS in this review", "verify all unverified english",
+])
+def test_unverified_without_the_word_score_stays_unverified_only(prompt):
+    from app.services.assistant_unverified_english import request
+    from app.services.assistant_short_requests import parse, resolve
+    assert request(prompt)["unverified_english_only"]
+    rows = [{"id": 1, "name": "A", "englishVerification": "verified"},
+            {"id": 2, "name": "B", "englishVerification": "unverified"},
+            {"id": 3, "name": "C", "englishVerification": "overall_only"}]
+    assert [r["id"] for r in resolve(parse(prompt), rows)["rows"]] == [2]
+
+
+@_pytest.mark.parametrize("prompt", ["verify all ielts", "verify all unverified ielts for Nursing",
+                                     "verify unverified ielts except Law"])
+def test_selectors_are_not_widened_by_the_shorter_form(prompt):
+    from app.services.assistant_unverified_english import request
+    assert request(prompt) is None
