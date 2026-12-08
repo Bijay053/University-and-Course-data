@@ -20,12 +20,19 @@ MAX_BYTES = 2_000_000
 PDF_PARSE_SECONDS = 4
 
 
+def _timed_out(exc):
+    from app.services.source_timeout import is_timeout_exception
+    return is_timeout_exception(exc)
+
+
 class SourceReadError(ValueError):
     """A safe, user-facing failure (never expose raw transport/parser errors)."""
 
     def __init__(self, message, *, access_issue=None, http_status=None, failure_stage=None,
-                 restriction_kind=None):
+                 restriction_kind=None, timed_out=False):
         super().__init__(message)
+        # A time-budget stop: the source remains unchecked, not failed.
+        self.timed_out = bool(timed_out)
         self.access_issue = access_issue
         self.http_status = http_status
         self.restriction_kind = restriction_kind
@@ -51,7 +58,8 @@ async def pdf_pages(raw: bytes) -> dict:
             raise SourceReadError(result["error"])
         return result
     except TimeoutError:
-        raise SourceReadError("PDF parsing reached its time budget.") from None
+        raise SourceReadError("PDF parsing reached its time budget; this source remains unchecked.",
+                              timed_out=True) from None
     finally:
         if process.returncode is None:
             process.kill()
@@ -407,7 +415,10 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
                 False if failure_stage in {"robots", "url_validation"} else
                 True if failure_stage in {"source_http", "content_validation", "pdf_parse"} else None
             ),
+            **({"timedOut": True} if _timed_out(exc) else {}),
             "error": str(exc) if isinstance(exc, SourceReadError) else
+            "Source check reached its time budget; this source remains unchecked."
+            if _timed_out(exc) else
             f"Official {source_type.upper()} source could not be verified within the research limit.",
             **({"accessIssue": exc.access_issue} if isinstance(exc, SourceReadError) and exc.access_issue else {}),
             **({"httpStatus": exc.http_status} if isinstance(exc, SourceReadError) and exc.http_status is not None else {}),

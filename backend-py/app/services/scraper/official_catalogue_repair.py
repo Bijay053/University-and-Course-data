@@ -364,10 +364,14 @@ async def discover_official_catalogue(
             result["sample_alternatives"] = _sample_alternatives(sitemap_urls, sitemap_titles, result["sample"])
             return result
 
-    sources = [source_url] if source_url else list(dict.fromkeys(filter(None, [
+    # Rejected hosts must not occupy one of the three source-check slots.
+    # A stale configured sitemap can belong to an old university domain;
+    # counting that unfetchable entry prevented following the current site's
+    # own A-Z catalogue link. This does not authorize the rejected host.
+    sources = [source_url] if source_url else [source for source in dict.fromkeys(filter(None, [
         *(url for url in evidence.ctx.get("requested_course_urls", []) if is_catalogue_source(url)),
         configured, *(discovery.get("seed_urls") or []), urljoin(seed, "/sitemap.xml"), seed,
-    ])))[:3]
+    ])) if official_url(source, seed, evidence.extra_hosts)][:3]
     partial_sources = []
     partial_candidates = {}
     source_failures = []

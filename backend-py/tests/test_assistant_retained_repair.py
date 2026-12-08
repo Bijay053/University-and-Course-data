@@ -71,7 +71,7 @@ async def test_approval_applies_retained_evidence_atomically_without_broken_refe
             assert "no longer matches" in action["error"]
             assert values==[6.5,None,None,None,None] and not audits
         else:
-            assert action["state"]=="completed" and not action.get("jobId")
+            assert action["state"]=="completed" and not action.get("jobId"), action.get("error")
             assert action["valuesChanged"]==4 and action["evidenceFieldsRefreshed"]==5
             assert values==[6.5,6.0,6.0,6.0,6.0]
             assert len(audits)==5

@@ -28,10 +28,13 @@ SCHEDULE = """<main><h1>Course Fees - Academic Year 2027/28</h1>
 def apply(title="Management - Master by Research (MRes)", extra="", schedule=SCHEDULE,
           location="Llandaff Campus", payload=None, duration=DURATION, year=YEAR):
     payload = {} if payload is None else dict(payload)
+    # These fixtures exercise fees, not missing-title recovery.
+    payload["course_name"] = title
     evidence = []
     c.apply_authority(course(title, location, year + year + duration + extra),
                       c.BASE + "/courses/research/mres-management/", payload, evidence,
                       {c.FEES: PRICES, URL: schedule})
+    assert payload.pop("course_name") == title
     return payload, evidence
 
 

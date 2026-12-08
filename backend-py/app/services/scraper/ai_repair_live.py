@@ -583,7 +583,13 @@ def inspect_page(url: str, html: str, config=None) -> dict:
         return {"url": url, "classification": "robots",
                 "links": [{"url": value} for value in dict.fromkeys(sources)],
                 "reason": "Official sitemap declarations; not course evidence"}
-    if html.lstrip().startswith("<?xml") or re.match(r"\s*<(?:urlset|sitemapindex)\b", html):
+    # A decoded UTF-8 BOM is not stripped by str.lstrip(). Worcester's
+    # published sitemap includes it; treating that XML as HTML loses every
+    # location and incorrectly reports a missing main/article region.
+    # Normalize only the sniffing prefix. Pass the original document to the
+    # bounded XML validator so its byte, entity and completeness checks remain.
+    xml_prefix = html.lstrip("\ufeff \t\r\n")
+    if xml_prefix.startswith("<?xml") or re.match(r"<(?:urlset|sitemapindex)\b", xml_prefix):
         from app.services.scraper.repair_sitemap_evidence import inspect_sitemap
         return inspect_sitemap(url, html, byte_limit=_MAX_SITEMAP_BYTES,
                                link_limit=_MAX_SITEMAP_LOCATIONS)

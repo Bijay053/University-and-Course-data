@@ -8045,6 +8045,9 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                                 _recipe_rules_cfg["location_reject_values"] = list(_yaml_loc.reject_values)
                             if _yaml_loc.allowed_values:
                                 _recipe_rules_cfg["location_allowed_values"] = list(_yaml_loc.allowed_values)
+                            if _yaml_loc.final_strip_patterns:
+                                _recipe_rules_cfg["location_final_strip_patterns"] = list(
+                                    _yaml_loc.final_strip_patterns)
                         except Exception:  # noqa: BLE001
                             pass
                     if _recipe_rules_cfg:

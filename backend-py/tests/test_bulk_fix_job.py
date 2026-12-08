@@ -179,6 +179,7 @@ async def test_bulk_fix_persists_post_batch_counts_and_audit_metadata(monkeypatc
         "completed": 1,
         "noProgress": 1,
         "failed": 0,
+        "sourceUnchecked": 0,
     }
     assert post_batch["results"][0]["ai_provider"] == "openai"
     assert post_batch["results"][0]["course_name"] == "Master of Applied Science"

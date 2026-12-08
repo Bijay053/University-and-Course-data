@@ -443,6 +443,16 @@ def _apply_location_rules(payload: dict, recipe: dict) -> None:
 
     original = loc
 
+    # 0. Per-university final-value strip rules (learned from repeated
+    #    review cleanups).  Unmatched values stay byte-for-byte unchanged.
+    patterns = recipe.get("location_final_strip_patterns") or []
+    if patterns:
+        loc = strip_location_value(loc, patterns)
+        if not loc:
+            log.info("[RECIPE] location_final_strip_patterns cleared location: %r", original)
+            _clear_location(payload)
+            return
+
     # 1. Replace map
     for old_val, new_val in (recipe.get("location_replace") or {}).items():
         loc = loc.replace(old_val, str(new_val))
@@ -487,6 +497,24 @@ def _apply_location_rules(payload: dict, recipe: dict) -> None:
         payload["location"] = loc
     if "course_location" in payload:
         payload["course_location"] = loc
+
+
+_LOCATION_TRIM = " \t,;|-–—:/"
+
+
+def strip_location_value(loc: str, patterns: list[str]) -> str:
+    """Remove every pattern match; trim separators only when text was removed."""
+    if not isinstance(loc, str):
+        return loc
+    out = loc
+    for pattern in patterns or []:
+        try:
+            out = re.sub(pattern, "", out, flags=re.IGNORECASE)
+        except re.error:
+            continue  # invalid stored pattern: skip, never crash staging
+    if out == loc:
+        return loc
+    return re.sub(r"\s+", " ", out).strip(_LOCATION_TRIM)
 
 
 def _clear_location(payload: dict) -> None:

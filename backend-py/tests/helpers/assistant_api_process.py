@@ -76,6 +76,19 @@ def main():
 
     service.inspect_source, service.chat_json = source, answer
     service.inspect_catalogue = unexpected_catalogue
+    # Observe the real fenced persistence boundary, not model wording: repair
+    # proposals deliberately replace an untrusted model's answer with a
+    # server-owned summary. This wrapper never bypasses that boundary.
+    real_save = service.save_research_reply
+    async def save_with_receipt(*positional, **keyword):
+        result = await real_save(*positional, **keyword)
+        from app.models.scrape_assistant import ScrapeAssistantThread
+        async with service.AsyncSessionLocal() as db:
+            saved = await db.get(ScrapeAssistantThread, positional[0])
+            if saved.run_id == positional[2] and saved.status == "ready":
+                (directory / "saved-reply").write_text(args.label)
+        return result
+    service.save_research_reply = save_with_receipt
 
     @asynccontextmanager
     async def lifespan(app):

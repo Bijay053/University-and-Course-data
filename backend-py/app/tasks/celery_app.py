@@ -50,6 +50,7 @@ celery_app = Celery(
     # process can serve both queues.
     include=[
         "app.tasks.scrape_assistant",
+        "app.tasks.code_repair_tasks",
         "app.tasks.scrape_tasks",
         "app.tasks.snapshot_tasks",
         "app.tasks.monitoring_tasks",

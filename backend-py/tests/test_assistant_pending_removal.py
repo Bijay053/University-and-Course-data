@@ -48,6 +48,8 @@ def test_direct_pending_removal_commands(prompt):
     "Remove Foundation Years from pending list; don't run any changes.",
     "Fix location and study mode for Foundation Years.",
     "Remove all domestic-only courses",
+    "Remove intake dates from course names for all pending courses",
+    "Strip dates from titles of courses in this pending review",
 ])
 def test_questions_negations_previews_and_conditional_filters_do_not_remove(prompt):
     assert not removal.requested(prompt)

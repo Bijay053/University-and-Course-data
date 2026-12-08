@@ -1,0 +1,20 @@
+[Unit]
+Description=University Portal — release one owner-approved Scrape Assistant scraper fix
+After=network.target postgresql.service redis-server.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/university-portal/backend-py
+EnvironmentFile=/opt/university-portal/backend-py/.env
+EnvironmentFile=-/etc/university-portal/openai.env
+EnvironmentFile=/opt/university-portal/backend-py/.release.env
+EnvironmentFile=-/etc/university-portal/snapshot-storage.env
+EnvironmentFile=/etc/university-portal/database.env
+# Operator-owned: CODE_REPAIR_DISPOSABLE_ACCOUNT_ID=<12-digit disposable account>
+EnvironmentFile=/etc/university-portal/code-repair-release.env
+ExecStart=/opt/university-portal/backend-py/.venv/bin/python -B \
+    /opt/university-portal/backend-py/deploy/code_repair_release.py
+TimeoutStartSec=5h
+StandardOutput=journal
+StandardError=journal

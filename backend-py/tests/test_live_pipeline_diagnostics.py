@@ -147,18 +147,20 @@ async def test_preparation_reports_failure_and_cancels_siblings():
     async def fetch(url):
         if url.endswith("/a"):
             await asyncio.sleep(.01)
-            raise TimeoutError("source timed out")
+            # Transport timeouts are now retained per-URL outcomes. Exercise
+            # the unexpected-failure branch that must cancel sibling tasks.
+            raise RuntimeError("preparation failed")
         try:
             await asyncio.sleep(100)
         finally:
             cancelled.set()
     async def observe(**event):
         events.append(event)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(RuntimeError, match="preparation failed"):
         await expand_links([{"url":"https://www.surrey.ac.uk/a"},{"url":"https://www.surrey.ac.uk/b"}],
             10,fetch,parallel=2,on_progress=observe)
     assert cancelled.is_set()
-    assert any(e["kind"]=="course_prepare_error" and e["error"]=="TimeoutError" for e in events)
+    assert any(e["kind"]=="course_prepare_error" and e["error"]=="RuntimeError" for e in events)
 
 
 @pytest.mark.asyncio

@@ -76,7 +76,8 @@ async def _apply(service,db,action,university_id,actor_id,*,confirmed=False,undo
     if any(t["kind"]=="published" for t in action["_targets"]) and not user_has_permission(permissions,"courses.edit"):
         raise ValueError("Published-course editing permission is required")
     targets=action["_targets"]
-    if not confirmed and (undo or len(targets)>10 or any(t["kind"]=="published" for t in targets)):
+    if not confirmed and (action.get("requiresConfirmation") or undo or len(targets)>10
+                          or any(t["kind"]=="published" for t in targets)):
         raise ValueError("Confirmation is required for this location edit")
     if action["state"] == "completed":
         return
@@ -177,6 +178,7 @@ async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
     from app.permissions import user_has_permission
     from app.routers.auth import _payload_for,_perm_keys
     from app.services.assistant_staff_values import location_without
+    from app.services.scrape_assistant_autorun import execution_requested
     async with service.AsyncSessionLocal() as db:
         thread=(await db.execute(select(ScrapeAssistantThread).where(
             ScrapeAssistantThread.id==thread_id,ScrapeAssistantThread.turn_id==turn_id,
@@ -184,6 +186,10 @@ async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
         ).with_for_update())).scalar_one_or_none()
         if not thread:
             raise ValueError("Location request was superseded")
+        request=next((m for m in reversed(thread.messages or []) if m.get("role")=="user"),{})
+        if (request.get("turnId")!=turn_id or request.get("content")!=prompt
+                or not execution_requested(request.get("content",""))):
+            return False
         actor=await db.get(User,thread.actor_id)
         if not actor or not actor.is_active or not user_has_permission(_payload_for(actor,_perm_keys(actor)),"scraping.trigger"):
             raise PermissionError("Editing permission is unavailable")
@@ -200,15 +206,18 @@ async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
                             "after":after,"version":version(service,row,"pending")})
         action={"id":uuid.uuid4().hex,"kind":"staff_location","label":"Remove labels from course locations",
                 "fields":["course_location"],"courseCount":len(targets),"state":"proposed",
-                "requiresConfirmation":False,"publishedCount":0,
+                "requiresConfirmation":request.get("autoRun") is not True or len(targets)>10,"publishedCount":0,
                 "_targets":targets,"_value":None,"_remove":list(parts),"_instruction":prompt,"_turnId":turn_id,
                 "_actorId":thread.actor_id,"_universityId":ctx["university_id"]}
         content=f"No pending course location contains {', '.join(parts)}. Nothing changed."
-        if targets:
+        if targets and action["requiresConfirmation"]:
+            content=(f"Prepared removal of {', '.join(parts)} from Course Location in {len(targets)} courses. "
+                     "Review and confirm the proposed changes. Nothing changed.")
+        elif targets:
             try:
-                # An explicit literal removal on pending rows is applied directly,
-                # with an undo; it never re-scrapes or re-extracts any course.
-                await apply(service,db,action,ctx["university_id"],thread.actor_id,confirmed=True)
+                # Only an authorized small automatic edit may apply here.
+                # Confirmation must come from the separate confirmation route.
+                await apply(service,db,action,ctx["university_id"],thread.actor_id)
             except ValueError as exc:
                 await db.rollback()
                 await service.save_research_reply(thread_id,turn_id,run_id,{
@@ -223,8 +232,9 @@ async def _handle_removal(service,thread_id,turn_id,run_id,ctx,prompt,parts):
                 content+=(" 1 course now has no location." if emptied==1 else f" {emptied} courses now have no location.")
         thread.messages=list(thread.messages)+[{"role":"assistant","turnId":turn_id,
             "createdAt":service.now().isoformat(),"content":content,"sources":[],
-            "actions":[action,undo_proposal(action)] if targets else []}]
-        thread.status,thread.phase,thread.updated_at="ready","Location labels removed without re-scraping",service.now()
+            "actions":([action,undo_proposal(action)] if action["state"]=="completed"
+                       else [action]) if targets else []}]
+        thread.status,thread.phase,thread.updated_at="ready",content,service.now()
         await db.commit()
     return True
 

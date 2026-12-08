@@ -42,7 +42,7 @@ def test_staged_approval_preserves_intentional_validation_message(
     assert response.status_code == 422
     assert response.json() == {"detail": message}
     approve.assert_awaited_once()
-    assert approve.await_args.kwargs == {"actor": "reviewer"}
+    assert approve.await_args.kwargs == {"actor": "reviewer", "allow_intake_schedules": True}
     db.rollback.assert_not_awaited()
 
 

@@ -285,8 +285,23 @@ async def handle(service, thread_id, turn_id, run_id, ctx, fields, actor_auto):
         if item["id"] not in seen:
             seen.add(item["id"])
             rows.append({"id": item["id"], "name": item["name"], "url": item.get("url")})
+    # A cleanup repeated across the review becomes a replay-validated,
+    # per-university rule so the next scrape does not bring it back.
+    from app.services import assistant_cleanup_rules
+    try:
+        rule = await assistant_cleanup_rules.learn(
+            service, thread_id, turn_id, run_id, ctx, found, actor_auto)
+    except Exception as exc:  # noqa: BLE001 - data cleanup already happened; report honestly
+        import logging
+        logging.getLogger(__name__).exception("cleanup rule learning failed")
+        rule = {"status": "error", "note": f"No per-university rule was saved: {str(exc)[:160]}"}
+    text = summary(len(ctx["samples"]), fields, found, applied, rows)
+    if rule:
+        text = text.replace("\nAll courses stay pending",
+                            "\n" + rule["note"] + "\n\nAll courses stay pending", 1)
     return {
-        "summary": summary(len(ctx["samples"]), fields, found, applied, rows),
+        "rule": rule,
+        "summary": text,
         "rows": rows,
         "fields": {item["field"] for item in remaining},
         "versions": versions,

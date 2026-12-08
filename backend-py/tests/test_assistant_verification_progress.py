@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.routers.scrape_assistant import response, service
-from app.models import ScrapeRuntimeJob
+from app.models import ScrapeRuntimeJob, University
 from app.services import ai_repair_workflow, review_counts
 
 
@@ -30,7 +30,7 @@ async def test_card_uses_current_child_counts_but_only_audited_acceptance_comple
     source = SimpleNamespace(university_id=1, current=52, total_found=52, status="completed")
     child = SimpleNamespace(current=current, total_found=total, status=child_status)
     thread = SimpleNamespace(
-        id=1, job_id="source", turn_id="turn", status="completed", phase="",
+        id=1, actor_id=7, job_id="source", turn_id="turn", status="completed", phase="",
         error=None, activity=[], updated_at=service.now(),
         messages=[{
             "role": "assistant", "createdAt": service.now().isoformat(),
@@ -44,6 +44,9 @@ async def test_card_uses_current_child_counts_but_only_audited_acceptance_comple
     class Db:
         commits = 0
         async def get(self, model, key, **kwargs):
+            if model is University:
+                assert key == 1 and not kwargs
+                return SimpleNamespace(name="Example University")
             assert model is ScrapeRuntimeJob
             assert not kwargs or (key == "verification-child" and kwargs == {"populate_existing": True})
             return {"source": source, "verification-child": child}.get(key)

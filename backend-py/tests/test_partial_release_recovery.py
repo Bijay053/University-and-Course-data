@@ -958,7 +958,14 @@ def test_real_partial_add_consumer_reply_never_claims_recovery(
         replies = add(queue, **kwargs)
         assert len(replies) == enabled_workers
         from tests.helpers.recovery_celery_fixture import eventually
-        eventually(host.cluster.ledger.exists, description="sentinel during partial resume")
+        # Opening the worker's append-only ledger creates it before its buffered
+        # JSON record is flushed. Wait for the complete record, not just inode
+        # creation, while preserving the exact sentinel assertion below.
+        eventually(
+            lambda: host.cluster.ledger.exists()
+            and host.cluster.ledger.read_text().endswith("\n"),
+            description="sentinel during partial resume",
+        )
         assert json.loads(host.cluster.ledger.read_text()) == {
             "head": plan.predecessor, "runtime": plan.predecessor,
         }

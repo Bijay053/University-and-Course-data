@@ -16,7 +16,9 @@ def run(text, *, location="Cyncoed Campus", extra="", title="Primary with QTS - 
     <p class="block-12__item-description">{location}</p></div><h3>International Applicants</h3>
     <p>{text}</p>{extra}</main>"""
     payload, evidence = dict(payload or {}), []
+    payload["course_name"] = title
     c.apply_authority(html, URL, payload, evidence)
+    assert payload.pop("course_name") == title
     return payload, evidence
 
 
@@ -149,6 +151,6 @@ def test_related_card_requirement_is_not_the_current_courses_admission_rule():
     html = f"""<main><h1>Education - MA</h1><div class="block-12__item"><h4>Location</h4>
     <p class="block-12__item-description">Cyncoed Campus</p></div>
     <div class="related-courses"><h3>International Applicants</h3><p>{NUTRITION}</p></div></main>"""
-    p = {}
+    p = {"course_name": "Education - MA"}
     c.apply_authority(html, URL, p, [])
-    assert not p
+    assert p == {"course_name": "Education - MA"}

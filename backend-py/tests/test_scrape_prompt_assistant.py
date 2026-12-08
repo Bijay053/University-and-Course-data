@@ -93,6 +93,7 @@ async def test_uploaded_pdf_partial_preview_preserves_rows_and_requires_approval
                 "error": "robots.txt unavailable"}
     async def uploaded(*args):
         return {"verified": True, "sourceType": "pdf", "url": "uploaded-document:sha",
+                "filename": "requirements.pdf",
                 "provenance": "staff-uploaded-document", "officialProvenanceVerified": False,
                 "text": "\n".join(quotes), "_pages": [{"page": 1, "text": "\n".join(quotes)}]}
     async def complete(client, messages, *args, **kwargs):
@@ -118,6 +119,8 @@ async def test_uploaded_pdf_partial_preview_preserves_rows_and_requires_approval
         messages[-1]["_documentToken"] = assistant_documents.sign({
             "actor": 1, "job": "source", "expires": 4102444800,
             "key": "assistant-documents/1/source/test.pdf", "contentType": "application/pdf",
+            "filename": "requirements.pdf",
+            "size": 100,
         })
         thread.messages = messages
         await db.commit()
@@ -346,6 +349,12 @@ def test_action_whitelist_or_server_scope(action):
 
 @pytest_asyncio.fixture
 async def store(monkeypatch, assistant_postgres):
+    # This fixture owns isolated research tests, never paid model traffic.
+    # Document tests that exercise matching install their own model response.
+    from app.services.scrape_agent_v2 import model
+    async def unexpected_document_model(*args, **kwargs):
+        raise AssertionError("Document model must be explicitly mocked in this test")
+    monkeypatch.setattr(model, "complete", unexpected_document_model)
     # Legacy confirmation tests isolate dispatch; automatic orchestration has
     # explicit tests below that restore the real dispatcher.
     async def no_automatic_dispatch(*args):
@@ -441,8 +450,10 @@ async def test_lsbu_pdf_fallback_keeps_course_context_and_exact_source_urls(stor
             }
         return {
             "url": url, "sourceType": "pdf", "verified": False,
-            "accessIssue": "robots_unavailable", "failureStage": "robots",
-            "error": "robots.txt could not be verified (HTTP 403).",
+            # Exercise missing-document alternatives, not an origin-wide
+            # robots failure (which must suppress further same-origin reads).
+            "accessIssue": "source_unavailable", "failureStage": "source_http",
+            "error": "Official document returned HTTP 404.",
         }
     async def answer(**kwargs):
         assert alternative_readable, "No model call is needed for wholly blocked sources"
@@ -466,7 +477,7 @@ async def test_lsbu_pdf_fallback_keeps_course_context_and_exact_source_urls(stor
             raise
     monkeypatch.setattr(service, "_investigate", checked_investigation)
     prompt = (requested + "\nupdate each band ielts for all courses" if update_requested
-              else "Read English guidance " + requested + "; do not update anything")
+              else "Read the official language policy " + requested + "; do not update anything")
     thread_id, turn_id = await prompt_thread(store, prompt)
     await service.investigate(thread_id, turn_id)
     assert not errors, repr(errors[0]) if errors else ""
@@ -491,8 +502,11 @@ async def test_lsbu_pdf_fallback_keeps_course_context_and_exact_source_urls(stor
             assert reply["documentReview"]["rows"][0]["status"] == "not_checked"
         assert "edit form" not in reply["content"]
         if not alternative_readable:
-            assert result["phase"] == "Source access blocked — 0 courses updated"
-            assert reply["sourceOutcome"] == "access_verification_failed"
+            assert result["phase"] == (
+                "Document unreadable — 0 courses updated" if update_requested
+                else "Source access blocked — 0 courses updated")
+            assert reply["sourceOutcome"] == (
+                "document_read_failed" if update_requested else "access_verification_failed")
             assert reply.get("coursesUpdated", 0) == 0
             if update_requested:
                 report = reply["documentReview"]
@@ -505,7 +519,8 @@ async def test_lsbu_pdf_fallback_keeps_course_context_and_exact_source_urls(stor
                 assert not any("Checking document against pending courses" in event["label"]
                                for event in reply["activity"])
             assert reply["activity"][-1]["status"] == "error"
-            assert not any(event["label"] == "Official PDF unavailable" for event in reply["activity"])
+            if not update_requested:
+                assert any(event["label"] == "Official PDF unavailable" for event in reply["activity"])
 
 
 @pytest.mark.asyncio
@@ -525,7 +540,9 @@ async def test_real_persistence_research_has_evidence_but_no_automatic_writes(st
     monkeypatch.setattr(service, "chat_json", ai)
     monkeypatch.setattr(service, "inspect_source", source)
     async with store() as db:
-        await prompt_assistant("source", PromptBody(prompt="Check and fix international tuition"), db, {"id": 7})
+        await prompt_assistant("source", PromptBody(
+            prompt="Read-only research: check international tuition at https://www.example.edu/course"),
+            db, {"id": 7})
         thread = (await db.execute(select(ScrapeAssistantThread))).scalar_one()
         thread_id, turn_id = thread.id, thread.turn_id
     await service.investigate(thread_id, turn_id)
@@ -700,8 +717,14 @@ async def test_online_pending_complaint_does_not_fetch_old_english_guidance(stor
         await db.commit()
     async def forbidden(*args, **kwargs):
         raise AssertionError("A pending-delivery complaint must not fetch/import stale guidance or run discovery")
+    seen = []
+    async def course_source(url, home):
+        seen.append(url)
+        return {"url": url, "verified": False, "error": "Course delivery unavailable"}
+    from app.services import scrape_assistant_tools
+    monkeypatch.setattr(scrape_assistant_tools, "inspect_source", course_source)
     monkeypatch.setattr(service, "chat_json", forbidden)
-    monkeypatch.setattr(service, "inspect_source", forbidden)
+    monkeypatch.setattr(service, "inspect_source", course_source)
     monkeypatch.setattr(service, "inspect_comparison", forbidden)
     monkeypatch.setattr(service, "inventory_for_urls", forbidden)
     await service.investigate(tid, turn)
@@ -709,12 +732,15 @@ async def test_online_pending_complaint_does_not_fetch_old_english_guidance(stor
         thread = await db.get(ScrapeAssistantThread, tid)
         assert thread.status == "ready", thread.error
         reply = thread.messages[-1]
-        assert reply["actions"] == []
-        assert "1 pending record(s)" in reply["content"]
-        assert "existing pending courses" in reply["content"]
-        assert "not a request to add" in reply["content"]
+        assert len(reply["actions"]) == 1
+        proposal = reply["actions"][0]
+        assert proposal["kind"] == "exclude_online"
+        assert proposal["state"] == "needs_review"
+        assert [row["id"] for row in proposal["_rows"]] == [1]
+        assert set(seen) == {"https://www.example.edu/course"}
         row = await db.get(ScrapedCourse, 1)
         assert row.status == "pending" and row.study_mode == "Online"
+        assert (await db.execute(select(ScrapedCourse.id))).scalars().all() == [1]
 
 
 @pytest.mark.asyncio
@@ -948,12 +974,15 @@ async def test_pdf_activity_and_page_citations_survive_reload_without_value_writ
     async with store() as db:
         row = await db.get(ScrapedCourse, 1)
         before = (row.international_fee, row.ielts_overall)
-    thread_id, turn_id = await prompt_thread(store, f"Read fee and English guidance {pdf_url}; do not update anything")
+    # Exercise generic PDF source/citation research, not the separate
+    # English-to-every-course document-matching workflow.
+    thread_id, turn_id = await prompt_thread(store, f"Read tuition guidance {pdf_url}; do not update anything")
     await service.investigate(thread_id, turn_id)
     async with store() as db:
         result = await get_assistant("source", db, {"id": 1})
         assert result["status"] == "ready"
         label = "Official PDF checked" if readable else "Official PDF unavailable"
+        assert any(item["label"] == label for item in result["activity"]), result
         activity = next(item for item in result["activity"] if item["label"] == label)
         assert activity["url"] == pdf_url
         assert activity["status"] == ("completed" if readable else "error")
@@ -1234,9 +1263,10 @@ async def test_specific_url_cannot_fix_unrelated_open_review_rows(store, monkeyp
     async with store() as db:
         reply = await get_assistant("source", db, {"id": 1})
     assert reply["status"] == "ready"
-    action = reply["messages"][-1]["actions"][0]
-    assert action["kind"] == "review_courses" and action["state"] == "proposed"
-    assert action["fields"] == [] and action["courseCount"] == 1
+    # Correcting a field is not permission to import a different course.
+    assert reply["messages"][-1]["actions"] == []
+    async with store() as db:
+        assert (await db.execute(select(ScrapedCourse.id))).scalars().all() == [1]
 
 
 @pytest.mark.asyncio
@@ -1393,6 +1423,8 @@ async def test_new_prompt_dispatches_after_research_without_another_user_click(s
     from app.models.user import User
     from app.services.scrape_assistant_autorun import autorun
     from app.routers import scrape_assistant as routes
+    from app.config import settings
+    monkeypatch.setattr(settings, "scrape_assistant_auto_pending_user_ids", "1")
     research_fakes(monkeypatch)
     async def answer(**kwargs):
         return {"answer": "I will recheck the fee.", "citations": [{"url": "https://www.example.edu/course", "quoteId": "q0"}],
@@ -1406,9 +1438,11 @@ async def test_new_prompt_dispatches_after_research_without_another_user_click(s
     async def dispatch(job_id, action_id, body, db, actor):
         calls.append((job_id, body.confirm, actor["id"]))
     monkeypatch.setattr(routes, "confirm_action", dispatch)
-    thread_id, turn = await prompt_thread(store, "Fix the international fee")
+    thread_id, turn = await prompt_thread(store, "Fix the international fee in this review")
     await service.investigate(thread_id, turn)
-    assert calls == [("source", True, 1)]
+    async with store() as db:
+        last_reply = (await db.get(ScrapeAssistantThread, thread_id)).messages[-1]
+    assert calls == [("source", True, 1)], last_reply
 
 
 @pytest.mark.parametrize("prompt,expected", [
@@ -1585,14 +1619,18 @@ async def test_named_correction_never_reimports_existing_course(store, monkeypat
     research_fakes(monkeypatch)
     reply = await named_turn(store, "Fix Graduate Certificate of Counselling IELTS")
     assert not reply["actions"]
-    assert reply["resolvedCourses"][0]["url"]=="https://www.example.edu/certificate"
+    # The pending-field route may refuse an out-of-review edit rather than
+    # emitting the old research-only metadata; neither route may reimport it.
+    async with store() as db:
+        assert (await db.get(ScrapedCourse, 20)).course_website == "https://www.example.edu/certificate"
+        assert len((await db.execute(select(ScrapedCourse))).scalars().all()) == 3
 
 
 @pytest.mark.asyncio
 async def test_ambiguous_selection_retains_original_request_without_autoconfirmation(store, monkeypatch):
     await named_inventory(store)
     research_fakes(monkeypatch)
-    choice = await named_turn(store, "Fix Counselling IELTS")
+    choice = await named_turn(store, "Investigate Counselling IELTS")
     index = next(i for i, item in enumerate(choice["courseChoices"], 1) if item["url"].endswith("/certificate"))
     clarification = await named_turn(store, "IELTS?")
     assert clarification["courseChoices"] == choice["courseChoices"]

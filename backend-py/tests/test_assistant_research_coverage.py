@@ -58,7 +58,7 @@ def test_failed_pdf_is_counted_even_without_matching_course_rows():
     }])
     assert coverage["total"] == 0  # No course pages were requested.
     assert coverage["sourceChecks"]["failed"] == 1
-    assert coverage["sourceChecks"]["pdf"] == {"total": 1, "checked": 0, "failed": 1}
+    assert coverage["sourceChecks"]["pdf"] == {"total": 1, "checked": 0, "failed": 1, "unchecked": 0}
     assert "PDF checks: 0/1" in coverage["summary"]
     assert "0/0" not in coverage["summary"]
     assert "403" in coverage["sourceChecks"]["rows"][0]["error"]

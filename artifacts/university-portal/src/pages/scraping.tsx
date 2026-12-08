@@ -43,6 +43,11 @@ import { ScrapePromptAssistant } from "@/components/scrape-prompt-assistant";
 import { CurrentReviewSummary } from "@/components/current-review-summary";
 import { preferFreshRepair, startVisiblePolling } from "@/lib/visible-polling";
 import { CourseReport, type CourseReportPrefillCourse } from "@/components/course-report";
+import { EnglishSourceGapNotice } from "@/components/english-source-gap-notice";
+import {
+  ENGLISH_SOURCE_GAP_LABELS, otherScrapeWarnings, parseEnglishSourceGap,
+  type EnglishSourceGap, type EnglishSourceGapCategory,
+} from "@/utils/english-source-gap";
 import { DurationReviewNotice, type DurationReviewStatus } from "@/components/duration-review-status";
 import { TargetedRetryAllFilteredNotice, type TargetedRetryDiagnostic } from "@/components/targeted-retry-diagnostic";
 import { DatedCatalogueReview } from "@/components/dated-catalogue-review";
@@ -601,6 +606,7 @@ interface FixResults {
     id: number;
     courseName?: string | null;
     error?: string;
+    checkedUrl?: string | null;
   }>;
   valueUpdatedFields: string[];
   provenanceOnlyFields: string[];
@@ -626,6 +632,8 @@ interface BulkFixJob {
   running: number;
   completed: number;
   noProgress: number;
+  /** Official page not read within its time budget: unchecked, not failed. */
+  sourceUnchecked?: number;
   failed: number;
   processed: number;
   results: Array<{
@@ -641,6 +649,7 @@ interface BulkFixJob {
     reason_code?: string;
     next_action?: string;
     recovery_reason_code?: string;
+    english_gap?: { category: EnglishSourceGapCategory; checked_url?: string | null; message?: string } | null;
     updated_fields?: string[];
     refreshed_evidence_fields?: string[];
     all_updated_fields?: string[];
@@ -673,6 +682,25 @@ export function smartFixReportPrefill(
         : field.startsWith("ielts") || field === "english_requirements" ? "english" as const : "other" as const,
     ))),
     description: `Smart Fix: ${course.courseName}. Please verify these unresolved fields using the exact official source: ${fields.map((field) => FIX_FIELD_LABELS[field] ?? field).join(", ")}.`,
+  };
+}
+
+/** IDs of every row in a displayed group that has an English source gap. */
+export function englishGapGroupIds(courses: StagedCourse[]): number[] {
+  return groupLegacyCampusRows(courses)
+    .filter((group) => group.members.some((member) => parseEnglishSourceGap(member.scrapeWarnings)))
+    .flatMap((group) => group.ids);
+}
+
+export function englishSourceGapReportPrefill(
+  course: Pick<StagedCourse, "courseName" | "courseWebsite">,
+  gap: EnglishSourceGap,
+): CourseReportPrefillCourse {
+  return {
+    courseName: course.courseName,
+    courseUrl: course.courseWebsite,
+    fields: ["english"],
+    description: `English requirements for ${course.courseName} could not be verified (${gap.label.toLowerCase()}${gap.checkedUrl ? `; checked ${gap.checkedUrl}` : ""}). Please supply the exact official page that publishes this course's IELTS requirements.`,
   };
 }
 
@@ -741,6 +769,12 @@ export function SmartFixDetails({ result, onReport }: {
                 {!!row.unsupported_fields?.length && <p>Unsupported automatic checks: {fieldList(row.unsupported_fields)}</p>}
                 {(row.error || row.reason) && <p>{row.error ?? row.reason}</p>}
                 {row.recovery_reason_code && <p>Recovery: {row.recovery_reason_code.replaceAll("_", " ")}</p>}
+                {row.english_gap && (
+                  <p data-testid={`smart-english-gap-${row.id}`}>
+                    English source: {ENGLISH_SOURCE_GAP_LABELS[row.english_gap.category]?.label ?? row.english_gap.category}
+                    {row.english_gap.checked_url && <> — <a className="underline" href={row.english_gap.checked_url} target="_blank" rel="noopener noreferrer">official page checked</a></>}
+                  </p>
+                )}
                 {onReport && row.next_action === "report_official_url" && (
                   <Button type="button" variant="outline" size="sm" data-testid={`report-smart-course-${row.id}`} onClick={() => onReport(row)}>Report official URL</Button>
                 )}
@@ -1264,6 +1298,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     () => (initialReviewState?.courses ?? []).map((course) => normalizeStagedCourse(course)),
   );
   const stagedCoursesRef = useRef(stagedCourses);
+  const [englishGapOnly, setEnglishGapOnly] = useState(false);
   const campusLoadBusy = useRef(false);
   const campusRequest = useRef<{ jobId: string; controller: AbortController } | null>(null);
   useEffect(() => () => { campusRequest.current?.controller.abort(); }, []);
@@ -2919,6 +2954,11 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   const [requirementRecoveryRequest, setRequirementRecoveryRequest] = useState(0);
   const [requirementReportJobId, setRequirementReportJobId] = useState<string | null>(null);
   const [requirementRecoveryCourses, setRequirementRecoveryCourses] = useState<CourseReportPrefillCourse[]>([]);
+  const reportEnglishSourceGap = (course: StagedCourse, gap: EnglishSourceGap) => {
+    setRequirementReportJobId(reviewJobId);
+    setRequirementRecoveryCourses([englishSourceGapReportPrefill(course, gap)]);
+    setRequirementRecoveryRequest((request) => request + 1);
+  };
   const reportNewDurationSource = (course: StagedCourse) => {
     setRequirementReportJobId(reviewJobId);
     setRequirementRecoveryCourses([durationReportPrefill(course)]);
@@ -3214,6 +3254,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
           id: result.id,
           courseName: result.course_name,
           error: result.error ?? result.reason,
+          checkedUrl: result.english_gap?.checked_url ?? null,
         })),
       valueUpdatedFields: Array.from(valueUpdatedFields).sort(),
       provenanceOnlyFields: Array.from(provenanceOnlyFields).sort(),
@@ -3550,11 +3591,25 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     });
   };
 
+  // Select-all only ever covers the rows currently shown: hidden (filtered
+  // out) courses must never become targets of Approve, Reject or Fix.
+  const visibleCourseIds = useCallback((courses: StagedCourse[]) => englishGapOnly
+    ? englishGapGroupIds(courses)
+    : courses.map((course) => course.id), [englishGapOnly]);
   const toggleAll = () => {
-    if (selectedIds.size === stagedCourses.length) {
+    const visible = visibleCourseIds(stagedCourses);
+    if (visible.length > 0 && visible.every((id) => selectedIds.has(id))) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(stagedCourses.map((c) => c.id)));
+      setSelectedIds(new Set(visible));
+    }
+  };
+  const changeEnglishGapFilter = (enabled: boolean) => {
+    setEnglishGapOnly(enabled);
+    if (enabled) {
+      // Drop selections that the filter is about to hide.
+      const gapIds = new Set(englishGapGroupIds(stagedCourses));
+      setSelectedIds((prev) => new Set([...prev].filter((id) => gapIds.has(id))));
     }
   };
 
@@ -3957,6 +4012,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               <span>{bulkFixJob.completed} {bulkFixJob.smart ? "with detected issues resolved" : "completed"}</span>
               {bulkFixJob.smart && <span>{bulkFixJob.notAttempted ?? 0} not attempted · {bulkFixJob.skipped ?? 0} skipped · {bulkFixJob.alreadyResolved ?? 0} already resolved</span>}
               <span className="text-red-700">{bulkFixJob.failed} failed</span>
+              {(bulkFixJob.sourceUnchecked ?? 0) > 0 && <span>{bulkFixJob.sourceUnchecked} not checked (time limit, values unchanged)</span>}
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
               This status was restored from the durable repair job. Open the related course review to inspect repaired fields.
@@ -3993,13 +4049,16 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
         const qualityBlockedCount = stagedCourses.filter(
           course => course.autoPublishStatus === "data_quality_failure",
         ).length;
+        const englishGapGroups = logicalGroups.filter(group =>
+          group.members.some(member => parseEnglishSourceGap(member.scrapeWarnings)));
+        const filteredGroups = englishGapOnly ? englishGapGroups : logicalGroups;
         const displayedGroups = qualitySortDesc
-          ? [...logicalGroups].sort((a, b) => {
+          ? [...filteredGroups].sort((a, b) => {
               const qa = courseQualityMap[a.course.id]?.score ?? 100;
               const qb = courseQualityMap[b.course.id]?.score ?? 100;
               return qa - qb; // ascending = worst first
             })
-          : logicalGroups;
+          : filteredGroups;
         const retryRows = displayedGroups.flatMap(group => group.members)
           .filter(course => rowApprovalFailures(course, approvalFailures)
             .some(failure => failure.reasonCode === "official_source_unavailable"));
@@ -4273,6 +4332,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   <span>{bulkFixJob.completed} {bulkFixJob.smart ? "with detected issues resolved" : "reported complete by issue checks"}</span>
                   {bulkFixJob.smart && <span>{bulkFixJob.notAttempted ?? 0} not attempted · {bulkFixJob.skipped ?? 0} skipped · {bulkFixJob.alreadyResolved ?? 0} already resolved</span>}
                   <span className="text-red-700">{bulkFixJob.failed} failed</span>
+                  {(bulkFixJob.sourceUnchecked ?? 0) > 0 && <span>{bulkFixJob.sourceUnchecked} not checked (time limit, values unchanged)</span>}
                 </div>
                 {bulkFixJob.errorMessage && (
                   <p className="mt-2 text-xs text-red-700">{bulkFixJob.errorMessage}</p>
@@ -4331,6 +4391,18 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                 )}
               </div>
             )}
+            {(englishGapGroups.length > 0 || englishGapOnly) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                data-testid="english-source-gap-filter">
+                <label className="inline-flex items-center gap-2 font-medium">
+                  <input type="checkbox" className="rounded border-gray-300" checked={englishGapOnly}
+                    data-testid="toggle-english-source-gap-filter"
+                    onChange={(event) => changeEnglishGapFilter(event.target.checked)} />
+                  Show only courses whose English could not be verified from an official source ({englishGapGroups.length})
+                </label>
+                <span className="text-amber-800">Each row shows the reason and the official page checked; enter values yourself or request a recheck with an official URL.</span>
+              </div>
+            )}
             <div className="border rounded-lg overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
@@ -4339,8 +4411,11 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                       <th className="p-2 w-10">
                         <input
                           type="checkbox"
-                          checked={selectedIds.size === stagedCourses.length && stagedCourses.length > 0}
+                          checked={visibleCourseIds(stagedCourses).length > 0
+                            && visibleCourseIds(stagedCourses).every((id) => selectedIds.has(id))
+                            && selectedIds.size === visibleCourseIds(stagedCourses).length}
                           onChange={toggleAll}
+                          data-testid="checkbox-select-all-staged"
                           className="rounded border-gray-300"
                         />
                       </th>
@@ -4432,16 +4507,24 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                                 Eligibility: {course.eligibilityStatus}
                               </Badge>
                             )}
-                            {course.scrapeWarnings && course.scrapeWarnings.length > 0 && (
+                            {otherScrapeWarnings(course.scrapeWarnings).length > 0 && (
                               <span
                                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-700 text-[10px] font-medium cursor-help"
-                                title={course.scrapeWarnings.join("\n")}
+                                title={otherScrapeWarnings(course.scrapeWarnings).join("\n")}
                               >
                                 <AlertTriangle className="w-3 h-3 flex-shrink-0" />
-                                {course.scrapeWarnings.length === 1 ? "1 scrape warning" : `${course.scrapeWarnings.length} scrape warnings`}
+                                {otherScrapeWarnings(course.scrapeWarnings).length === 1 ? "1 scrape warning" : `${otherScrapeWarnings(course.scrapeWarnings).length} scrape warnings`}
                               </span>
                             )}
                           </div>
+                          {members.map(member => {
+                            const gap = parseEnglishSourceGap(member.scrapeWarnings);
+                            return gap ? (
+                              <EnglishSourceGapNotice key={member.id} gap={gap} courseId={member.id}
+                                onEdit={() => void openEditCourse(member)}
+                                onReport={reviewJobId ? () => reportEnglishSourceGap(member, gap) : undefined} />
+                            ) : null;
+                          })}
                           <QualificationRefresh courseId={course.id} metadata={course.extractionMethod ?? course.extraction_method}
                             onApplied={() => reviewJobId ? loadStagedCourses(reviewJobId) : Promise.resolve()} />
                           {members.flatMap(member => rowApprovalFailures(member, approvalFailures)).map(failure => (
@@ -5182,6 +5265,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   {bulkFixJob && (
                     <div className="mt-1 text-xs">
                       {bulkFixJob.queued} queued · {bulkFixJob.running} running · <FixFieldCounts results={bulkFixJob.results} requested={bulkFixJob.targetFields} /> · {bulkFixJob.failed} failed
+                      {(bulkFixJob.sourceUnchecked ?? 0) > 0 && ` · ${bulkFixJob.sourceUnchecked} not checked (time limit)`}
                       {bulkFixJob.smart && ` · ${bulkFixJob.notAttempted ?? 0} not attempted`}
                     </div>
                   )}
@@ -5300,8 +5384,9 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   <div className="mt-2 space-y-1 text-sm text-red-800">
                     {fixResults.failedResults.map((result) => (
                       <p key={result.id}>
-                        Course {result.id}
+                        {result.courseName ? `${result.courseName} (Course ${result.id})` : `Course ${result.id}`}
                         {result.error ? ` — ${result.error}` : ""}
+                        {result.checkedUrl && <> <a className="underline" href={result.checkedUrl} target="_blank" rel="noopener noreferrer">Official page checked</a></>}
                       </p>
                     ))}
                   </div>

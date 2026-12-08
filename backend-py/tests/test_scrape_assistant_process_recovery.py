@@ -289,7 +289,7 @@ async def test_reopen_in_separate_api_process_recovers_once(process_store, stage
     assert result["threadId"] == before.id
     final = await thread_state(store)
     answers = [m for m in final.messages if m["role"] == "assistant"]
-    assert len(answers) == 1 and "from new" in answers[0]["content"]
+    assert len(answers) == 1 and (new.directory / "saved-reply").read_text() == "new"
     assert final.turn == before.turn
     assert final.owner != before.owner
     assert not any(event["status"] == "running" for event in final.activity)
@@ -344,7 +344,7 @@ async def test_suspended_old_api_cannot_append_events_or_answer_after_takeover(p
         (new.directory / "release").write_text("complete surviving attempt")
         await await_answer(new)
         answers = [m for m in (await thread_state(store)).messages if m["role"] == "assistant"]
-        assert len(answers) == 1 and "from new" in answers[0]["content"]
+        assert len(answers) == 1 and (new.directory / "saved-reply").read_text() == "new"
         await assert_read_only(store)
     finally:
         if old.process.poll() is None:

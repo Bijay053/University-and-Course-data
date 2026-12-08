@@ -47,6 +47,9 @@ def _normalise_db_url(raw: str) -> str:
 
 class Settings(BaseSettings):
     scrape_agent_v2_enabled: bool = False
+    # Sandbox-validated extractor/YAML repairs drafted from staff bug reports.
+    # Drafting and validation never change live code; release needs the owner.
+    assistant_code_repair_enabled: bool = True
     assistant_document_uploads_enabled: bool = False
     scrape_agent_v2_user_ids: str = ""
     scrape_assistant_auto_pending_user_ids: str = ""

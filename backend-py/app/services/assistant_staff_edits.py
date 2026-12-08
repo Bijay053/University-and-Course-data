@@ -129,7 +129,15 @@ async def apply(service, db, action, university_id, actor_id, *, confirmed=False
                         equal = float(actual) == expected
                     except (ValueError, TypeError):
                         equal = False
-                if not equal:
+                unsupported_clear = (
+                    expected is None and proof.field_key.startswith(("pte_", "toefl_"))
+                    # An absence warning can retire legacy generic evidence,
+                    # never a newly verified course-owned alternative.
+                    and not str(proof.extraction_method or "").startswith("english.aru_course")
+                    and any(str(w).startswith("english_source_gap:alternatives_not_published|")
+                            for w in (row.scrape_warnings or []))
+                )
+                if not equal and not unsupported_clear:
                     raise ValueError(f"Official {proof.field_key} evidence for row {row.id} conflicts; review the conflict")
         elif "intake_months" in values and any(r.intake_year or r.intake_day or not r.is_open for r in related["intakes"]):
             raise ValueError("Dated or closed published intakes require explicit entry selection; no dates or availability were changed")
@@ -142,10 +150,17 @@ async def apply(service, db, action, university_id, actor_id, *, confirmed=False
             for field, value in values.items():
                 setattr(row, field, value)
                 methods[field] = "staff-provided"
-                old = (await db.execute(select(ScrapedFieldEvidence).where(
+                supersede = select(ScrapedFieldEvidence).where(
                     ScrapedFieldEvidence.scraped_course_id == row.id,
-                    ScrapedFieldEvidence.field_key == field, ScrapedFieldEvidence.selected.is_(True),
-                    ScrapedFieldEvidence.extraction_method == "staff-provided"))).scalars().all()
+                    ScrapedFieldEvidence.field_key == field, ScrapedFieldEvidence.selected.is_(True))
+                clearing_unsupported = (
+                    value is None and field.startswith(("pte_", "toefl_"))
+                    and any(str(w).startswith("english_source_gap:alternatives_not_published|")
+                            for w in (row.scrape_warnings or []))
+                )
+                if not clearing_unsupported:
+                    supersede = supersede.where(ScrapedFieldEvidence.extraction_method == "staff-provided")
+                old = (await db.execute(supersede)).scalars().all()
                 for proof in old:
                     proof.selected, proof.validation_status = False, "superseded"
                 db.add(ScrapedFieldEvidence(scraped_course_id=row.id, field_key=field,
@@ -250,7 +265,14 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                     if not values:
                         continue
                     before, related = await state(db, row, kind, values)
-                    if before == values:
+                    alternative_confirmation = (
+                        kind == "pending"
+                        and any(k.startswith(("pte_", "toefl_")) for k in values)
+                        and any(str(w).startswith("english_source_gap:alternatives_not_published|")
+                                for w in (row.scrape_warnings or []))
+                        and any((row.extraction_method or {}).get(k) != "staff-provided" for k in values)
+                    )
+                    if before == values and not alternative_confirmation:
                         continue
                     targets.append(dict(id=row.id, kind=kind, name=name, before=before,
                         values=values,

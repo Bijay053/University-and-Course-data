@@ -2491,3 +2491,45 @@ it("keeps the university conversation available for an opened review with zero p
   // Opening the chat performs reads only: no approvals, discovery or other mutations.
   expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
 });
+
+describe("English source gap filter", { timeout: 20_000 }, () => {
+  it("shows the reason and never lets hidden rows enter bulk actions via select-all", async () => {
+    const review = initialReview();
+    const gapUrl = "https://www.aru.ac.uk/study/undergraduate/course-2";
+    review.courses = review.courses.slice(0, 3).map((course, index) => ({
+      ...course,
+      scrapeWarnings: index === 1 ? [`english_source_gap:no_published_profile|${gapUrl}`] : [],
+    })) as ScrapingInitialReviewState["courses"];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/scrape/staged/repair-job?view=summary") return jsonResponse({ courses: review.courses });
+      if (url === "/api/import/history") return jsonResponse([]);
+      if (url.startsWith("/api/courses?")) return jsonResponse({ total: 0 });
+      if (url.endsWith("/course-quality")) return jsonResponse({ courses: [] });
+      if (url.startsWith("/api/scrape/staged/fix-jobs?")) return jsonResponse(null);
+      return jsonResponse({});
+    }));
+    render(<ScrapingForTest initialReviewState={review} />);
+    const user = userEvent.setup();
+    expect(screen.getByTestId("english-source-gap-label-2").textContent).toContain("No published English profile");
+    expect((screen.getByTestId("english-source-gap-url-2") as HTMLAnchorElement).href).toBe(gapUrl);
+    for (const id of [1, 3]) {
+      const box = screen.getByTestId(`checkbox-logical-course-${id}`) as HTMLInputElement;
+      if (!box.checked) await user.click(box);
+      expect(box.checked).toBe(true);
+    }
+    await user.click(screen.getByTestId("toggle-english-source-gap-filter"));
+    // Hidden selections are dropped, and select-all covers only shown rows.
+    expect(screen.queryByTestId("row-logical-course-1")).toBeNull();
+    const selectAll = screen.getByTestId("checkbox-select-all-staged") as HTMLInputElement;
+    if (selectAll.checked) await user.click(selectAll);
+    expect((screen.getByTestId("checkbox-logical-course-2") as HTMLInputElement).checked).toBe(false);
+    await user.click(selectAll);
+    expect(selectAll.checked).toBe(true);
+    expect((screen.getByTestId("checkbox-logical-course-2") as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole("button", { name: "Smart Fix (1)" })).toBeTruthy();
+    await user.click(screen.getByTestId("toggle-english-source-gap-filter"));
+    expect((screen.getByTestId("checkbox-logical-course-1") as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByTestId("checkbox-logical-course-3") as HTMLInputElement).checked).toBe(false);
+  });
+});

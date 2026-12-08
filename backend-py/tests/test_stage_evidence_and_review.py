@@ -183,10 +183,19 @@ async def test_ulaw_sqe2_normal_and_review_fix_keep_pdf_proof(monkeypatch, smart
             ), db)
             assert failure["errors"] == 0, failure
             await db.refresh(row)
-            assert row.ielts_overall is None
+            # A failed source read cannot revoke the previously selected
+            # official PDF scores. Keep their provenance and flag the failure.
+            assert row.ielts_overall == 6.5 and row.ielts_writing == 6.0
             assert "ulaw_sqe2_demands_unavailable" in row.scrape_warnings
-            assert "ielts_overall" not in row.extraction_method
+            assert row.extraction_method["ielts_overall"] == "ulaw_sqe2:course_demands_pdf"
             assert row.course_location == "Reviewer verified location"
+            retained_proof = (await db.execute(select(ScrapedFieldEvidence).where(
+                ScrapedFieldEvidence.scraped_course_id == row.id,
+                ScrapedFieldEvidence.field_key == "ielts_overall",
+                ScrapedFieldEvidence.selected.is_(True),
+            ))).scalars().all()
+            assert any(ev.source_url == PDF and "sufficient command of English" in (ev.snippet or "")
+                       for ev in retained_proof)
             # Unavailable English evidence must not invent a fresh duration review.
             assert public_duration_review_status(row) is not None
             current_html = current_html.replace(
@@ -1272,6 +1281,7 @@ async def test_winchester_analyze_targets_and_reextract_persists_owned_fields(
                         "value": value,
                         "normalized": value,
                         "method": "winchester:course_owned_fact",
+                        "confidence": 0.95,
                         "source_url": url,
                         "snippet": "Official Winchester course-owned fact",
                         "decision_status": "selected",

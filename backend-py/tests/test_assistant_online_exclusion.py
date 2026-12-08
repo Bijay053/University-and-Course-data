@@ -111,6 +111,19 @@ def test_generic_command_checks_every_pending_row_not_just_sampled_or_online_lab
     assert selection("reject all online courses except row 10", rows) == []
 
 
+@pytest.mark.parametrize("prompt", [
+    "remove online only courses in Nursing",
+    "remove online only courses from pending list, only Engineering",
+    "reject all online courses for Unknown Award",
+])
+def test_unrecognized_subject_restrictions_never_expand_to_every_course(prompt):
+    from app.services.assistant_online_exclusion import stored_mode_results
+    rows = [{"id": 1, "name": "Nursing MSc", "studyMode": "Online"},
+            {"id": 2, "name": "Engineering MSc", "studyMode": "Online"}]
+    assert selection(prompt, rows) == []
+    assert stored_mode_results(prompt, rows, rows) is None
+
+
 def test_hearing_therapy_five_required_campus_days_are_not_online_only():
     proof = evidence(page("<p>This course is predominantly taught online. There are five days "
                           "in which you are required to attend live teaching (on-campus), "

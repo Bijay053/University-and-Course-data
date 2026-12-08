@@ -89,5 +89,7 @@ async def test_confirmation_uses_bounded_fallback_without_ignoring_access_refusa
         else:
             assert saved["state"] == "running" and saved["jobId"] == "bulk-seven"
             assert dispatched == [list(range(1, 8))]
-            assert len(seen) == len(set(seen)) == 6
+            # A successful priority evidence URL is already inside the first
+            # three-source window; only failed initial windows need fallback.
+            assert len(seen) == len(set(seen)) == (3 if existing_scores else 6)
             assert "https://www.example.edu/course-6" in seen

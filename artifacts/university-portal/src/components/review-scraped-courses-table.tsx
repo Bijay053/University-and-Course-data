@@ -4,6 +4,7 @@ import { DurationReviewNotice, type DurationReviewStatus } from "@/components/du
 import { PublishedFeeVariants, feeVariantAuthority, feeVariantSummary, type FeeVariantCarrier } from "@/components/published-fee-variants";
 import { Button } from "@/components/ui/button";
 import { getFetchErrorMessage } from "@/lib/readResponseJson";
+import { parseEnglishSourceGap } from "@/utils/english-source-gap";
 import { AlertTriangle, ExternalLink, ChevronRight, ChevronDown, RefreshCw, RotateCcw, CheckCircle2, XCircle, Loader2, SearchX, FileSearch, Ban, Globe, FileWarning } from "lucide-react";
 
 export type ReviewEvidenceItem = {
@@ -140,7 +141,11 @@ const _WARNING_LABELS: Record<string, string> = {
 function ScrapeWarningsBadge({ warnings }: { warnings: string[] }) {
   if (!warnings.length) return null;
   const tooltipLines = warnings
-    .map((w) => _WARNING_LABELS[w] ?? w.replace(/_/g, " "))
+    .map((w) => {
+      const gap = parseEnglishSourceGap([w]);
+      if (gap) return `${gap.category === "alternatives_not_published" ? "Alternative English scores need review" : "English not verified"}: ${gap.label}${gap.checkedUrl ? ` (checked ${gap.checkedUrl})` : ""}`;
+      return _WARNING_LABELS[w] ?? w.replace(/_/g, " ");
+    })
     .join("\n");
   return (
     <span

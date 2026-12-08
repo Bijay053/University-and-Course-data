@@ -939,3 +939,64 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         thread.messages = latest
         await db.commit()
     return await response(thread, db)
+
+
+# ── Assistant-drafted scraper code repairs ──────────────────────────────────
+STALE_CODE_REPAIR = timedelta(minutes=70)
+
+
+async def _code_repair(job_id: str, repair_id: str, db, *, lock=False):
+    from app.models.code_repair import AssistantCodeRepair
+    job = await db.get(ScrapeRuntimeJob, job_id)
+    stmt = select(AssistantCodeRepair).where(AssistantCodeRepair.id == repair_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    repair = (await db.execute(stmt.execution_options(populate_existing=True))).scalar_one_or_none()
+    # A repair is visible from any review of the same university.
+    if not job or not repair or repair.university_id != job.university_id:
+        raise HTTPException(404, "Code repair not found.")
+    return repair
+
+
+@router.get("/jobs/{job_id}/assistant/code-repairs/{repair_id}")
+async def code_repair_status(job_id: str, repair_id: str, db: Database, actor: Actor):
+    from app.services.assistant_import_pause import live_owner
+    from app.services.code_repair import workflow
+    repair = await _code_repair(job_id, repair_id, db)
+    if (repair.status in workflow.ACTIVE | {"reextracting"}
+            and repair.updated_at < workflow.now() - STALE_CODE_REPAIR):
+        repair = await _code_repair(job_id, repair_id, db, lock=True)
+        if repair.status in workflow.ACTIVE | {"reextracting"} and repair.updated_at < workflow.now() - STALE_CODE_REPAIR:
+            repair.status, repair.phase = "failed", "Stopped"
+            repair.error = "The background worker stopped before this repair finished. Nothing was changed; ask again to retry."
+            repair.updated_at = workflow.now()
+            await db.commit()
+    return workflow.public(repair, can_release=await live_owner(db, actor))
+
+
+class CodeRepairReleaseBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    patchSha256: str = Field(min_length=64, max_length=64)
+    confirm: StrictBool
+
+
+@router.post("/jobs/{job_id}/assistant/code-repairs/{repair_id}/release")
+async def code_repair_release(job_id: str, repair_id: str, body: CodeRepairReleaseBody,
+                              db: Database, actor: Actor):
+    """Owner confirmation for one guarded production release of one passed fix."""
+    from app.services.code_repair import workflow
+    if not body.confirm:
+        raise HTTPException(400, "Release must be explicitly confirmed.")
+    repair = await _code_repair(job_id, repair_id, db)
+    if body.patchSha256 != repair.patch_sha256:
+        raise HTTPException(409, "This fix changed since you reviewed it. Reload and review it again.")
+    await db.rollback()
+    try:
+        repair = await workflow.approve_release(db, repair_id, actor, body.patchSha256)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except workflow.ReleaseRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return workflow.public(repair)

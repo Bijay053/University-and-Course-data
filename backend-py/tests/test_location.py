@@ -297,13 +297,13 @@ def test_aru_course_header_location_is_restricted_to_public_detail_urls():
     """
     assert location._aru_course_header_location(
         html, "https://aru.ac.uk/study/postgraduate/banking-and-finance-mba"
-    ) == (False, None)
+    ) == (False, None, "", "")
     assert location._aru_course_header_location(
         html, "https://www.aru.ac.uk/study/postgraduate/banking-and-finance-mba/fees"
-    ) == (False, None)
+    ) == (False, None, "", "")
     assert location._aru_course_header_location(
         html, "https://www.aru.ac.uk/other/postgraduate/banking-and-finance-mba"
-    ) == (False, None)
+    ) == (False, None, "", "")
 
 
 def test_th_td_location_classifies_via_existing_table_path():

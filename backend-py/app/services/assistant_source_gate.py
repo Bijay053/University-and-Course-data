@@ -43,11 +43,25 @@ def access_blocked_answer(sources):
     """Explain this check's access failure, not an invented historical cause."""
     if not sources or any(s.get("verified") for s in sources):
         return None
+    from app.services.source_timeout import is_timed_out_source
+    if all(is_timed_out_source(s) for s in sources):
+        # Time-budget stops leave sources unchecked. They are not failed
+        # checks and say nothing about the saved values or any repair.
+        listed = "\n".join(f"- {s.get('url', 'Official source')}" for s in sources[:3])
+        more = f"\n- …and {len(sources) - 3} more" if len(sources) > 3 else ""
+        return (
+            "These official sources were not checked because the check reached its time limit:\n"
+            + listed + more
+            + "\n\nThey remain unchecked; this is not a failed check or a failed repair. "
+            "No source-dependent repair was queued or applied, and existing values were left unchanged. "
+            "Ask me to check them again to continue."
+        )
     failures = "\n".join(
         f"- {s.get('url', 'Official source')}: {s.get('error', 'Access unavailable')}"
         + (" The document itself was not requested; its URL has not been diagnosed as wrong."
            if s.get("failureStage") == "robots" else "")
         + (" (recent check reused; no new fetch)" if s.get("_sourceCacheHit") else "")
+        + (" (not checked: time limit reached)" if is_timed_out_source(s) else "")
         for s in sources[:3]
     )
     return (

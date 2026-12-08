@@ -363,6 +363,8 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
         completed = int(persisted_counts.get("completed") or job.imported or 0)
         no_progress = int(persisted_counts.get("noProgress") or job.skipped or 0)
         failed = int(persisted_counts.get("failed") or job.errors or 0)
+        source_unchecked = int(persisted_counts.get("sourceUnchecked") or 0)
+        from app.services.source_timeout import is_source_unchecked
         resume_at = min(max(int(job.current or 0), 0), len(ids))
 
         async def acknowledge_stop():
@@ -380,6 +382,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                 "counts": {
                     "queued": 0, "running": 0, "completed": completed,
                     "noProgress": no_progress, "failed": failed,
+                    "sourceUnchecked": source_unchecked,
                     "remaining": max(0, len(ids) - int(job.current or 0)),
                 },
                 "results": list(results),
@@ -398,6 +401,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                     "completed": completed,
                     "noProgress": no_progress,
                     "failed": failed,
+                    "sourceUnchecked": source_unchecked,
                 },
                 "results": results,
             }
@@ -472,6 +476,17 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                 elif not item.get("ok") and "no course_website" in str(item.get("error") or ""):
                     item["outcome"] = "no_progress"
                     no_progress += 1
+                elif is_source_unchecked(item):
+                    # The official page was not read within its time budget.
+                    # Saved values are unchanged and the source is unchecked;
+                    # this is not a failed repair.
+                    item["outcome"] = "source_unchecked"
+                    item.setdefault(
+                        "reason",
+                        "Official page check reached its time budget; saved values were left unchanged.",
+                    )
+                    no_progress += 1
+                    source_unchecked += 1
                 elif not item.get("ok"):
                     item["outcome"] = "failed"
                     failed += 1
@@ -502,6 +517,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                     "completed": completed,
                     "noProgress": no_progress,
                     "failed": failed,
+                    "sourceUnchecked": source_unchecked,
                 },
                 "results": list(results),
             }
@@ -518,6 +534,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                 "completed": completed,
                 "noProgress": no_progress,
                 "failed": failed,
+                "sourceUnchecked": source_unchecked,
             },
             "results": results,
         }

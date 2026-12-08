@@ -80,9 +80,11 @@ async def cached_source(service, thread_id, turn_id, run_id, url, home, inspect,
                     if (result.get("verified") and result.get("sourceType") == "html"
                             and online_exclusion_schema is not None
                             and result.get("_onlineExclusionSchema") != online_exclusion_schema):
-                        # Destructive eligibility decisions require course-owned
-                        # DOM proof, never a reconstruction from cached snippets.
-                        break
+                        from app.services.assistant_online_exclusion import retention_only_proof
+                        # Recheck every potential exclusion, not already-safe
+                        # retention decisions, after the attendance-veto upgrade.
+                        if not retention_only_proof(result, online_exclusion_schema):
+                            break
                     if (result.get("verified") and result.get("sourceType") == "html"
                             and result.get("sourceOrigin") != "retained_scrape_page_text"
                             and html_fee_links_schema is not None
@@ -170,7 +172,9 @@ async def cached_source(service, thread_id, turn_id, run_id, url, home, inspect,
             result["_worcesterEnglishSchema"] = worcester_schema
         from app.services.assistant_html_excerpts import SCHEMA as excerpt_schema
         result["_htmlExcerptsSchema"] = excerpt_schema
-    if isinstance(result.get("verified"), bool) and result.get("failureStage") != "access_in_progress":
+    # A time-budget stop is not a failed read; never reuse it as one.
+    if (isinstance(result.get("verified"), bool) and result.get("failureStage") != "access_in_progress"
+            and not result.get("timedOut")):
         async with service.AsyncSessionLocal() as db:
             thread = (await db.execute(select(ScrapeAssistantThread).where(
                 ScrapeAssistantThread.id == thread_id, ScrapeAssistantThread.turn_id == turn_id,

@@ -17,7 +17,7 @@ from sqlalchemy.pool import NullPool
 
 from app.database import Base
 from app.models import (
-    AcademicRequirement, Course, EnglishRequirement, Fee, Intake,
+    AcademicRequirement, Course, CourseAuditLog, EnglishRequirement, Fee, Intake,
     ScrapedCourse, ScrapedFieldEvidence, University,
 )
 from app.models.sub_category import CourseSubCategory
@@ -65,7 +65,7 @@ async def approval_database(approval_postgres):
             model.__table__ for model in (
                 University, ScrapedCourse, Course, EnglishRequirement,
                 Fee, Intake, AcademicRequirement, ScrapedFieldEvidence,
-                CourseSubCategory,
+                CourseSubCategory, CourseAuditLog,
             )
         }
         while True:

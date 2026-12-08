@@ -1,5 +1,6 @@
 """Route explicit existing-course field edits before any discovery inference."""
 import json
+import logging
 import re
 import uuid
 from sqlalchemy import select
@@ -220,6 +221,7 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
     if short is None and placeholder_rows is None and not rows and requested_fields and _current_review_request(prompt):
         rows = scope("Fix all courses. " + prompt, ctx["samples"])
     anomaly_note = ""
+    code_ref = None
     if (short is None and placeholder_rows is None and not rows and requested_fields
             and not missing_value_request(prompt)):
         from app.services.assistant_field_anomalies import SAMPLE_KEYS, bug_report_requested, handle as repair_anomalies
@@ -234,10 +236,21 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                                              await actor_automatic(service, thread_id))
             if outcome is None:
                 return True
+            if outcome["found"]:
+                # Data cleanup fixes these rows; a sandbox-validated extractor
+                # repair stops the same bug recurring on future scrapes.
+                from app.services.code_repair import workflow as code_repair
+                try:
+                    code_ref = await code_repair.start(service, thread_id, ctx, outcome["found"])
+                except Exception:
+                    logging.getLogger(__name__).exception("could not queue assistant code repair")
+                    code_ref = None
             if not outcome["rows"]:
+                from app.services.code_repair.workflow import chat_note
                 await service.save_research_reply(thread_id, turn_id, run_id, {
                     "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
-                    "content": outcome["summary"], "sources": [],
+                    "content": outcome["summary"] + chat_note(code_ref), "sources": [],
+                    **({"codeRepair": code_ref} if code_ref else {}),
                     "actions": ([{"id": uuid.uuid4().hex, "kind": "fix_fields", "state": "completed",
                                   "label": "Cleaned malformed values",
                                   "fields": sorted({i["field"] for i in outcome["applied"]}),
@@ -250,7 +263,8 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             rows = outcome["rows"]
             requested_fields = outcome["fields"]
             ctx = {**ctx, "versions": outcome["versions"]}
-            anomaly_note = outcome["summary"] + "\n\n"
+            from app.services.code_repair.workflow import chat_note
+            anomaly_note = outcome["summary"] + chat_note(code_ref) + "\n\n"
     field = "location" if placeholder_rows is not None else evidence_edit_field(prompt, messages)
     if anomaly_note:
         field = "multiple"
@@ -342,7 +356,8 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             except ValueError as exc:
                 await service.save_research_reply(thread_id,turn_id,run_id,{
                     "role":"assistant","createdAt":service.now().isoformat(),
-                    "content":str(exc),"actions":[],"sources":[],
+                    "content":anomaly_note+str(exc),"actions":[],"sources":[],
+                    **({"codeRepair": code_ref} if code_ref else {}),
                 },detail="Source access failed; no bulk fix queued.")
                 return True
             action.update(_versions=ctx["versions"], _configVersion=ctx["config_version"],
@@ -352,7 +367,10 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                           _missingOnlyFields=sorted(requested_fields) if missing_fees_only or missing_locations_only or (short and short["missing_only"]) else [],
                           _officialIeltsRecheck=(
                               "ielts_overall" in selected_fields
-                              and not (short and short["missing_only"])),
+                              and not (short and short["missing_only"])
+                              and not re.search(
+                                  r"\b(?:missing|blank|empty)\s+ielts\s+"
+                                  r"(?:bands?|scores?|components?)\b", prompt, re.I)),
                           courseScope=[{"id": r["id"], "name": r["name"],
                                         "url": r.get("url")} for r in rows])
             await service.save_research_reply(thread_id, turn_id, run_id, {
@@ -366,6 +384,7 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                     "Checking and correcting the requested field on existing pending rows from official evidence. No new course will be created."
                 ),
                 "actions": [action], "sources": [],
+                **({"codeRepair": code_ref} if code_ref else {}),
             }, detail="Existing-row field correction prepared.")
             return True
         content = "This field requires the existing course's edit form. No new course was fetched or created."

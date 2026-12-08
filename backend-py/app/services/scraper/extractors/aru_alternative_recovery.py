@@ -48,26 +48,156 @@ async def recover_course_alternatives_only(url, name, fields, *, fetch=None):
 
     try:
         html = await checked_fetch(url)
-        if not html:
-            return None
+        if not html or not html.strip() or _ERROR_PAGE.search(html):
+            # An empty or university error page proves nothing; keep stored
+            # values and record why English could not be verified.
+            return _with_gap({"url": url, "payload": {}, "evidence": []},
+                             english_gap("page_unavailable", url))
         result = await _recover_profile(html, url, name, set(requested), checked_fetch)
         if result is not None and result.get("error") and result.get(
                 "reason_code") != "correction_requires_review":
-            return result
-        clear = await _unpublished_fields(html, url, name, requested, result, checked_fetch)
+            return _with_gap(result, _classify_gap(html, url, name, cache))
+        diagnostic = result
+        if (requested & _SCORE_ALTERNATIVES
+                and not (requested & _SCORE_ALTERNATIVES
+                         <= (result or {}).get("payload", {}).keys())
+                and not (
+                    diagnostic and set(aru.FIELDS) <= diagnostic.get("payload", {}).keys())):
+            # Alternative-only requests still need an independently read
+            # course profile before claiming an unsupported higher rule.
+            from .aru_course_english import recover
+            profile = await recover(html, url, name, checked_fetch, allow_partial=True)
+            if profile and not profile.get("partial"):
+                diagnostic = profile
+        # Diagnose nonpublication independently of the requested write scope:
+        # one-score repairs need exactly the same preservation as all-test ones.
+        absent = await _unpublished_fields(
+            html, url, name, requested | _SCORE_ALTERNATIVES, result, checked_fetch,
+        )
+        clear = absent & requested
+        # A complete, course-specific higher IELTS profile does not imply an
+        # equivalent PTE/TOEFL score. Retain historical alternatives for staff
+        # review instead of silently deleting or converting them.
+        if (diagnostic and not diagnostic.get("error") and not diagnostic.get("overall_only")
+                and set(aru.FIELDS) <= diagnostic.get("payload", {}).keys()
+                and (diagnostic["payload"].get("ielts_overall", 0) >= 7
+                     or any(diagnostic["payload"].get(field, 0) > 5.5
+                            for field in aru.FIELDS if field != "ielts_overall"))
+                and requested & _SCORE_ALTERNATIVES
+                and _SCORE_ALTERNATIVES <= absent):
+            gap = english_gap("alternatives_not_published", url)
+            if result is None or result.get("error"):
+                return _with_gap({"url": url, "payload": {}, "evidence": []}, gap)
+            return {**result, "english_gap": gap}
         if not clear:
-            return result
+            if result is not None and result.get("error"):
+                return _with_gap(result, _classify_gap(html, url, name, cache))
+            if result is None:
+                gap = _classify_gap(html, url, name, cache)
+                if gap["category"] in {"non_course_page", "page_unavailable"}:
+                    # A hub or unreadable page is not this course's source; a
+                    # general extraction of it must not stand in for one.
+                    return _with_gap({"url": url, "payload": {}, "evidence": []}, gap)
+            return _with_partial_gap(result, url)
         if result is None or result.get("error"):
             # Nothing else could be proven; only the proven-unpublished stale
-            # values are cleared and every other value stays unchanged.
-            return {"url": url, "payload": {"extraction_method": {}}, "evidence": [],
-                    "clear": sorted(clear)}
-        return {**result, "clear": sorted(clear)}
-    except (ValueError, TimeoutError, httpx.HTTPError):
+            # values are cleared and every other value stays unchanged. The
+            # course still has no verified English profile, so keep the reason.
+            cleared = {"url": url, "payload": {"extraction_method": {}}, "evidence": [],
+                       "clear": sorted(clear)}
+            if result is not None or requested & set(aru.FIELDS):
+                cleared["english_gap"] = _classify_gap(html, url, name, cache)
+            return cleared
+        return _with_partial_gap({**result, "clear": sorted(clear)}, url)
+    except (ValueError, TimeoutError, httpx.HTTPError) as exc:
+        from app.services.source_timeout import is_timeout_exception
         # A robots/access refusal must not fall through to a less restrictive
         # general scraper. Preserve the old values and expose the failed read.
+        # A timeout leaves the source unchecked; it is not a failed repair.
         return {"url": url, "error": "official_english_source_unavailable",
-                "payload": {}, "evidence": []}
+                "payload": {}, "evidence": [],
+                **({"reason_code": "source_timeout"} if is_timeout_exception(exc) else {}),
+                "english_gap": english_gap("page_unavailable", url)}
+
+
+# Why an ARU course still has no verified English profile after a repair.
+# Reviewers must be able to tell a source that publishes nothing apart from a
+# check that failed, and see exactly which official page was read.
+ENGLISH_GAP_WARNING = "english_source_gap"
+ENGLISH_GAP_MESSAGES = {
+    "alternatives_not_published": (
+        "PTE/TOEFL not published for this requirement. The checked course page "
+        "and its admissions widgets give a higher course-specific IELTS "
+        "requirement but no PTE/TOEFL scores. This does not verify any stored "
+        "alternative scores; review or clear them without inferring equivalents from IELTS."),
+    "no_published_profile": (
+        "ARU's course page and admissions widgets publish no complete IELTS "
+        "profile for this course."),
+    "non_course_page": (
+        "The saved ARU page is not an individual course page (for example a "
+        "subject hub), so it cannot establish this course's English requirements."),
+    "page_unavailable": (
+        "ARU's official page could not be read; stored English values were left unchanged."),
+    "statement_not_confirmed": (
+        "ARU publishes an English statement for this course that could not be "
+        "confirmed automatically; check it on the official page."),
+}
+
+
+def english_gap(category, checked_url):
+    return {"category": category, "checked_url": checked_url,
+            "message": ENGLISH_GAP_MESSAGES[category]}
+
+
+def english_gap_warning(gap):
+    """Stable scrape-warning code: ``english_source_gap:<category>|<url>``."""
+    return f"{ENGLISH_GAP_WARNING}:{gap['category']}|{gap['checked_url']}"
+
+
+def parse_english_gap_warning(warning):
+    if not isinstance(warning, str) or not warning.startswith(ENGLISH_GAP_WARNING + ":"):
+        return None
+    category, _, checked_url = warning[len(ENGLISH_GAP_WARNING) + 1:].partition("|")
+    if category not in ENGLISH_GAP_MESSAGES:
+        return None
+    return english_gap(category, checked_url)
+
+
+def _with_gap(result, gap):
+    return {**result, "error": gap["message"], "english_gap": gap}
+
+
+def _with_partial_gap(result, url):
+    # An official overall-only statement is verified, but the course still
+    # publishes no complete IELTS profile; reviewers must see that reason.
+    if result is not None and result.get("overall_only"):
+        return {**result, "english_gap": english_gap("no_published_profile", url)}
+    return result
+
+
+def _classify_gap(html, url, name, cache):
+    """Classify an unresolved profile from the bodies actually read."""
+    from .aru_course_english import course_page, inline_standard_claims, same_course
+
+    if not html or any(_ERROR_PAGE.search(body or "") for body in cache.values()):
+        return english_gap("page_unavailable", url)
+    page = course_page(html, url)
+    if not page or not same_course(name, page):
+        return english_gap("non_course_page", url)
+    widgets = [body for source, body in cache.items()
+               if urlsplit(source).path.startswith("/api/")]
+    statements = [*inline_standard_claims(html, url), *(w or "" for w in widgets)]
+    # The dedicated "English language requirements" accordion is read by the
+    # course reader too; an ambiguous statement there is published evidence.
+    section = page[0].select_one("#utopian-course-container-id #entry_requirements")
+    for block in section.select(".utopian-accordion-section") if section is not None else ():
+        label = block.select_one(".utopian-accordion--button-title")
+        if label and aru.text(label.get_text()).casefold() == "english language requirements":
+            statements.extend(aru.text(p.get_text(" ", strip=True)) for p in block.find_all(["p", "li"]))
+    owned = " ".join(statements)
+    if re.search(r"\bIELTS\b", html_lib.unescape(owned), re.I):
+        return english_gap("statement_not_confirmed", url)
+    return english_gap("no_published_profile", url)
 
 
 async def _recover_profile(html, url, name, requested, checked_fetch):

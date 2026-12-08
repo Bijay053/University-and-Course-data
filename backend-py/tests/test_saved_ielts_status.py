@@ -7,6 +7,19 @@ import pytest
 from app.services.assistant_review_commands import saved_ielts_status
 
 
+@pytest.mark.parametrize("prompt,expected", [
+    ("Show saved IELTS for BSc Computing", [1]),
+    ("Show saved IELTS for row 2", [2]),
+    ("Show saved IELTS for all courses; leave BSc Biology unchanged", [1]),
+    ("Show saved IELTS for https://www.example.edu/unmatched", []),
+])
+def test_stored_value_scope_handles_missing_urls_without_expanding_selection(prompt, expected):
+    from app.services.assistant_eligibility import scope
+    rows = [{"id": 1, "name": "BSc Computing"},
+            {"id": 2, "name": "BSc Biology", "url": None}]
+    assert [row["id"] for row in scope(prompt, rows)] == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [1, 25])
 async def test_saved_five_score_read_never_fetches_or_proposes_repair(count):

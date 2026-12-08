@@ -1,0 +1,128 @@
+"""Entry point executed *inside* the code-repair sandbox subprocess.
+
+It never receives credentials or a usable database. Before any application
+module is imported, every outbound network connection is refused, so a
+drafted change cannot fetch, exfiltrate or write anywhere except its own
+temporary tree. Two modes:
+
+  replay <input.json> <output.json>   re-run extract_course() on retained pages
+  test   <output.json> <suite> ...    run the regression suites with pytest
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+
+
+class SandboxNetworkDenied(OSError):
+    pass
+
+
+def _deny(*_args, **_kwargs):
+    raise SandboxNetworkDenied("Network access is disabled in the code-repair sandbox")
+
+
+def install_network_guard() -> None:
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+
+    def connect(self, address):
+        if self.family == getattr(socket, "AF_UNIX", None):
+            return original_connect(self, address)
+        _deny()
+
+    def connect_ex(self, address):
+        if self.family == getattr(socket, "AF_UNIX", None):
+            return original_connect_ex(self, address)
+        _deny()
+
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.create_connection = _deny
+    socket.getaddrinfo = _deny
+    socket.gethostbyname = _deny
+
+
+def course_payload(data) -> dict:
+    """extract_course() nests extracted fields under ``payload``."""
+    if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+        return data["payload"]
+    return data if isinstance(data, dict) else {}
+
+
+def _jsonable(value):
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return json.loads(json.dumps(value, default=str))
+
+
+async def _replay(spec: dict) -> dict:
+    import asyncio
+    from urllib.parse import urlparse
+    from app.services.scraper.config import get_config_for_host, set_uni_config
+    from app.services.scraper.pipelines.single_course import extract_course
+    from app.services.scraper.snapshot_context import replay_mode_scope
+
+    uni = spec["university"]
+    config_error = None
+    try:
+        cfg = get_config_for_host(
+            hostname=(urlparse(uni["scrape_url"]).netloc or "").lower(),
+            name=uni["name"], scrape_url=uni["scrape_url"], university_id=uni["id"],
+            db_scrape_config=uni.get("scrape_config"), create_missing_stub=False,
+        )
+        set_uni_config(cfg)
+    except Exception as exc:  # the drafted YAML itself may be invalid
+        config_error = f"{type(exc).__name__}: {exc}"[:500]
+    pages = []
+    for page in spec["pages"]:
+        item = {"key": page["key"], "url": page["url"], "values": None, "error": None}
+        if config_error:
+            item["error"] = "config: " + config_error
+            pages.append(item)
+            continue
+        try:
+            with open(page["html_path"], encoding="utf-8", errors="replace") as handle:
+                html = handle.read()
+            with replay_mode_scope():
+                data = await asyncio.wait_for(
+                    extract_course(page["url"], html=html, use_ai_fallback=False),
+                    timeout=float(spec.get("page_timeout", 60)))
+            payload = course_payload(data)
+            if not payload.get("course_name"):
+                # An empty extraction is not a clean value: never let it count as a fix.
+                item["error"] = "extraction produced no course data"
+            else:
+                item["values"] = {field: _jsonable(payload.get(field)) for field in spec["fields"]}
+        except Exception as exc:
+            item["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        pages.append(item)
+    return {"pages": pages, "configError": config_error}
+
+
+def main(argv: list[str]) -> int:
+    install_network_guard()
+    mode = argv[1]
+    if mode == "replay":
+        import asyncio
+        with open(argv[2], encoding="utf-8") as handle:
+            spec = json.load(handle)
+        result = asyncio.run(_replay(spec))
+        with open(argv[3], "w", encoding="utf-8") as handle:
+            json.dump(result, handle)
+        return 0
+    if mode == "test":
+        import pytest
+        output, suites = argv[2], argv[3:]
+        code = pytest.main(["-q", "-c", os.devnull, "--rootdir", os.getcwd(), "-p", "no:cacheprovider",
+                            "-o", "junit_family=xunit1", "--junitxml", output, *suites])
+        return int(code)
+    raise SystemExit(f"unknown mode {mode!r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

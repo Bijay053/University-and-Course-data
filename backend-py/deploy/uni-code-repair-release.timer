@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for owner-approved Scrape Assistant scraper fixes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=2min
+Unit=uni-code-repair-release.service
+
+[Install]
+WantedBy=timers.target

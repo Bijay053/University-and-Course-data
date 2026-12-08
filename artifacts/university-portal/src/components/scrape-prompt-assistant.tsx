@@ -20,6 +20,7 @@ import { AssistantMarkdown, CodeBlock } from "./assistant-markdown";
 import { CatalogueComparisonView, type CatalogueComparison } from "./assistant-catalogue-comparison";
 import { AssistantRepairPreview, type RepairCourseScope, type RepairPreview } from "./assistant-repair-preview";
 import { AssistantIntakeConsolidation, type IntakeConsolidation } from "./assistant-intake-consolidation";
+import { AssistantCodeRepair, type CodeRepairRef } from "./assistant-code-repair";
 import { startVisiblePolling } from "@/lib/visible-polling";
 import { PromptSuggestionList, filterSuggestions, mentionAt, useSavedPrompts } from "./assistant-prompt-suggestions";
 
@@ -80,6 +81,8 @@ export type AssistantMessage = {
   comparison?: CatalogueComparison;
   documentReview?: DocumentReview;
   documentReviews?: { filename: string; review: DocumentReview }[];
+  /** Sandbox-validated scraper code repair started by a bug report. */
+  codeRepair?: CodeRepairRef;
 };
 export type AssistantRelatedReview = { jobId: string; courseName: string; status: string };
 export type AssistantThread = {
@@ -850,6 +853,7 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                             <DocumentReviewView review={d.review} testId={`assistant-document-review-${i}-${index}`} />
                           </section>)}
                           {renderActions(m)}
+                          {m.codeRepair && <AssistantCodeRepair jobId={m.jobId ?? jobId} repairRef={m.codeRepair} />}
                           {time && <time dateTime={m.createdAt} className="mt-1 block text-[10.5px] text-slate-400">{time}</time>}
                         </div>
                       </li>

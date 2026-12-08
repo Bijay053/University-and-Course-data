@@ -1,6 +1,7 @@
 """Apply an authorised, version-fenced retained-source IELTS proposal."""
 from app.services.assistant_repair_proposals import IELTS_FIELDS, _course_ielts
 from app.services.assistant_source_gate import same_course_url
+from app.services.english_html_tables import APPLICABILITY_VERSION as HTML_APPLICABILITY_VERSION
 
 
 async def apply_retained_ielts(service, db, thread, action, rows, sources, university_id, actor):
@@ -47,7 +48,8 @@ async def apply_retained_ielts(service, db, thread, action, rows, sources, unive
         ]
         changed += sum(c["oldValue"] != c["newValue"] for c in changes)
         plans.append({
-            "id":action["id"], "_turnId":thread.turn_id, "_applicabilityVersion":1,
+            "id":action["id"], "_turnId":thread.turn_id,
+            "_applicabilityVersion":HTML_APPLICABILITY_VERSION,
             "_targets":[{"id":row.id,"version":version,"changes":changes}],
             "_source":fresh["url"], "_sourceType":"html",
             "_sourceCapturedAt":fresh["sourceCapturedAt"],

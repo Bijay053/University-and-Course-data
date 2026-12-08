@@ -12,18 +12,25 @@ from copy import deepcopy
 
 from sqlalchemy import select
 
-_COMMAND = re.compile(r"^\s*(?:please\s+)?(?:remove|exclude|reject|delete)\b", re.I)
-_PART_TIME_ONLY = re.compile(r"\bpart[\s_-]*time[\s_-]*only\b|\bonly\s+part[\s_-]*time\b", re.I)
+_PART_TIME_REQUEST = re.compile(
+    r"\s*(?:please\s+)?(?:remove|exclude|reject|delete)\s+(?:all\s+)?(?:the\s+)?"
+    r"(?:part[\s_-]*time[\s_-]*only|only\s+part[\s_-]*time)\s+"
+    r"(?:courses|records|rows|programmes|programs)"
+    r"(?:\s+from\s+(?:(?:the|this)\s+)?"
+    r"(?:pending(?:\s+(?:courses?|records?|rows?))?(?:\s+(?:list|review))?|review))?"
+    r"\s*[.!]?\s*", re.I,
+)
 
 
 def category(prompt):
     """Return the stored-data category named by a plain removal command, if any."""
+    from app.services.scrape_assistant_autorun import execution_requested
     text = (prompt or "").replace("’", "'")
-    if not _COMMAND.match(text) or re.search(
-            r"https?://|\b(?:rows?|records?|ids?)\s*#?\s*\d"
-            r"|\b(?:check|verify|preview|don't|do not|never|except|excluding|but not)\b", text, re.I):
+    if not execution_requested(text):
         return None
-    if _PART_TIME_ONLY.search(text) and re.search(r"\b(?:courses|records|rows|programmes|programs)\b", text, re.I):
+    # A full match is intentional: unknown restrictions, named subsets, extra
+    # commands and questions must never become university-wide removals.
+    if _PART_TIME_REQUEST.fullmatch(text):
         return "part_time"
     return None
 
@@ -56,6 +63,12 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt):
         ).with_for_update())).scalar_one_or_none()
         if thread is None:
             return True
+        request = next((m for m in reversed(thread.messages or [])
+                        if m.get("role") == "user"), {})
+        if (request.get("turnId") != turn_id or request.get("content") != prompt
+                or request.get("autoRun") is not True
+                or category(request.get("content")) != kind):
+            return False
         user = await db.get(User, thread.actor_id)
         allowed = bool(user and user.is_active and user_has_permission(
             _payload_for(user, _perm_keys(user)), "scraping.trigger"))

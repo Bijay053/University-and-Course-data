@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 
 MANAGED_DATABASE_ENV_FILE = Path("/etc/university-portal/database.env")
+SANDBOX_DATABASE_URL = "postgresql://sandbox:sandbox@127.0.0.1:9/sandbox"
 _KEYS = {"DATABASE_URL", "DATABASE_REQUIRE_TLS", "DATABASE_SECRET_VERSION", "SSL_CERT_FILE"}
 
 
@@ -17,6 +18,13 @@ def load_managed_database_environment() -> None:
     Parse completely before changing the environment. Never echo input/errors
     from the parser, since they can contain credentials.
     """
+    if os.environ.get("CODE_REPAIR_SANDBOX") == "1":
+        # Scraper-fix sandbox: never read host configuration, and force an
+        # unusable database endpoint so no credential can ever be loaded.
+        for key in _KEYS:
+            os.environ.pop(key, None)
+        os.environ["DATABASE_URL"] = SANDBOX_DATABASE_URL
+        return
     path = MANAGED_DATABASE_ENV_FILE
     try:
         text = path.read_text(encoding="utf-8")

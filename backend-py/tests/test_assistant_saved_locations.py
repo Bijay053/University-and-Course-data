@@ -39,6 +39,25 @@ def test_plain_location_complaints_need_no_row_numbers(prompt):
         prompt, ROWS, "University of Bedfordshire")] == [1, 2]
 
 
+@pytest.mark.parametrize("prompt,expected", [
+    ("Fix All locations for row 1; leave row 2 unchanged", [1]),
+    ("Fix All locations for all courses; leave row 2 unchanged", [1]),
+    ("Fix All locations for all courses; keep Nursing MSc untouched", [1]),
+    (f"Fix All locations for all courses; preserve {ROWS[1]['url']} as is", [1]),
+    (f"Fix All locations for all courses; leave {ROWS[1]['url']}#fees unchanged", [1]),
+    ("Fix All locations for row 1; do not change row 2", [1]),
+    ("Leave row 2 unchanged; fix All locations for all courses", [1]),
+    ("Fix All locations for row 1; leave row 1 unchanged", []),
+    ("Fix All locations for row 999; leave row 2 unchanged", []),
+    ("Fix All locations for an unknown degree; leave Nursing MSc unchanged", []),
+    (f"Fix All locations for {ROWS[0]['url']}; keep row 2 alone", [1]),
+    (f"Fix All locations for {ROWS[0]['name']}; leave Nursing MSc unchanged", [1]),
+])
+def test_placeholder_repairs_never_expand_into_preserved_courses(prompt, expected):
+    assert [r["id"] for r in saved.requested_rows(
+        prompt, ROWS, "University of Bedfordshire")] == expected
+
+
 @pytest.mark.parametrize("prompt", [
     "Only explain why All locations is shown",
     "Do not fix All locations",
@@ -427,3 +446,76 @@ async def test_actual_approval_is_fenced_and_only_updates_pending_location(store
         assert len(evidence) == (1 if tamper is None else 0)
     inspect.assert_not_awaited()
     queue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protection", [
+    "leave row 2 unchanged",
+    "keep Nursing MSc untouched",
+    f"preserve {ROWS[1]['url']}#fees as is",
+])
+async def test_automatic_saved_location_repair_keeps_protected_rows_unchanged(
+        store, monkeypatch, protection):
+    from app.config import settings
+    from app.models import University, Course, ScrapeRuntimeJob
+    from app.models.user import User
+    from app.services import snapshot_store
+    from app.services.scrape_assistant_autorun import autorun
+    from tests.test_scrape_prompt_assistant import prompt_thread
+
+    monkeypatch.setattr(settings, "scrape_assistant_auto_pending_user_ids", "1")
+    monkeypatch.setattr(service, "run_automatic_action", autorun)
+    inspect = AsyncMock(side_effect=AssertionError("No live source read permitted"))
+    monkeypatch.setattr(service, "inspect_source", inspect)
+    bodies = {}
+    async with store() as db:
+        university = await db.get(University, 1)
+        university.scrape_url = "https://www.beds.ac.uk"
+        db.add(User(id=1, email="fixture@example.test", password_hash="fixture-only",
+                    is_super_admin=True))
+        first = await db.get(ScrapedCourse, 1)
+        first.course_name, first.course_website = NAME, URL
+        first.course_location = "All locations"
+        first.extraction_method = {"course_location": "location.heading"}
+        second = ScrapedCourse(
+            id=2, university_id=1, scrape_job_id="source",
+            course_name=ROWS[1]["name"], course_website=ROWS[1]["url"],
+            course_location="All locations", status="pending",
+            extraction_method={"course_location": "location.heading"})
+        db.add(second)
+        for index, row in enumerate(ROWS[:2]):
+            body = page().replace(NAME, row["name"]).encode()
+            key = build_s3_key(1, "source", row["url"], "html")
+            bodies[key] = body
+            db.add(PageSnapshot(**metadata(
+                id=991 + index, course_url=row["url"], storage_path=key,
+                content_length=len(body),
+                url_hash=hashlib.sha256(row["url"].encode()).hexdigest()[:16])))
+        await db.commit()
+        protected_version = service.row_version(second)
+    monkeypatch.setattr(snapshot_store, "download_snapshot",
+                        AsyncMock(side_effect=lambda key: bodies[key]))
+    # Both rows have valid campus evidence: preservation, not a failed source,
+    # must prevent the second row from being selected and changed.
+    plans = await saved.saved_plans(service, "source", 1, ROWS[:2])
+    assert [plan["status"] for plan in plans] == ["supported", "supported"]
+    thread_id, turn = await prompt_thread(
+        store, f"Fix All locations for all courses; {protection}")
+    await service.investigate(thread_id, turn)
+    async with store() as db:
+        thread = await db.get(ScrapeAssistantThread, thread_id)
+        action = thread.messages[-1]["actions"][0]
+        assert action["state"] == "completed", action
+        assert action["_ids"] == [1] and action["automaticPending"]
+        first, second = await db.get(ScrapedCourse, 1), await db.get(ScrapedCourse, 2)
+        assert first.course_location == "Luton campus"
+        assert second.course_location == "All locations"
+        assert service.row_version(second) == protected_version
+        assert first.status == second.status == "pending"
+        assert first.course_id is None and second.course_id is None
+        assert (await db.execute(select(Course.id))).scalars().all() == []
+        assert (await db.execute(select(ScrapeRuntimeJob.runtime_job_id))).scalars().all() == ["source"]
+        logs = (await db.execute(select(CourseAuditLog).where(
+            CourseAuditLog.field_key == "course_location"))).scalars().all()
+        assert len(logs) == 1
+    inspect.assert_not_awaited()

@@ -29,6 +29,7 @@ class Result:
 
 class ListDB:
     def __init__(self, stale_scalar):
+        self.info = {"fee_intake_storage_ready": False}
         now = datetime.now(timezone.utc)
         self.course = Course(
             id=201, university_id=7, name="Canonical award", status="active",

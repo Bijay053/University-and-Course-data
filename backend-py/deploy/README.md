@@ -469,6 +469,61 @@ Preserve the entire attempt directory, including evidence from failed attempts.
 The existing receipt archive is for standalone receipts only; it does not
 currently archive release manifests or their paired copies.
 
+## Scrape Assistant scraper-fix releases
+
+When staff report a field bug ("fix the intakes bug"), the Scrape Assistant
+diagnoses the extractor from the affected rows' retained source pages and may
+draft a change to the shared extractor for that field or the university's YAML
+recipe. Drafting and validation run on a throw-away copy of the source inside a
+namespace jail. Only the interpreter and library paths and the copy itself
+exist in the jail, all read-only. Each run gets one fresh writable scratch
+directory. If the copy changes during a run, the result is discarded. There is no network, `/proc`, `/etc`, live checkout or
+capability, and a root worker switches to `nobody`. The environment is
+credential-free, and host database configuration is never loaded. The worker
+host needs util-linux `unshare` with mount, network and PID namespaces. When the
+jail cannot be created, the repair fails with that reason and no drafted code
+runs.
+
+A draft becomes releasable only when it fixes the reproduced pages, leaves
+unaffected control courses unchanged and introduces no new regression-test
+failure. The portal owner then confirms the release in the assistant. That
+approval is signed for the exact change and base revision.
+
+`deploy/code_repair_release.py` publishes approved fixes:
+
+```bash
+# One-time installation (operator):
+sudo install -m 0600 /dev/null /etc/university-portal/code-repair-release.env
+echo 'CODE_REPAIR_DISPOSABLE_ACCOUNT_ID=<12-digit disposable account>' | \
+  sudo tee /etc/university-portal/code-repair-release.env >/dev/null
+sudo cp backend-py/deploy/uni-code-repair-release.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now uni-code-repair-release.timer
+
+# Or one approved fix by hand:
+sudo systemctl start uni-code-repair-release.service
+journalctl -u uni-code-repair-release.service -n 100
+```
+
+For each approved fix the runner verifies the owner's signature and that the
+approver is still an active owner, requires the checkout to still be on the
+validated revision, recreates the change in a detached worktree and proves it is
+byte-identical, re-runs the regression suites, commits, pushes to `origin main`
+**without force**, then runs `guarded_release.sh <validated base> <commit>
+<account>` (signed rehearsal proof and unchanged data fingerprints are enforced
+there). After a successful release the affected pending rows are re-extracted
+from their stored pages under value fences. Nothing is approved or published.
+
+Git commands (worktree, commit, push) run as the checkout's owner (`ubuntu`)
+via `sudo -u`, never as root, so `guarded_release.sh`'s metadata-ownership
+preflight still passes. Prerequisites: that account needs push access to
+`origin` for `main`. If
+`main` moved, the push is refused and the fix must be re-validated. Any failure
+is recorded on the repair, shown in the assistant and left in
+`/var/lib/university-portal/code-repairs/<repair-id>.log`. If the push succeeded
+but the guarded release failed, follow the partial-release recovery above before
+any other release.
+
 ## Tracked operator recipe preservation
 
 The guarded release accepts tracked worktree edits only when every change is a

@@ -196,7 +196,7 @@ async def run_smart_batch(body, db):
         if remaining <= 0:
             results.append({
                 **base, "ok": False, "error": "Smart Fix batch budget exhausted",
-                "reason_code": "budget_exhausted",
+                "reason_code": "budget_exhausted", "source_unchecked": True,
                 "unresolved_fields": sorted(set(targets) | suppressed),
             })
             continue
@@ -223,7 +223,7 @@ async def run_smart_batch(body, db):
             results.append({
                 **base, "attempted": True, "ok": False,
                 "error": "This course exhausted its allocated recovery time; remaining courses will still be attempted.",
-                "reason_code": "budget_exhausted",
+                "reason_code": "budget_exhausted", "source_unchecked": True,
                 "unresolved_fields": sorted(set(targets) | suppressed),
             })
             continue
@@ -247,7 +247,9 @@ async def run_smart_batch(body, db):
             "resolved_fields": [], "unresolved_fields": sorted(set(targets) | suppressed),
         })
         if not item.get("ok"):
-            item["reason_code"] = "source_recovery_failed"
+            # Keep a source timeout distinct: the course is unchecked, not failed.
+            item["reason_code"] = (
+                "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
             results.append(item)
             continue
         try:
@@ -291,7 +293,9 @@ async def run_smart_batch(body, db):
             "made_progress": bool(resolved),
         })
         if not item.get("ok"):
-            item["reason_code"] = "source_recovery_failed"
+            # Keep a source timeout distinct: the course is unchecked, not failed.
+            item["reason_code"] = (
+                "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
         elif unresolved:
             from app.models import ScrapedCourse
             from app.services.scraper.duration_review import public_duration_review_status

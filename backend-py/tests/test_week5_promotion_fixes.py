@@ -61,6 +61,7 @@ async def test_approve_reactivates_a_matching_inactive_course():
     existing_result.scalar_one_or_none.return_value = existing
     db = MagicMock()
     execute_calls = 0
+    db.info = {"fee_intake_storage_ready": False}
 
     async def execute_with_existing(*_args, **_kwargs):
         nonlocal execute_calls

@@ -58,7 +58,7 @@ def _without_msc_requirements(html: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_selected_route_reextract_is_scoped_and_clears_missing_owned_ielts(
+async def test_selected_route_reextract_is_scoped_and_preserves_unproven_missing_ielts(
     monkeypatch,
 ):
     """Fix one pending route in place without approving or changing its sibling."""
@@ -215,8 +215,8 @@ async def test_selected_route_reextract_is_scoped_and_clears_missing_owned_ielts
                 for call in transport.await_args_list
             )
 
-            # A later selected route with no owned requirements must clear old
-            # values. The still-present sibling panel is not a fallback source.
+            # A missing panel is not selected proof that scores are unpublished.
+            # Preserve stored values, without borrowing the sibling's scores.
             for field in IELTS_FIELDS:
                 setattr(selected, field, 7.0)
             await db.commit()
@@ -230,10 +230,11 @@ async def test_selected_route_reextract_is_scoped_and_clears_missing_owned_ielts
                 ),
                 db,
             )
-            assert result["updated"] == 1, result
+            assert result["updated"] == 0, result
+            assert result["results"][0]["made_progress"] is False, result
             await db.refresh(selected)
             await db.refresh(sibling)
-            assert all(getattr(selected, field) is None for field in IELTS_FIELDS)
+            assert all(getattr(selected, field) == 7.0 for field in IELTS_FIELDS)
             assert {
                 column.name: getattr(sibling, column.name)
                 for column in ScrapedCourse.__table__.columns

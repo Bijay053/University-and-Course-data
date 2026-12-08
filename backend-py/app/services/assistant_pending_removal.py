@@ -21,6 +21,11 @@ def _positive(prompt):
 
 def requested(prompt):
     positive, _ = _positive(prompt)
+    from app.services.assistant_name_cleanup import requested as name_cleanup_requested
+    # Removing text from a course name edits that field; it never removes the
+    # course, even when the instruction mentions all pending courses.
+    if name_cleanup_requested(positive):
+        return False
     from app.services.assistant_non_course import requested as non_course_requested
     text = re.sub(r"https://[^\s<>]+", " ", positive)
     # A category such as "online only courses" belongs to the online-exclusion

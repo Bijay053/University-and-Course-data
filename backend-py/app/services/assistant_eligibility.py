@@ -4,6 +4,7 @@ from contextvars import ContextVar
 import re
 import time
 import uuid
+from urllib.parse import urldefrag
 
 from bs4 import BeautifulSoup
 from sqlalchemy import select
@@ -42,9 +43,10 @@ def scope(prompt, samples):
 
     def references(text):
         ids = {int(v) for v in re.findall(r"\b(?:row|record)\s*#?\s*(\d+)\b", text, re.I)}
-        urls = {u.rstrip("/.,") for u in re.findall(r"https://[^\s)]+", text)}
+        urls = {urldefrag(u.rstrip(".,;"))[0].rstrip("/")
+                for u in re.findall(r"https://[^\s)]+", text)}
         return [r for r in samples if r["id"] in ids
-                or (r["url"] or "").rstrip("/") in urls
+                or urldefrag(r.get("url") or "")[0].rstrip("/") in urls
                 or (normal(r["name"]) and normal(r["name"]) in normal(text))]
 
     wide = re.search(

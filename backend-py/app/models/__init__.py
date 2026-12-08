@@ -2,6 +2,7 @@ from app.models.course_offering import CourseOffering
 from app.models.source_access import UniversitySourceAccess
 from app.models.agent_spend import AgentSpend
 from app.models.course_error_report import CourseErrorReport
+from app.models.code_repair import AssistantCodeRepair
 """Re-export every model so ``from app.models import University`` works
 everywhere (and so Alembic autogenerate sees them). Models are mapped
 column-for-column to the existing Postgres schema; we never own DDL — the
@@ -58,6 +59,7 @@ from app.models.ai_repair_audit import AIRepairAudit
 
 __all__ = [
     "AgentRecoveryResult",
+    "AssistantCodeRepair",
     "AIRepairAudit",
     "AcademicLevelOption",
     "DiscoveryFailureAlert",

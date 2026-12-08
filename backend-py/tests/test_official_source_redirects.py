@@ -168,7 +168,8 @@ async def test_previous_parser_cache_is_refreshed_without_refetching():
     from app.services.assistant_source_cache import refresh_ielts_facts, IELTS_FACTS_VERSION
     phrase = "English language requirements IELTS (Academic) 6.0 overall with no sub-test less than 5.5."
     source = {"verified": True, "url": URL, "_ieltsFactsVersion": 1,
-              "_sourceCheckedAt": 123, "_fullText": phrase, "facts": []}
+              "_sourceCheckedAt": 123, "text": phrase,
+              "excerpts": [{"id": "q0", "text": phrase}], "facts": []}
     refreshed = await refresh_ielts_facts(source, URL)
     assert refreshed["_ieltsFactsVersion"] == IELTS_FACTS_VERSION
     assert refreshed["_sourceCheckedAt"] == 123

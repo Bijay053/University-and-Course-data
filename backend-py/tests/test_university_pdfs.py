@@ -204,6 +204,7 @@ async def test_shared_loader_prefetches_cardiffmet_sources_once_for_reextraction
     from app.services.scraper.config import context
     from app.services.scraper import http_fetcher
     from app.services.scraper.extractors.cardiffmet_facts import FEES, PGCE, ENGLISH, SELT
+    from app.services.scraper.extractors.cardiffmet_fee_schedule import INDEX
 
     monkeypatch.setattr(context, "get_uni_config", lambda: SimpleNamespace(
         base_url="https://www.cardiffmet.ac.uk"))
@@ -212,7 +213,8 @@ async def test_shared_loader_prefetches_cardiffmet_sources_once_for_reextraction
     result = await university_pdfs.load_university_pdf_data({}, "United Kingdom")
     assert result["cardiffmet_profile_sources"] == {
         url: "<main>official source</main>" for url in (FEES, PGCE, ENGLISH, SELT)}
-    assert fetch.await_count == 4
+    assert [call.args[0] for call in fetch.await_args_list].count(INDEX) == 1
+    assert len(fetch.await_args_list) == len({call.args[0] for call in fetch.await_args_list}) == 5
 
 @pytest.mark.asyncio
 async def test_extract_course_backfills_from_uni_pdf(monkeypatch):

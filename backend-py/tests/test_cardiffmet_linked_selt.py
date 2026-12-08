@@ -19,8 +19,10 @@ def apply(score=6.0, location="Llandaff Campus", referral=True, payload=None, so
     <h3>International Applicants</h3><p>Applicants require an IELTS {score} standard or equivalent.</p>
     {extra}</main>"""
     payload = dict(payload or {})
+    payload["course_name"] = "MSc Computing"
     evidence = []
     c.apply_authority(html, URL, payload, evidence, {c.ENGLISH: HUB, c.SELT: TABLE} if sources is None else sources)
+    assert payload.pop("course_name") == "MSc Computing"
     return payload, evidence
 
 
@@ -78,9 +80,9 @@ def test_published_score_bracket_can_match_a_current_course_without_an_in_page_l
 def test_stored_overall_alone_does_not_establish_the_course_score_bracket():
     html = """<main><h1>Computing - MSc</h1><div class="block-12__item"><h4>Location</h4>
     <p class="block-12__item-description">Llandaff Campus</p></div><p>See English guidance.</p></main>"""
-    p, e = {"ielts_overall": 6.0}, []
+    p, e = {"ielts_overall": 6.0, "course_name": "Computing - MSc"}, []
     c.apply_authority(html, URL, p, e, {c.ENGLISH: HUB, c.SELT: TABLE})
-    assert p == {"ielts_overall": 6.0} and not e
+    assert p == {"ielts_overall": 6.0, "course_name": "Computing - MSc"} and not e
 
 
 @pytest.mark.parametrize("academic", [
@@ -182,6 +184,6 @@ def test_conditional_or_unparsed_component_scores_are_not_generalised(requiremen
     <h4>Location</h4><p class="block-12__item-description">Llandaff Campus</p></div>
     <a href="{c.ENGLISH}">English Language Requirements</a>
     <h3>International Applicants</h3><p>{requirement}</p></main>"""
-    p, e = {}, []
+    p, e = {"course_name": "MSc Computing"}, []
     c.apply_authority(html, URL, p, e, {c.ENGLISH: HUB, c.SELT: TABLE})
-    assert p == {} and e == []
+    assert p == {"course_name": "MSc Computing"} and e == []

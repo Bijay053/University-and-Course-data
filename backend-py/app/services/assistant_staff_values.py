@@ -88,6 +88,18 @@ def location_union(existing, incoming):
 
 
 def parse(prompt, messages=()):
+    clear_alternatives = re.fullmatch(
+        r"\s*(?:please\s+)?clear\s+(pte(?:\s+and\s+toefl)?|toefl)"
+        r"(?:\s+(?:scores?|values?))?\s+for\s+(?:pending\s+)?row\s*#?\s*\d+[.!]?\s*",
+        prompt, re.I,
+    )
+    if clear_alternatives:
+        tests = re.findall(r"pte|toefl", clear_alternatives[1].lower())
+        return StaffRequest(
+            {f"{test}_{part}": None for test in tests
+             for part in ("overall", "listening", "reading", "writing", "speaking")},
+            False, prompt, review_only=True,
+        )
     if prompt.strip() == "?" and any(
         m.get("role") == "user" and EDIT.search(m.get("content", ""))
         for m in messages

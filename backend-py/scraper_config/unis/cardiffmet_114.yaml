@@ -1,0 +1,16 @@
+# Generated-stub-sha256: ccd55ada42c90c02df001555ba212f2439c001a3249bf1edf3d8c0b83bd36189
+# Cardiff Metropolitan University
+# Hostname: www.cardiffmet.ac.uk
+# Country: United Kingdom  |  Currency: GBP
+# Slug: cardiffmet
+# Auto-generated: 2026-11-20
+#
+# This stub was created automatically on the first scrape of this university.
+# Review and expand it to improve discovery and extraction quality.
+# See scraper_config/defaults.yaml for all available options.
+
+discovery: {}
+
+extraction:
+  fees:
+    default_currency: GBP

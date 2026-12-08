@@ -86,7 +86,7 @@ def test_single_approval_hides_unexpected_error_but_logs_it_and_rolls_back(
     assert "private-table" not in response.text
     assert "private_table" not in response.text
     approve.assert_awaited_once()
-    assert approve.await_args.kwargs == {"actor": "reviewer"}
+    assert approve.await_args.kwargs == {"actor": "reviewer", "allow_intake_schedules": True}
     db.rollback.assert_awaited_once()
     record = next(r for r in caplog.records if r.name == "app.routers.reviews")
     assert "staged row 41" in record.message
@@ -107,7 +107,8 @@ def test_failed_approval_leaves_session_reusable(approval_client, monkeypatch):
     db_row = db.get.return_value
     db.get.side_effect = get_row
 
-    async def approve(db_session, sc, *, actor):
+    async def approve(db_session, sc, *, actor, allow_intake_schedules):
+        assert allow_intake_schedules is True
         nonlocal transaction_failed, calls
         calls += 1
         assert not transaction_failed

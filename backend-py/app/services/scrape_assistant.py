@@ -408,7 +408,12 @@ async def investigate(thread_id: str, turn_id: str):
             # Source-backed intake repairs apply to both engines, including a
             # screenshot accompanied by an actual staff correction request.
             from app.services.assistant_intake_review import resolve_request as intake_request, handle as intake_review
+            # A bare "fix it" is handled below as a field-only, review-wide
+            # bug repair; intake continuation would inherit a course selector.
+            from app.services.assistant_bug_followup import bare_followup
             intake_prompt = intake_request(requested["content"], conversation_messages)
+            if bare_followup(requested["content"]):
+                intake_prompt = None
             if intake_prompt:
                 ctx = await context(claimed_thread.job_id)
                 if await intake_review(service, thread_id, turn_id, run_id, ctx,
@@ -454,6 +459,24 @@ async def investigate(thread_id: str, turn_id: str):
                 ctx = await context(claimed_thread.job_id)
                 if await handle_field_edit(service, thread_id, turn_id, run_id, ctx,
                                            requested["content"], local_messages):
+                    await run_automatic_action(thread_id, turn_id)
+                    return
+            # After saved-location follow-ups, a bare "solve this bug" reuses
+            # only the previous staff message's field in this review, never a
+            # course or value from assistant text, and asks when none is named.
+            from app.services.assistant_bug_followup import resolve as bug_followup
+            followup = None if document_requested(requested) else bug_followup(
+                requested["content"], local_messages)
+            if followup and followup["state"] == "ambiguous":
+                await service.save_research_reply(thread_id, turn_id, run_id, {
+                    "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
+                    "content": followup["question"], "actions": [], "sources": [],
+                }, detail="Follow-up named no field; asked which field to fix.")
+                return
+            if followup:
+                ctx = await context(claimed_thread.job_id)
+                if await handle_field_edit(service, thread_id, turn_id, run_id, ctx,
+                                           followup["prompt"], local_messages):
                     await run_automatic_action(thread_id, turn_id)
                     return
             if whole_ielts_preview(requested["content"]):
@@ -772,12 +795,16 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
                         prompt, re.I) else {}),
                 )
             except TimeoutError:
-                result = {
-                    "url": url, "verified": False,
-                    "sourceType": "pdf" if urlsplit(url).path.lower().endswith(".pdf") else "html",
-                    "error": "Source check reached its time budget; this source remains unchecked.",
-                }
+                from app.services.source_timeout import timed_out_source
+                result = timed_out_source(
+                    url, "pdf" if urlsplit(url).path.lower().endswith(".pdf") else "html")
+        from app.services.source_timeout import is_timed_out_source
+        timed_out = is_timed_out_source(result)
         await record_activity(thread_id, turn_id, run_id, event(
+            # A time-budget stop leaves the source unchecked; it is not a
+            # failed read or a failed repair.
+            ("Official PDF not checked (time limit)" if result.get("sourceType") == "pdf"
+             else "Official page not checked (time limit)") if timed_out else
             "Retained official course text checked" if result.get("sourceOrigin") == "retained_scrape_page_text" else
             "Source access verification failed" if result.get("failureStage") == "robots" else
             ("Saved official source reused" if result.get("verified") else "Recent failed source check reused")
@@ -785,7 +812,8 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
             ("Official PDF checked" if result.get("verified") else "Official PDF unavailable")
             if result.get("sourceType") == "pdf" else
             ("Official page checked" if result.get("verified") else "Official page unavailable"),
-            status="completed" if result.get("verified") else "error", url=url, event_id=identifier,
+            status="completed" if result.get("verified") else "info" if timed_out else "error",
+            url=url, event_id=identifier,
             detail=(
                 ("No new university-page request. " if result.get("_sourceCacheHit") else "Live read incomplete. ")
                 + f"Used this review's saved page text, captured "
@@ -892,6 +920,7 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
             "Do not type or combine quotes yourself. The server displays the immutable source excerpt. "
             "State sample/coverage limits and failed checks. "
             "Use researchCoverage as the authoritative page-check ledger. A fetched page is not a verified IELTS requirement. "
+            "Sources with timedOut=true reached the check time limit: call them unchecked, never failed or failed repairs. "
             "English links are followed automatically when found; do not ask the user to supply a page already in sources. "
             "When English requirements are requested, compare stored overall AND all four band scores against the applicable evidence; identify mismatches and missing evidence separately. "
             "An explicitly domestic-only course cannot establish an international IELTS match: flag its eligibility separately rather than count it as internationally verified. "
@@ -1136,17 +1165,30 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
         )
     # Coverage remains available in the activity ledger; do not append the
     # same IELTS disclaimer to unrelated answers.
-    if access_failure and not check_catalogue:
-        reply["sourceOutcome"] = "access_verification_failed"
+    outcome = research_reply_outcome(access_failure and not check_catalogue, sources, len(citations))
+    if outcome["sourceOutcome"]:
+        reply["sourceOutcome"] = outcome["sourceOutcome"]
         reply["coursesUpdated"] = 0
-        await save_research_reply(
-            thread_id, turn_id, run_id, reply,
-            detail="Source access verification failed. 0 courses updated; no correction queued.",
-            phase="Source access blocked — 0 courses updated",
-        )
-    else:
-        await save_research_reply(thread_id, turn_id, run_id, reply,
-                                  detail=f"{len(citations)} verified source excerpts. No course changes applied.")
+    await save_research_reply(thread_id, turn_id, run_id, reply, detail=outcome["detail"],
+                              **({"phase": outcome["phase"]} if outcome["phase"] else {}))
+
+
+def research_reply_outcome(access_failure, sources, citation_count):
+    """Final investigation state; all-timeout checks are unchecked, never failed."""
+    from app.services.source_timeout import is_timed_out_source
+    if access_failure and sources and all(is_timed_out_source(s) for s in sources):
+        # Every source stopped on its time budget: unchecked, not blocked or
+        # failed. Saved values are unchanged and nothing was repaired.
+        return {"sourceOutcome": "sources_unchecked",
+                "detail": "Official sources reached the check time limit and remain unchecked. "
+                          "0 courses updated; this is not a failed repair.",
+                "phase": "Sources not checked (time limit) — 0 courses updated"}
+    if access_failure:
+        return {"sourceOutcome": "access_verification_failed",
+                "detail": "Source access verification failed. 0 courses updated; no correction queued.",
+                "phase": "Source access blocked — 0 courses updated"}
+    return {"sourceOutcome": None, "phase": None,
+            "detail": f"{citation_count} verified source excerpts. No course changes applied."}
 
 
 async def save_research_reply(thread_id, turn_id, run_id, reply, *, detail, phase="Investigation ready — no changes applied"):
@@ -1169,10 +1211,12 @@ async def save_research_reply(thread_id, turn_id, run_id, reply, *, detail, phas
         items = [dict(item) for item in thread.activity]
         finish_running(items)
         access_failed = reply.get("sourceOutcome") in {"access_verification_failed", "document_read_failed"}
+        unchecked = reply.get("sourceOutcome") == "sources_unchecked"
         items.append(event(
             ("Document unreadable — no updates" if reply.get("sourceOutcome") == "document_read_failed"
-             else "Source access blocked — no updates") if access_failed else "Answer ready",
-            status="error" if access_failed else "completed", detail=detail,
+             else "Source access blocked — no updates") if access_failed else
+            "Sources not checked (time limit) — no updates" if unchecked else "Answer ready",
+            status="error" if access_failed else "info" if unchecked else "completed", detail=detail,
         ))
         thread.activity = items[-40:]
         reply["activity"] = public_activity(thread.activity)

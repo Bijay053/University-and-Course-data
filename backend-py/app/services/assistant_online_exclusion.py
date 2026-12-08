@@ -56,6 +56,18 @@ def intent(prompt, messages=()):
     return None
 
 
+def unscoped_request(prompt):
+    """Recognize complete selector-free language, never drop unknown qualifiers."""
+    words = re.findall(r"\w+", (prompt or "").casefold())
+    vocabulary = set((
+        "please remove exclude reject delete online only courses course records rows "
+        "all every from the this pending review list lit listed in and check verify "
+        "pages against official their show prepare a preview to why are is there "
+        "still fix it them those these"
+    ).split())
+    return bool(words and intent(prompt) and all(word in vocabulary for word in words))
+
+
 def selection(prompt, samples):
     # Research-wide "others" must not expand an explicit write selector.
     # Unsupported exception clauses need clarification, not a guessed deletion.
@@ -86,7 +98,7 @@ def selection(prompt, samples):
     if rows:
         return rows
     # An unmatched singular course name must never expand into a whole review.
-    return samples if re.search(r"\b(?:courses|records|rows|all|every)\b", positive, re.I) else []
+    return samples if unscoped_request(positive) else []
 
 
 def stored_mode_results(prompt, rows, samples):
@@ -98,7 +110,7 @@ def stored_mode_results(prompt, rows, samples):
     """
     if not re.match(r"\s*(?:please\s+)?(?:remove|exclude|reject|delete)\b", prompt, re.I):
         return None
-    if not rows or len(rows) != len(samples) or re.search(
+    if not unscoped_request(prompt) or not rows or len(rows) != len(samples) or re.search(
             r"https?://|\b(?:rows?|records?|ids?)\s*#?\s*\d"
             r"|\b(?:add|update|correct|set|verify|check)\b", prompt, re.I):
         return None

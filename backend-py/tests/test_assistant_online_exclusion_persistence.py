@@ -34,6 +34,36 @@ async def setup(store, count=3, prompt="reject online only courses", auto=True):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "remove online only courses in Nursing",
+    "remove online only courses from pending list, only Engineering",
+])
+async def test_unsupported_subject_scope_does_not_reject_any_online_rows(store, monkeypatch, prompt):
+    from app.models.audit import CourseAuditLog
+    from app.models import ScrapeFeedback
+    ctx = await setup(store, count=2, prompt=prompt)
+    async with store() as db:
+        for identifier, name in ((1, "Nursing MSc"), (2, "Engineering MSc")):
+            row = await db.get(ScrapedCourse, identifier)
+            row.course_name, row.study_mode = name, "Online"
+        await db.commit()
+        rows = (await db.execute(select(ScrapedCourse).order_by(ScrapedCourse.id))).scalars().all()
+        before = {r.id: service.row_version(r) for r in rows}
+        ctx["samples"] = [{"id": r.id, "name": r.course_name, "url": r.course_website,
+                           "studyMode": r.study_mode} for r in rows]
+        ctx["versions"] = {str(r.id): service.row_version(r) for r in rows}
+    async def no_fetch(*args):
+        raise AssertionError("An unsupported selector must not start university-wide page checks")
+    monkeypatch.setattr(online, "check", no_fetch)
+    await eligibility.run(service, "eligibility", "turn", "owner", ctx, prompt)
+    async with store() as db:
+        after = {r.id: service.row_version(r) for r in (await db.execute(select(ScrapedCourse))).scalars()}
+        assert before == after
+        assert (await db.execute(select(CourseAuditLog))).scalars().all() == []
+        assert (await db.execute(select(ScrapeFeedback))).scalars().all() == []
+
+
+@pytest.mark.asyncio
 async def test_pending_only_exclusion_retains_mixed_unavailable_and_preserves_fees(store):
     ctx = await setup(store)
     await eligibility.persist(service, "eligibility", "turn", "owner", ctx, ctx["samples"], {

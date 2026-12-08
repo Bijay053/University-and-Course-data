@@ -65,6 +65,7 @@ def test_alias_ids_are_excluded_from_list_and_search_rows():
 
 class AliasLookupDB:
     def __init__(self, canonical_course):
+        self.info = {"fee_intake_storage_ready": False}
         self.course = canonical_course
         self.calls = []
 

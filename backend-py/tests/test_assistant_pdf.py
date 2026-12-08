@@ -7,6 +7,7 @@ import pytest
 from app.services import scrape_assistant_tools as tools
 from tests.helpers.assistant_pdf_fixture import make_pdf
 
+
 HOME = "https://example.edu"
 FEE = [
     "International tuition fees 2026",
@@ -140,7 +141,7 @@ async def test_parser_timeout_and_cancellation_kill_and_reap_child(monkeypatch, 
     "https://evil.test/fees.pdf", "http://127.0.0.1/fees.pdf",
     "https://example.edu/fees-final.pdf",
 ])
-async def test_redirect_is_never_followed_even_to_an_official_pdf(monkeypatch, target):
+async def test_pdf_redirect_rejects_foreign_private_targets_and_official_loops(monkeypatch, target):
     calls = []
     real_transport = tools.httpx.AsyncHTTPTransport
     def transport(**kwargs):
@@ -154,7 +155,11 @@ async def test_redirect_is_never_followed_even_to_an_official_pdf(monkeypatch, t
         return instance
     monkeypatch.setattr(tools.httpx, "AsyncHTTPTransport", transport)
     result = await tools.inspect_source(HOME + "/fees.pdf", HOME)
-    assert not result["verified"] and calls == [HOME + "/robots.txt", HOME + "/fees.pdf"]
+    assert not result["verified"]
+    assert calls[:2] == [HOME + "/robots.txt", HOME + "/fees.pdf"]
+    # Verified same-official redirects may be followed, but a loop must stop.
+    assert calls[2:] == ([HOME + "/robots.txt", target]
+                         if target == HOME + "/fees-final.pdf" else [])
 
 
 @pytest.mark.asyncio

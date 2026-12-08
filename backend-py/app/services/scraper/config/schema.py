@@ -2908,6 +2908,21 @@ class LocationCleaningConfig(BaseModel):
             "E.g. BCU: ['City Centre', 'City South', 'Margaret Street', 'Online']."
         ),
     )
+    final_strip_patterns: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Regex patterns (case-insensitive) removed from the FINAL location value "
+            "immediately before staging, whatever extraction path produced it "
+            "(structural cascade or AI).  Unlike strip_patterns (raw cascade text "
+            "only), these also clean AI-filled values.  When a pattern removes text, "
+            "leftover separators are trimmed; an empty result clears the location.  "
+            "Values no pattern matches are left byte-for-byte unchanged.  Written by "
+            "the Scrape Assistant only after a replay proves the rule reproduces its "
+            "review cleanups and leaves clean rows unchanged.  "
+            "E.g. [r'^\\W*(?:[a-z]{1,9}\\.?\\s+)?(?:19|20)\\d\\d\\s*[-:|,]+\\s*'] strips "
+            "'Sep 2027 - ' from 'Sep 2027 - Worcester'."
+        ),
+    )
 
 
 class DurationCleaningConfig(BaseModel):

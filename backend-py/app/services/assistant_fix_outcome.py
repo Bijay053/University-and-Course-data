@@ -1,6 +1,6 @@
 """A finished queue job is not proof of a repaired course."""
 
-FIX_OUTCOME_VERSION = 8
+FIX_OUTCOME_VERSION = 9
 
 
 def _ielts_scope(action):
@@ -88,11 +88,21 @@ def fix_outcome(action, job, verified_ids=()):
     clear = sum(r.get("outcome") == "already_resolved" and not r.get("made_progress")
                 and (not _ielts_scope(action) or r.get("id") in verified_ids)
                 and r.get("ok") is not False for r in results)
-    failed = sum(r.get("ok") is False or r.get("outcome") == "failed" for r in results)
+    from app.services.source_timeout import is_source_unchecked
+    # Official pages not read within their time budget leave the course
+    # unchecked and unchanged; they are not failed repairs.
+    timed_out = {r.get("id") for r in results
+                 if r.get("outcome") == "source_unchecked" or is_source_unchecked(r)}
+    failed = sum((r.get("ok") is False or r.get("outcome") == "failed")
+                 and r.get("id") not in timed_out for r in results)
     verified = sum(r.get("id") in verified_ids and r.get("id") not in repaired_ids
                    and r.get("outcome") != "already_resolved" and r.get("ok") is True
                    for r in results)
-    unresolved = len(results) - repaired - clear - failed - verified
+    unchecked = len(timed_out)
+    unresolved = len(results) - repaired - clear - failed - verified - unchecked
+    unchecked_text = (
+        f", {unchecked} not checked because the official page reached its time limit "
+        "(saved values unchanged)" if unchecked else "")
     changed_ids = {
         r.get("id") for r in results if r.get("id") in expected and requested_fields
         and field_change_counts([r], requested_fields)["valueUpdated"] > 0
@@ -110,7 +120,7 @@ def fix_outcome(action, job, verified_ids=()):
             summary += f", {repaired} repairs verified"
         if clear:
             summary += f", {clear} already clear"
-        summary += f", {unresolved} unresolved, {failed} failed. "
+        summary += f", {unresolved} unresolved{unchecked_text}, {failed} failed. "
         if not changed:
             summary += "Score values were unchanged; source verification was refreshed. "
         summary += "No courses were approved or published."
@@ -120,13 +130,13 @@ def fix_outcome(action, job, verified_ids=()):
             summary += f", {repaired} repairs verified"
         if clear:
             summary += f", {clear} already clear"
-        summary += f", {unchanged} attempted with requested values unchanged, {failed} failed. "
+        summary += f", {unchanged} attempted with requested values unchanged{unchecked_text}, {failed} failed. "
         summary += "Value corrections do not establish complete issue resolution or source verification. "
         summary += "No courses were approved or published."
     else:
         summary = (
             prefix + f"{repaired} repairs verified, {clear} already clear, "
-            f"{unresolved} without verified progress, {failed} failed. "
+            f"{unresolved} without verified progress{unchecked_text}, {failed} failed. "
             "No courses were approved or published."
         )
     if changed:
@@ -138,7 +148,8 @@ def fix_outcome(action, job, verified_ids=()):
         summary += " The recorded results do not cover the exact requested scope."
     if not repaired and not clear and not changed and not verified:
         summary += " Finishing the job did not verify a correction."
-    successful = complete and not failed and not unresolved and bool(repaired or clear or verified)
+    successful = (complete and not failed and not unresolved and not unchecked
+                  and bool(repaired or clear or verified))
     scope = {r["id"]: r for r in action.get("courseScope", [])}
     public = [{
         "id": r.get("id"),
@@ -146,6 +157,7 @@ def fix_outcome(action, job, verified_ids=()):
         "status": ("verified" if r.get("id") in verified_ids else "values_corrected"
                    if r.get("id") in changed_ids else "unverified"
                    if _ielts_scope(action) and r.get("outcome") == "already_resolved"
+                   else "source_unchecked" if r.get("id") in timed_out
                    else r.get("outcome") or "unverified"),
         "message": ("Requested IELTS requirements are verified against course-specific evidence."
                     if r.get("id") in verified_ids else

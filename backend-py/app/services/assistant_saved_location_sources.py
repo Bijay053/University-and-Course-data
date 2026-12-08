@@ -28,9 +28,8 @@ _REVIEW_PLACEHOLDERS = "Fix the Course Location values showing All locations in 
 
 def repair_requested(prompt):
     """A location placeholder complaint is not a literal replacement value."""
-    positive = prompt
-    if re.search(r"\b(?:keep|leave|preserve|except|excluding|without)\b", positive, re.I):
-        return False
+    from app.services.assistant_eligibility import split_preservation
+    positive, _ = split_preservation(prompt)
     return (
         bool(re.search(_PLACEHOLDER_TEXT, positive, re.I))
         and not re.search(r"\bread[- ]only\b|\b(?:do not|don't|never|only explain)\b", positive, re.I)
@@ -60,9 +59,10 @@ def resolve_request(prompt, messages=()):
             if others:
                 # Do not broaden a request with explicit preservation or a
                 # different field. A new explicit instruction is required.
+                from app.services.assistant_eligibility import split_preservation
                 from app.services.assistant_field_edits import evidence_edit_fields
-                if re.search(
-                        r"\b(?:only|except|excluding|keep|leave|preserve|without|do not|don't|never)\b", prior, re.I
+                if split_preservation(prior)[1] or re.search(
+                        r"\b(?:only|except|excluding|do not|don't|never)\b", prior, re.I
                 ) or evidence_edit_fields(prior) - {"course_location"}:
                     break
                 return _REVIEW_PLACEHOLDERS
@@ -85,12 +85,15 @@ def is_placeholder(value):
 
 def requested_rows(prompt, rows, university_name=""):
     """A generic placeholder complaint targets bad values, not a course name."""
-    if not repair_requested(prompt):
+    from app.services.assistant_eligibility import scope, split_preservation
+    original_prompt = prompt
+    prompt, _ = split_preservation(prompt)
+    if not repair_requested(original_prompt):
         return None
     rows = [r for r in rows if r.get("status", "pending") == "pending"]
     ids = {int(value) for value in re.findall(
         r"\b(?:row|record)\s*#?\s*(\d+)\b", prompt, re.I)}
-    urls = {urldefrag(value.rstrip(".,)"))[0].rstrip("/")
+    urls = {urldefrag(value.rstrip(".,);"))[0].rstrip("/")
             for value in re.findall(r"https?://[^\s<>]+", prompt)}
     fold = lambda value: " ".join(re.findall(r"\w+", value.casefold()))
     if ids:
@@ -120,7 +123,11 @@ def requested_rows(prompt, rows, university_name=""):
         if not words <= allowed:
             return []
         selected = rows
-    return [r for r in selected if is_placeholder(r.get("location"))]
+    # Positive selectors still fail closed above. The common preservation
+    # policy can only narrow that selection; it cannot add protected rows.
+    allowed = {r["id"] for r in scope("all courses; " + original_prompt, rows)}
+    return [r for r in selected
+            if r["id"] in allowed and is_placeholder(r.get("location"))]
 
 
 async def captured_location(snapshot, row):

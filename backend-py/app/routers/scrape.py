@@ -2729,12 +2729,17 @@ async def re_extract_staged(
     for sc_id in body.ids:
         remaining_operation_s = operation_deadline - _time.monotonic()
         if remaining_operation_s <= 0:
+            # The course's official page was never read: unchecked and
+            # unchanged, not a failed repair (matches Smart Fix exhaustion).
             results.append({
                 "id": sc_id,
                 "ok": False,
-                "error": "repair batch exceeded its 240 second deadline",
+                "error": "repair batch exceeded its 240 second deadline; this course was not checked "
+                         "and its saved values were left unchanged",
+                "source_unchecked": True,
+                "reason_code": "budget_exhausted",
             })
-            errors += 1
+            skipped += 1
             continue
         row = rows_by_id.get(sc_id)
         if row is None:
@@ -2801,6 +2806,7 @@ async def re_extract_staged(
         last_error = "extractor returned empty payload"
         retry_merge_fields: set[str] | None = None
         recovery_reason_code: str | None = None
+        english_gap: dict | None = None
         online_only_found = False
         fee_source_url = url
         for pass_number in range(1, 3):
@@ -2837,9 +2843,14 @@ async def re_extract_staged(
                     if pass_out is not None and pass_out.get("error"):
                         last_error = pass_out["error"]
                         recovery_reason_code = pass_out.get("reason_code") or "source_recovery_failed"
+                        if recovery_reason_code == "source_timeout":
+                            from app.services.source_timeout import COURSE_TIMEOUT_MESSAGE
+                            last_error = COURSE_TIMEOUT_MESSAGE
+                        english_gap = pass_out.get("english_gap")
                         break
                     if pass_out is not None:
                         official_reader_result = True
+                        english_gap = pass_out.get("english_gap")
                         proven_clear_fields = set(pass_out.get("clear") or ()) & targeted_fields
                 if (
                     pass_out is None
@@ -2884,11 +2895,24 @@ async def re_extract_staged(
                         ),
                     )
             except Exception as exc:  # noqa: BLE001
-                last_error = f"extraction error: {exc}"
+                if isinstance(exc, TimeoutError):
+                    # The official page was not read in time: the course is
+                    # unchecked and unchanged, not a failed repair.
+                    from app.services.source_timeout import COURSE_TIMEOUT_MESSAGE
+                    last_error = COURSE_TIMEOUT_MESSAGE
+                    recovery_reason_code = "source_timeout"
+                else:
+                    last_error = f"extraction error: {exc}"
+                    if recovery_reason_code == "source_timeout":
+                        recovery_reason_code = None
                 if pass_number == 1:
                     continue
                 break
 
+            if recovery_reason_code == "source_timeout":
+                # A later pass read the source; the earlier timeout no longer
+                # describes this course.
+                recovery_reason_code = None
             if pass_out.get("error"):
                 last_error = str(pass_out["error"])
                 if pass_number == 1:
@@ -3036,8 +3060,34 @@ async def re_extract_staged(
             continue
 
         if not payload:
-            results.append({"id": sc_id, "ok": False, "error": last_error})
-            errors += 1
+            failure = {"id": sc_id, "ok": False, "error": last_error}
+            if recovery_reason_code == "source_timeout":
+                failure.update({"source_unchecked": True, "reason_code": "source_timeout",
+                                "recovery_reason_code": "source_timeout"})
+            if english_gap:
+                # Persist why the official reader could not verify English so
+                # reviewers can filter these rows and supply a value or URL.
+                from app.services.scraper.extractors.aru_alternative_recovery import (
+                    ENGLISH_GAP_WARNING, english_gap_warning,
+                )
+                warnings = [
+                    warning for warning in (row.scrape_warnings or [])
+                    if not str(warning).startswith(ENGLISH_GAP_WARNING + ":")
+                ]
+                warnings.append(english_gap_warning(english_gap))
+                if warnings != list(row.scrape_warnings or []):
+                    row.scrape_warnings = warnings
+                    await db.commit()
+                failure.update({
+                    "english_gap": english_gap,
+                    "recovery_reason_code": recovery_reason_code,
+                    "next_action": "report_official_url",
+                })
+            results.append(failure)
+            if failure.get("source_unchecked"):
+                skipped += 1
+            else:
+                errors += 1
             continue
 
         # ULaw publishes campus/year/route alternatives rather than one
@@ -3235,6 +3285,37 @@ async def re_extract_staged(
         # Preserve unrelated historical warnings and add any warnings from this
         # attempt. Resolution is evaluated after applying the fresh fields.
         warning_candidates = list(row.scrape_warnings or [])
+        if official_reader_result:
+            from app.services.scraper.extractors.aru_alternative_recovery import (
+                ENGLISH_GAP_WARNING, english_gap_warning,
+            )
+            requested_ielts = {
+                field for field in (targeted_fields or ())
+                if field.startswith("ielts_")
+            }
+            verified_ielts = {
+                field for field, value in payload.items() if value is not None
+            }
+            existing_alternative_gap = any(
+                str(warning).startswith(ENGLISH_GAP_WARNING + ":alternatives_not_published|")
+                for warning in warning_candidates
+            )
+            from app.services.scraper.extractors.aru_alternative_recovery import _SCORE_ALTERNATIVES
+            alternatives_resolved = _SCORE_ALTERNATIVES <= (
+                verified_ielts | proven_clear_fields
+            )
+            if english_gap or (
+                requested_ielts and requested_ielts <= verified_ielts
+                and (not existing_alternative_gap or alternatives_resolved)
+            ) or (existing_alternative_gap and alternatives_resolved):
+                # Replace an earlier diagnosis with this read's reason, or drop
+                # it only once the requested IELTS profile was fully verified.
+                warning_candidates = [
+                    warning for warning in warning_candidates
+                    if not str(warning).startswith(ENGLISH_GAP_WARNING + ":")
+                ]
+            if english_gap:
+                warning_candidates.append(english_gap_warning(english_gap))
         if is_sqe2_course(url) and (
             targeted_fields is None or "ielts_overall" in targeted_fields
         ):
@@ -3466,6 +3547,9 @@ async def re_extract_staged(
             "ai_provider": "openai",
             "recovery_reason_code": recovery_reason_code,
         }
+        if english_gap:
+            result["english_gap"] = english_gap
+            result["next_action"] = "report_official_url"
         if not made_progress:
             result["reason"] = (
                 "Requested target fields and selected evidence were unchanged"
@@ -3564,6 +3648,11 @@ def _bulk_fix_job_dict(job: ScrapeRuntimeJob) -> dict:
         ),
         "skipped": sum(r.get("outcome") == "skipped" for r in summary.get("results") or []),
         "failed": counts.get("failed", job.errors),
+        # Courses whose official page was not read in time: unchecked and
+        # unchanged, never counted as failed repairs.
+        "sourceUnchecked": sum(
+            r.get("outcome") == "source_unchecked" for r in summary.get("results") or []
+        ),
         "processed": job.current,
         "attempted": sum(bool(r.get("attempted")) for r in summary.get("results") or [])
         if (job.request_payload or {}).get("smart") else job.current,

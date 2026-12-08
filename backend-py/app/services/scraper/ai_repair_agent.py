@@ -241,6 +241,12 @@ def _normalize_repair_audit_evidence(evidence: dict[str, Any]) -> dict[str, Any]
     return evidence
 
 
+# Audit-only records (e.g. Scrape Assistant cleanup rules) share the durable
+# repair audit store but are not executable repair runs; run readers skip them
+# so the repair-status contract only ever sees real sessions.
+NON_RUN_AUDIT_PREFIX = "assistant-rule-"
+
+
 async def load_repair_audit(job_id: str, db, *, session_id: str | None = None) -> dict:
     """Load the latest durable repair run for a scrape job."""
     from sqlalchemy import text
@@ -250,6 +256,7 @@ async def load_repair_audit(job_id: str, db, *, session_id: str | None = None) -
         text(
             "SELECT evidence FROM ai_repair_audits "
             f"WHERE scrape_job_id = :job_id {session_filter} "
+            f"AND session_id NOT LIKE '{NON_RUN_AUDIT_PREFIX}%' "
             "ORDER BY updated_at DESC LIMIT 1"
         ),
         {"job_id": job_id, "session_id": session_id},
@@ -265,6 +272,7 @@ async def load_repair_audits(job_id: str, db) -> list[dict]:
         text(
             "SELECT evidence FROM ai_repair_audits "
             "WHERE scrape_job_id = :job_id "
+            f"AND session_id NOT LIKE '{NON_RUN_AUDIT_PREFIX}%' "
             "ORDER BY created_at ASC, session_id ASC"
         ),
         {"job_id": job_id},
@@ -2421,8 +2429,13 @@ async def _apply_to_db(
     db,
     *,
     expected_config: dict | None = None,
+    commit: bool = True,
 ) -> dict:
-    """Merge config_patch into universities.scrape_config.admin_config and commit."""
+    """Merge config_patch into universities.scrape_config.admin_config and commit.
+
+    With ``commit=False`` the fenced update stays in the caller's transaction,
+    so it can commit atomically with related audit rows.
+    """
     from sqlalchemy import text
     import json as _json
 
@@ -2458,7 +2471,8 @@ async def _apply_to_db(
         raise RuntimeError(
             "Scraper config changed during URL-filter apply; no repair was saved."
         )
-    await db.commit()
+    if commit:
+        await db.commit()
     return original_sc
 
 

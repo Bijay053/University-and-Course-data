@@ -33,6 +33,18 @@ def fastapi_app():
 
 
 @pytest.fixture(autouse=True)
+def _generous_pdf_parse_budget(monkeypatch):
+    """Real-parser tests check parsed text, not the 4 s production budget.
+
+    Under a loaded parallel suite the isolated parser can exceed 4 s, which is
+    now (correctly) reported as an unchecked source and fails unrelated
+    assertions. Tests of the budget itself set their own short value.
+    """
+    from app.services import scrape_assistant_tools
+    monkeypatch.setattr(scrape_assistant_tools, "PDF_PARSE_SECONDS", 60)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_uni_config():
     """Prevent one scraper test's ContextVar config leaking into the next."""
     current_uni_config.set(None)

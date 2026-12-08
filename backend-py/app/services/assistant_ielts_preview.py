@@ -46,8 +46,8 @@ async def collect(rows, read, notify, *, budget=900, clock=time.monotonic):
             try:
                 return await asyncio.wait_for(read(url), timeout=min(15, remaining))
             except TimeoutError:
-                return {"url": url, "verified": False, "sourceType": "html",
-                        "error": "Source check reached its time budget."}
+                from app.services.source_timeout import timed_out_source
+                return timed_out_source(url)
 
         results = await asyncio.gather(*(checked(url) for url in batch))
         sources.extend(result for result in results if result is not None)
@@ -90,7 +90,8 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
         await service.progress(
             thread_id, turn_id,
             f"IELTS source checks: {coverage['checked']} read, "
-            f"{coverage['failed']} unavailable, {coverage['unchecked']} not checked",
+            f"{coverage['failed']} unavailable, {coverage['unchecked']} not checked"
+            + (f" ({coverage['timedOut']} reached the time limit)" if coverage["timedOut"] else ""),
             run_id,
         )
 
@@ -116,15 +117,19 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
         try:
             sources.append(await asyncio.wait_for(read(url), timeout=15))
         except TimeoutError:
-            sources.append({"url": url, "verified": False,
-                            "error": "Guidance check reached its time budget."})
+            from app.services.source_timeout import timed_out_source
+            sources.append(timed_out_source(
+                url, message="Guidance check reached its time budget; this source remains unchecked."))
     coverage = research_coverage(ctx["samples"], sources)
     action, citations = proposal(service, prompt, ctx, sources)
     supported = len(action["repairPreview"]) if action else 0
     total = len(ctx["samples"])
     content = (
         f"IELTS review: {coverage['checked']} of {total} course pages read; "
-        f"{coverage['failed']} unavailable; {coverage['unchecked']} not checked.\n\n"
+        f"{coverage['failed']} unavailable; {coverage['unchecked']} not checked"
+        + (f" ({coverage['timedOut']} reached the time limit and remain unchecked; "
+           "this is not a failed repair)" if coverage["timedOut"] else "")
+        + ".\n\n"
         f"{supported} courses have complete source-supported comparisons for overall, "
         "Listening, Reading, Writing and Speaking. "
         f"{total - supported} do not have a proposed correction in this preview; "
