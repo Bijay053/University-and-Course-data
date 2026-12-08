@@ -25,6 +25,9 @@ ROWS = [
 
 @pytest.mark.parametrize("prompt", [
     EXACT,
+    "still all ielts is not verified fix unveriified one",
+    "Still all IELTS is not verified, fix unverified ones.",
+    "English requirements are still unverified; verify unverified courses",
     "Check all unverified English scores and verify them.",
     "Verify unverified IELTS scores in this review",
     "Fix all unverified English requirement scores",
@@ -40,6 +43,12 @@ def test_unverified_review_scope_is_not_limited_to_the_named_example(prompt):
 
 
 @pytest.mark.parametrize("prompt", [
+    "still all ielts is not verified fix unveriified one except Nursing",
+    "still all ielts is not verified fix unveriified one for row 1",
+    "still all ielts is not verified fix unveriified one https://example.edu/requirements",
+    "still all ielts is not verified fix unveriified one do not update",
+    "Preview still all ielts is not verified fix unveriified one",
+    "still all ielts is not verified fix unveriified one set IELTS to 6",
     "Check all unverified English scores except Nursing",
     "Check all unverified English scores but do not change anything",
     "Check all unverified English scores for row 1",

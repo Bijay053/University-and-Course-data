@@ -5,7 +5,7 @@ _ALTERNATIVES = frozenset(
     test + "_" + skill for test in ("pte", "toefl")
     for skill in ("overall", "listening", "reading", "writing", "speaking", "accepted")
 )
-_UNVERIFIED = r"(?:unverified|unverify|un-verified|unversified|universified|univerified|unverfied|unverifed|not\s+verified)"
+_UNVERIFIED = r"(?:unverified|unveriified|unverify|un-verified|unversified|universified|univerified|unverfied|unverifed|not\s+verified)"
 _ALT_TEST = r"(?:pte|toefl|tofel)"
 
 
@@ -107,6 +107,19 @@ def _which_unverified(text):
 
 def request(prompt):
     text = prompt.strip().rstrip(".!").strip()
+    # A status complaint followed by an explicit repair directive is not a
+    # malformed-number report. Match the whole instruction so qualifiers,
+    # sources, named courses and read-only wording cannot be discarded.
+    if re.fullmatch(
+        rf"(?:please\s+)?(?:still\s+)?(?:all\s+)?"
+        rf"(?:ielts|english(?:\s+language)?(?:\s+requirements?)?)"
+        rf"(?:\s+scores?)?\s+(?:is|are)\s+(?:still\s+)?{_UNVERIFIED}"
+        rf"\s*[,;.!]?\s+(?:please\s+)?(?:fix|verify|check|correct|update)\s+"
+        rf"(?:the\s+)?{_UNVERIFIED}\s+(?:ones?|courses?|scores?|requirements?)",
+        text, re.I,
+    ):
+        return dict(fields={"ielts_overall"}, names=None, scope="review",
+                    missing_only=False, fee_filter=None, unverified_english_only=True)
     informal = _informal(text) or _example_and_others(text) or _which_unverified(text)
     if informal:
         return informal
