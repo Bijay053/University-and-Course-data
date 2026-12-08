@@ -498,7 +498,7 @@ def test_sandbox_output_capture_is_bounded_and_kills_the_process_group():
     for _ in range(50):  # killed: gone, or a zombie awaiting its reaper
         try:
             state = Path(f"/proc/{grandchild}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             break
         if state in ("Z", "X"):
             break

@@ -118,14 +118,19 @@ async def review(thread_id, turn_id, run_id, thread, message, *, _source=None, _
             "actions": [], "sources": [],
         }, detail="Unsupported document field; 0 updates.")
         return
+    from app.services.scrape_assistant import REVIEW_ROW_LIMIT, ReviewRowLimitError
     async with service.AsyncSessionLocal() as db:
         rows = (await db.execute(select(ScrapedCourse).where(
             ScrapedCourse.university_id == ctx["university_id"],
             ScrapedCourse.status.in_(service.REVIEW_STATUSES),
             ScrapedCourse.id.in_(ctx["eligible_ids"]),
-        ).order_by(ScrapedCourse.id))).scalars().all()
-    if len(rows) > 2000:
-        raise ValueError("More than 2000 pending rows; split the provider review before checking this document.")
+        ).order_by(ScrapedCourse.id).limit(REVIEW_ROW_LIMIT + 1))).scalars().all()
+    if len(rows) > REVIEW_ROW_LIMIT:
+        raise ReviewRowLimitError(
+            f"This review has more than {REVIEW_ROW_LIMIT:,} pending rows, "
+            "which exceeds the safety limit for a single document review. "
+            "Narrow or split the review before checking this document; no changes were proposed or applied."
+        )
     if _source is not None:
         source = _source
     elif message.get("_documentToken") and not message.get("_guidanceSource"):

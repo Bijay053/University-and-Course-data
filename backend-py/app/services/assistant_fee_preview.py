@@ -79,8 +79,13 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt):
             "actions": [], "sources": [],
         }, detail="No matching pending fee records.")
         return
-    if len(rows) > 2000:
-        raise ValueError("The fee preview exceeds the 2000-pending-row limit.")
+    from app.services.scrape_assistant import REVIEW_ROW_LIMIT, ReviewRowLimitError
+    if len(rows) > REVIEW_ROW_LIMIT:
+        raise ReviewRowLimitError(
+            f"This fee preview matches more than {REVIEW_ROW_LIMIT:,} pending rows, "
+            "which exceeds the safety limit for a single preview. "
+            "Narrow or split the review before previewing fees; no changes were proposed or applied."
+        )
     semaphore = asyncio.Semaphore(3)
     reads = {}
     completed = 0

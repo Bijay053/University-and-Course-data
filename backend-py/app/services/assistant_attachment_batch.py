@@ -78,6 +78,7 @@ async def review(service, thread_id, turn_id, run_id, thread, message):
     pdfs = [s for s in sources if s.get("sourceType") == "pdf"]
     from app.services.assistant_image_review import action_requested
     from app.services.assistant_document_review import review as document_review
+    from app.services.scrape_assistant import ReviewRowLimitError
     instruction = re.sub(r"https?://\S+", "", message["content"])
     wants_ielts = action_requested(instruction) and re.search(
         r"\b(?:ielts|english|bands?)\b", instruction, re.I)
@@ -93,6 +94,8 @@ async def review(service, thread_id, turn_id, run_id, thread, message):
                 labels.append(source.get("filename", "PDF document"))
                 for action in reply.get("actions", []):
                     action["label"] = "Apply checked requirements — " + labels[-1][:100]
+            except ReviewRowLimitError:
+                raise
             except Exception:
                 del collector.replies[start:]
                 failures.append({"index": source["_attachmentIndex"], "status": "error",

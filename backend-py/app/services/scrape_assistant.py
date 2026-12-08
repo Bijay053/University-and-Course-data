@@ -139,6 +139,13 @@ async def ensure_schema(db):
     await db.commit()
 
 
+REVIEW_ROW_LIMIT = 2000
+
+
+class ReviewRowLimitError(ValueError):
+    """Raised when a review exceeds the single-action pending-row safety limit."""
+
+
 async def context(job_id: str, *, provider_wide: bool = False) -> dict:
     from app.services.scraper.requirement_status import effective_requirement_status
     async with AsyncSessionLocal() as db:
@@ -153,10 +160,14 @@ async def context(job_id: str, *, provider_wide: bool = False) -> dict:
                 True if provider_wide else ScrapedCourse.scrape_job_id == job_id,
                 ScrapedCourse.university_id == uni.id,
                 ScrapedCourse.status.in_(REVIEW_STATUSES),
-            ).order_by(ScrapedCourse.id).limit(2001)
+            ).order_by(ScrapedCourse.id).limit(REVIEW_ROW_LIMIT + 1)
         )).scalars().all()
-        if len(rows) > 2000:
-            raise ValueError("This review is too large for a single bounded assistant action.")
+        if len(rows) > REVIEW_ROW_LIMIT:
+            raise ReviewRowLimitError(
+                f"This review has more than {REVIEW_ROW_LIMIT:,} pending rows, "
+                "which exceeds the safety limit for a single assistant action. "
+                "Narrow or split the review before running a bulk repair; no repair was queued."
+            )
         from app.services.scraper.config.loader import load_uni_config
         config = load_uni_config(
             slug=getattr(uni, "slug", "") or "", name=uni.name,
@@ -527,6 +538,13 @@ async def investigate(thread_id: str, turn_id: str):
                 thread.phase, thread.updated_at = "Reconnecting research after a service restart", now()
             await db.commit()
         raise
+    except ReviewRowLimitError as exc:
+        await save_research_reply(thread_id, turn_id, run_id, {
+            "role": "assistant", "turnId": turn_id, "createdAt": now().isoformat(),
+            "content": str(exc), "actions": [], "sources": [],
+        }, detail="Review exceeds the 2,000-row safety limit; no repair queued.",
+           phase="Review exceeds row limit — no changes applied")
+        return
     except Exception as exc:
         logger.exception(
             "Assistant investigation failed thread=%s turn=%s run=%s engine=%s",
