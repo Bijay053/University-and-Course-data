@@ -39,7 +39,7 @@ discovery:
   auto_api_discovery: false
   always_sitemap_supplement: true
   bfs_page_budget: 30
-  max_candidates: 500
+  max_candidates: 2000
   expected_min_courses: 80
 
   # Only extract URLs that sit under /course-structure/ — covers:

@@ -438,7 +438,7 @@ async def stage_course(
     from app.services.scraper.application_persistence import check_candidate, persist_quarantine
     from app.services.scraper.application_policy import HOLD, EXCLUDED
     candidate, application_decision = await check_candidate(
-        db, university_id, name, payload, source_url,
+        db, university_id, name, payload, source_url, evidence=evidence,
     )
     existing_hold = (await db.execute(select(ScrapedCourse.id).where(
         ScrapedCourse.university_id == university_id,

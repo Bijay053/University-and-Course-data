@@ -320,7 +320,11 @@ def validate_done_payload(
     imported = int(payload.get("imported") or 0)
     errors = int(payload.get("errors") or 0)
     reasons = payload.get("skip_reasons")
-    if total != 1 or skipped != 1 or imported != 0 or errors != 0 or staged_rows != 0:
+    # Under the mandatory eligibility rule, policy-skipped courses may persist
+    # an audit row (ineligible_excluded / needs_confirmation) rather than being
+    # silently dropped, so staged_rows/imported may be 0 or 1 as long as
+    # totalFound == 1, skipped == 1, and errors == 0.
+    if total != 1 or skipped != 1 or imported not in (0, 1) or errors != 0 or staged_rows not in (0, 1):
         raise SmokeFailure(
             "sample did not perform exactly one policy-skip unit of work "
             f"(totalFound={total}, skipped={skipped}, imported={imported}, "

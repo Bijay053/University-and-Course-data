@@ -5009,6 +5009,18 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 len(links), _inventory["total"], fast_mode=bool(job.fast_mode)),
                 phase="discover", kind="static_catalogue_inventory",
                 count=len(links), total_candidates=_inventory["total"])
+        elif not _targeted_retry and links and not _catalogue_inventory:
+            _catalogue_inventory = [
+                {
+                    "url": str(l["url"]).rstrip("/"),
+                    "name": (l.get("name") or "").strip(),
+                    "warnings": [],
+                    "outcome": "selected",
+                    "reason": None,
+                }
+                for l in links
+                if isinstance(l, dict) and l.get("url")
+            ]
         if not _targeted_retry and links and _uni_cfg.discovery.prefer_current_year_slug:
             from app.services.scraper.discovery import filter_archived_year_slugs as _filter_archived_slugs
 

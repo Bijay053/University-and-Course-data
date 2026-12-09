@@ -68,13 +68,22 @@ _CODE_DOMAIN_RULES: list[tuple[str, re.Pattern]] = [
         r"filtered\s+(?:read|query|list)|filtered_review_read|how\s+many\s+.*pending|list\s+\d+\s+pending|"
         r"still\s+all\s+ielts\s+is\s+not\s+verified|source\s+preflight|display\s+excerpt|"
         r"contains_ielts_requirements|truncated\s+at\s+24\s*k|shows?\s+warning\s+as\s+error)\b", re.I)),
+    ("transport", re.compile(
+        r"\b(?:rotation_failed|fail[- ]?fast|static\s+502|retry\s+loop|concurrent[- ]?request\s+exhaustion|"
+        r"fetch_html_scrape_do|http_fetcher)\b", re.I)),
     ("discovery", re.compile(
         r"\b(?:archived\s+year|year[- ]?suffixed|fast\s+mode.*(?:cap|message|20\s+of)|"
-        r"catalogue\s+(?:inventory|accounting|reconcil)|discovery\s+is\s+staging)\b", re.I)),
+        r"catalogue\s+(?:inventory|accounting|reconcil)|discovery\s+is\s+staging|"
+        r"funnelback|unwrap_funnelback|listing\s+page\s+misclassified|"
+        r"is_ecu_course_url|start_rank\s+pagination)\b", re.I)),
     ("eligibility", re.compile(
         r"\b(?:part[- ]?time[- ]?only|online[- ]?only|distance[- ]?only|domestic[- ]?only|"
         r"home[- ]?only|eligibility|needs\s+confirmation|hold\s+state|ineligible|"
-        r"degree\s+apprenticeship|full[- ]?time\s+on[- ]?campus|application_policy)\b", re.I)),
+        r"degree\s+apprenticeship|full[- ]?time\s+on[- ]?campus|application_policy|"
+        r"application_source|application[- ]review|candidate\s+evidence|confirmed\s+evidence|"
+        r"catalogueBuckets|verificationComplete|offering_changed_since_verification|"
+        r"zero\s+publishable|every\s+row\s+held|held\s+instead\s+of\s+excluded|"
+        r"never\s+confirms\s+anything)\b", re.I)),
     ("ielts_overall", re.compile(
         r"\b(?:ielts|pte|toefl|duolingo|cambridge|english\s+(?:requirement|score|band|test)|"
         r"score[- ]before[- ]ielts|component\s+floor|each\s+element)\b", re.I)),
@@ -170,7 +179,8 @@ def classify(
     # 3. Check Rung 2 (per-university YAML config repair) before Rung 3 (Python code).
     if has_university_yaml and _CONFIG_PATTERNS.search(text) and not re.search(
         r"\b(?:archived\s+year[- ]?slug|fast\s+mode.*message|regex|smart_case|acronym|"
-        r"ai_fallback|assistant|bulk[- ]?fix|eligibility\s+hold|part[- ]?time\s+per[- ]?module)\b",
+        r"ai_fallback|assistant|bulk[- ]?fix|eligibility\s+hold|part[- ]?time\s+per[- ]?module|"
+        r"http_fetcher|fetch_html_scrape_do|rotation_failed)\b",
         text, re.I,
     ):
         return LadderDecision(

@@ -71,6 +71,6 @@ def course_fee(html, url):
         field_key="international_fee", value=amount,
         normalized={"international_fee": amount, "currency": "GBP",
                     "fee_year": year, "fee_term": term},
-        confidence=0.99, method="fee.bedfordshire_admission_audience",
+        confidence=0.99, method="fee.beds_admission_gbp",
         snippet=text,
     )

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
 
 
-async def check_candidate(db, university_id, name, payload, source_url):
+async def check_candidate(db, university_id, name, payload, source_url, *, evidence=None):
     from app.models import University
     from .application_source import verify_current_source
     methods = {k: v for k, v in (payload.get("extraction_method") or {}).items()
@@ -24,7 +24,9 @@ async def check_candidate(db, university_id, name, payload, source_url):
     try:
         if not uni or not source_url:
             raise ValueError("Current official source missing")
-        proof = await asyncio.wait_for(verify_current_source(candidate, uni.scrape_url), 20)
+        proof = await asyncio.wait_for(
+            verify_current_source(candidate, uni.scrape_url, candidate_evidence=evidence), 20,
+        )
         candidate.extraction_method = {**methods, "application_verification": proof}
     except Exception as exc:
         logging.getLogger(__name__).warning("Application source verification held: %s", type(exc).__name__)
@@ -50,11 +52,21 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
         course_website=candidate.course_website, canonical_course_url=key,
         **{k: v for k, v in values_of(candidate).items() if k != "course_name"},
     )]
+    cand_vals = values_of(candidate)
     for row in rows:
         old = row.status
+        # Sync non-approved rows' protected values with the freshly verified candidate
+        # so re-scraping an existing pending/held row never triggers false
+        # offering_changed_since_verification against its own fresh proof.
+        if row.status not in {"approved", "published"}:
+            for k, v in cand_vals.items():
+                if k == "course_name" and not v:
+                    continue
+                if hasattr(row, k):
+                    setattr(row, k, v)
         row.extraction_method = {
             **(row.extraction_method or {}), **candidate.extraction_method,
-            "application_candidate": values_of(candidate),
+            "application_candidate": cand_vals,
             "application_candidate_evidence": list(evidence or []),
         }
         decision = apply_policy(row)

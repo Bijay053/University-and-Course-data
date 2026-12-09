@@ -79,8 +79,9 @@ _RE_LEVEL_CATEGORY = re.compile(
 # "Why Study With Us" promotional pages, etc.
 _RE_NAV_PAGE_TITLE = re.compile(
     r"^(?:"
-    # "Study here", "Study online", "Study abroad"
-    r"study\s+(?:here|online|abroad)"
+    # "Study here", "Study online", "Study abroad", "Find Your Course"
+    r"find\s+(?:a|your)\s+course(?:s)?"
+    r"|study\s+(?:here|online|abroad)"
     # "Study At Teesside", "Study In London", "Study With Us" — any trailing words
     r"|study\s+(?:at|in|with)\b.*"
     r"|why\s+study(?:\s+with\s+us)?"

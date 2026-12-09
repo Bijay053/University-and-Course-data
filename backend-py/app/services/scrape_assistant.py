@@ -511,6 +511,44 @@ async def investigate(thread_id: str, turn_id: str):
                                            requested["content"], conversation_messages):
                     await run_automatic_action(thread_id, turn_id)
                     return
+            # Direct developer-free code-repair routing for plain-English scraper/gate bug reports
+            # that don't match single-field row-edit prompts (e.g. "zero publishable offerings",
+            # "candidate evidence never promoted", "every row held instead of excluded").
+            if not document_requested(requested):
+                from app.services.code_repair import ladder as repair_ladder, workflow as code_repair_wf
+                _prompt_txt = requested["content"] or ""
+                _bug_intent = bool(re.search(
+                    r"\b(?:regression|bug|broken|zero\s+publishable|every\s+row\s+held|"
+                    r"never\s+confirms|never\s+promoted|held\s+instead\s+of\s+excluded|"
+                    r"wrongly\s+(?:held|excluded|extracted)|fix\s+this|solve\s+this\s+bug|"
+                    r"code[- ]?repair)\b",
+                    _prompt_txt, re.I,
+                ))
+                if _bug_intent:
+                    _ld = repair_ladder.classify(_prompt_txt)
+                    if _ld.rung in ("config_repair", "code_repair") and _ld.field != "unknown":
+                        ctx = await context(claimed_thread.job_id)
+                        code_ref = await code_repair_wf.start(
+                            service, thread_id, ctx,
+                            {"field": _ld.field, "label": _ld.field, "count": 0, "examples": []},
+                            report=_prompt_txt,
+                        )
+                        if code_ref:
+                            await save_research_reply(
+                                thread_id, turn_id, run_id,
+                                {
+                                    "role": "assistant", "turnId": turn_id,
+                                    "createdAt": now().isoformat(),
+                                    "content": (
+                                        f"Opened a sandboxed {repair_ladder.RUNG_LABELS.get(_ld.rung, _ld.rung)} "
+                                        f"investigation ({_ld.field}) for this report. No courses were changed or published."
+                                    ),
+                                    "actions": [], "sources": [], "codeRepair": code_ref,
+                                },
+                                detail=f"Routed bug report to developer-free {_ld.rung} ladder ({_ld.field}).",
+                                phase="Drafting and validating sandboxed repair proposal",
+                            )
+                            return
             if document_requested(requested):
                 research_deadline.reschedule(asyncio.get_running_loop().time() + 1800)
                 await review_document(thread_id, turn_id, run_id, claimed_thread, requested)

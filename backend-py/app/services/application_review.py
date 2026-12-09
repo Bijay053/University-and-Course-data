@@ -48,9 +48,23 @@ async def list_review(db, university_id, *, offset=0, limit=50, held_only=False)
         states["held" if entry["status"] == HOLD else "excluded"] += 1
         reasons.update(set(entry["reasonCodes"]))
     displayed = [r for r in serialized if r["status"] == HOLD] if held_only else serialized
+    if coverage:
+        buckets = coverage.get("buckets")
+        unaccounted = coverage.get("unaccounted")
+        verification_complete = coverage.get("verification_complete", False)
+    else:
+        from sqlalchemy import func
+        from app.services.scraper.application_policy import REVIEW
+        staged_cnt = int((await db.execute(select(func.count()).select_from(ScrapedCourse).where(
+            ScrapedCourse.university_id == university_id,
+            ScrapedCourse.status.in_(tuple(REVIEW)),
+        ))).scalar() or 0)
+        buckets = {"staged": staged_cnt, "held": states["held"], "excluded": states["excluded"]}
+        unaccounted = 0
+        verification_complete = bool(staged_cnt or states["held"] or states["excluded"])
     return {"rows": displayed[offset:offset + limit], "total": len(displayed),
             "held": states["held"], "excluded": states["excluded"],
             "reasonCounts": dict(reasons),
-            "catalogueBuckets": coverage.get("buckets") if coverage else None,
-            "catalogueUnaccounted": coverage.get("unaccounted") if coverage else None,
-            "verificationComplete": coverage.get("verification_complete", False) if coverage else False}
+            "catalogueBuckets": buckets,
+            "catalogueUnaccounted": unaccounted,
+            "verificationComplete": verification_complete}

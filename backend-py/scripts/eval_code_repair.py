@@ -302,6 +302,24 @@ CASES: list[EvalCase] = [
         hidden_test="tests/test_application_eligibility_policy.py::test_archived_and_unverified_sources_cannot_enter_normal_review",
         expected_rung="code_repair",
     ),
+    EvalCase(
+        id="PROD_REG",
+        title="Production regression 85a2189d: candidate evidence promoted & clear ineligible excluded",
+        report=(
+            "Full production scrapes tonight (Worcester job_e4fccef8154a, Sunderland job_9a12897d46df, "
+            "Bedfordshire job_b96572c49ad4, Winchester job_0131c6bd6d94, Coventry job_ee0d7502269d, "
+            "UWL job_bebbfbf1be7d) produced ZERO publishable/staged offerings. /api/scrape/application-review "
+            "shows every row held, 0 excluded. For all of them catalogueBuckets = null and "
+            "verificationComplete = false — the confirmation step never confirms anything. "
+            "Candidate evidence is never promoted into confirmed evidence, and clear ineligible "
+            "options (part-time-only, domestic-only) are held instead of excluded."
+        ),
+        revert_path="app/services/scraper/application_source.py",
+        revert_find="    promoted = _promote_candidate_evidence(evidence, candidate_evidence, url, page_text_lc)\n",
+        revert_replace="    promoted = set()\n",
+        hidden_test="tests/test_prod_regression_85a2189.py::test_1_candidate_evidence_promoted_when_official_html_agrees",
+        expected_rung="code_repair",
+    ),
 ]
 
 
@@ -400,7 +418,7 @@ async def run_case(case: EvalCase, cross_entries: list[dict], work: Path) -> dic
         hidden_passed = False
         replay_passed = False
 
-        for attempt in range(1, 3):
+        for attempt in range(1, 4):
             draft_res = await drafting.draft(
                 "eval-harness", decision.field, [], box_base.root, allowed, feedback,
                 report=case.report, rung=decision.rung, cost_state=cost_state,

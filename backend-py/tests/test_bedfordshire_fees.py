@@ -39,7 +39,7 @@ async def test_real_template_does_not_use_uk_or_foundation_degree_price():
         "international_fee": 18150, "currency": "GBP",
         "fee_year": 2027, "fee_term": "Annual",
     }
-    assert result[0].method == "fee.bedfordshire_admission_audience"
+    assert result[0].method == "fee.beds_admission_gbp"
     assert "5,760" not in result[0].snippet and "10,050" not in result[0].snippet
 
 

@@ -221,6 +221,8 @@ _DURATION_ANTI_CONTEXT = re.compile(
     # common phrasings are covered while keeping the pattern precise.
     r"within\s+\d+\s+years?\s+of\s+(?:commencement|commencing|enrol(?:ment|ling)?|"
     r"starting|graduation|admission|candidature|award)|"
+    # UK Graduate Outcomes Survey boilerplate ("15 months after graduating")
+    r"\b\d+\s+(?:months?|years?)\s+(?:after|following|post)[- ]+(?:graduat(?:ing|ion)|completing|finish(?:ing)?)\b|"
     r"complet(?:e|ed|ing|ion)(?:\s+\w+){0,4}\s+within\s+\d+\s+years?|"
     # Admission-requirements boilerplate.  These sentences contain "completed"
     # which triggers _DURATION_CONTEXT, so Pattern-2 would otherwise fire on

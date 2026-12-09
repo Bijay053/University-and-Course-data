@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 
 from .application_policy import VERSION, archived_url, dated_source, offering_metadata, sign_proof, values_of
+from .url_identity import canonical_course_url_key
 
 LABELS = {
     "student_market": {"student type", "student market", "available to"},
@@ -22,9 +23,90 @@ LABELS = {
 }
 verification_gate = ContextVar("application_verification_gate", default=None)
 
+_MONTH_ABBR = {
+    "january": r"(?:january|jan\.?)",
+    "february": r"(?:february|feb\.?)",
+    "march": r"(?:march|mar\.?)",
+    "april": r"(?:april|apr\.?)",
+    "may": r"may",
+    "june": r"(?:june|jun\.?)",
+    "july": r"(?:july|jul\.?)",
+    "august": r"(?:august|aug\.?)",
+    "september": r"(?:september|sept?\.?)",
+    "october": r"(?:october|oct\.?)",
+    "november": r"(?:november|nov\.?)",
+    "december": r"(?:december|dec\.?)",
+}
+
+_DOMESTIC_ONLY_RE = re.compile(
+    r"\b(?:home|domestic|uk(?:\s*/\s*eu)?)\s+(?:students?|applicants?)?\s*only\b"
+    r"|\bnot\s+(?:available|open|eligible)\s+(?:to|for)\s+international\b"
+    r"|\binternational\s+(?:students?|applicants?)?\s*(?:are\s+)?(?:not\s+eligible|not\s+accepted|not\s+available|not\s+open|ineligible|cannot\s+apply)\b"
+    r"|\bfor\s+uk(?:\s*/\s*eu)?\s+students?\s+only\b",
+    re.I,
+)
+_PART_TIME_ONLY_RE = re.compile(
+    r"\bpart[ -]*time\s+only\b"
+    r"|\bstudy\s+(?:mode|load|pattern)\s*:\s*part[ -]*time\b",
+    re.I,
+)
+_ONLINE_ONLY_RE = re.compile(
+    r"\b(?:100%\s+)?(?:online|distance\s+learning)\s+only\b"
+    r"|\bdelivered\s+(?:wholly|entirely|exclusively|100%)\s+online\b",
+    re.I,
+)
+_GRADUATE_OUTCOMES_RE = re.compile(
+    r"\b\d+\s+(?:months?|years?)\s+(?:after|following|post)[- ]+(?:graduat(?:ing|ion)|completing|finish(?:ing)?)\b",
+    re.I,
+)
+
 
 def _key(value):
     return re.sub(r"\s+", " ", str(value or "")).strip().strip(":").casefold()
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _extract_embedded_json_text(raw_html: str) -> str:
+    """Decode HTML-escaped strings inside embedded page hydration JSON (<script> blobs)."""
+    if not raw_html:
+        return ""
+    # Unescape common JSON unicode escapes (\u003C -> <, \u003E -> >, \u002F -> /, \u00A3 -> £)
+    decoded = (
+        raw_html.replace("\\u003c", "<").replace("\\u003C", "<")
+        .replace("\\u003e", ">").replace("\\u003E", ">")
+        .replace("\\u002f", "/").replace("\\u002F", "/")
+        .replace("\\u00a3", "£").replace("\\u00A3", "£")
+        .replace("\\n", " ").replace("\\t", " ")
+    )
+    return _norm_ws(re.sub(r"<[^>]+>", " ", decoded))
+
+
+def _snippet_grounded_in_page(snippet: str, page_text_lc: str, *, raw_text_lc: str = "") -> bool:
+    """True when candidate snippet text (or its core clauses/numbers) is present on the current official page."""
+    s = _norm_ws(snippet).casefold()
+    if not s or len(s) < 3:
+        return False
+    haystacks = (page_text_lc, raw_text_lc) if raw_text_lc else (page_text_lc,)
+    for h in haystacks:
+        if s in h:
+            return True
+        if ":" in s:
+            after = s.split(":", 1)[1].strip()
+            if len(after) >= 3 and after in h:
+                return True
+        if len(s) >= 24 and s[:24] in h:
+            return True
+    # Special case: provider JSON fee snippets like "UWL int_main_fee JSON blob: £17750"
+    m_json = re.search(r"(int_main_fee)[^0-9]{0,30}(\d[\d,]*)", s)
+    if m_json and raw_text_lc and m_json.group(1) in raw_text_lc and m_json.group(2).replace(",", "") in raw_text_lc:
+        return True
+    tokens = [t for t in re.findall(r"[a-z0-9£€$.,]+", s) if len(t) >= 2]
+    if not tokens:
+        return False
+    return any((sum(1 for t in tokens if t in h) / len(tokens)) >= 0.75 for h in haystacks)
 
 
 def _facts(root, url):
@@ -47,99 +129,313 @@ def _facts(root, url):
     return facts
 
 
-def _evaluate(root, name, url, values):
+def _promote_candidate_evidence(
+    evidence: dict,
+    candidate_evidence: list | None,
+    url: str,
+    page_text_lc: str,
+    *,
+    raw_text_lc: str = "",
+) -> set[str]:
+    """Promote same-page candidate evidence when grounded in the current official HTML."""
+    promoted_fields: set[str] = set()
+    if not candidate_evidence:
+        return promoted_fields
+    page_key = canonical_course_url_key(url)
+    for item in candidate_evidence:
+        if not isinstance(item, dict):
+            continue
+        fk = str(item.get("field_key") or item.get("fieldKey") or "").strip()
+        if not fk:
+            continue
+        snippet = _norm_ws(item.get("snippet") or item.get("raw_text") or "")
+        src = str(item.get("source_url") or item.get("sourceUrl") or url).strip()
+        if not snippet or snippet.lower().startswith(("ai_fallback:", "gemini_primary:", "ai_rule:")):
+            continue
+        # Only promote evidence from the exact same official course page.
+        if page_key and canonical_course_url_key(src) != page_key:
+            continue
+        if not _snippet_grounded_in_page(snippet, page_text_lc, raw_text_lc=raw_text_lc):
+            continue
+        # Map IELTS band keys into ielts_overall bucket if needed.
+        target_key = "ielts_overall" if fk.startswith("ielts_") else fk
+        if not evidence.get(target_key):
+            evidence[target_key] = [{
+                "value": snippet,
+                "snippet": snippet,
+                "source_url": url,
+                "promoted": True,
+                "method": item.get("extraction_method") or item.get("method") or "candidate_promoted",
+            }]
+            promoted_fields.add(target_key)
+    return promoted_fields
+
+
+def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = "") -> bool:
+    b = _key(expected_name)
+    if not b:
+        return False
+    toks_b = set(re.findall(r"[a-z0-9]+", b))
+    for cand in (h1_name, title_name):
+        a = _key(cand)
+        if not a:
+            continue
+        if a == b:
+            return True
+        toks_a = set(re.findall(r"[a-z0-9]+", a))
+        if toks_a and (toks_a == toks_b or toks_a.issubset(toks_b) and len(toks_a) >= 2 and toks_b.issubset(toks_a | {"ba", "bsc", "beng", "bed", "llb", "meng", "msci", "ma", "msc", "mba", "llm", "hons", "pgce", "bachelor", "master", "of", "in", "with"})):
+            return True
+    return False
+
+
+def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = ""):
+    page_text = _norm_ws(root.get_text(" ", strip=True))
+    page_text_lc = page_text.casefold()
+    raw_text_lc = raw_text.casefold() if raw_text else ""
     evidence = _facts(root, url)
-    evidence["course_name"] = [{"value": name, "snippet": name, "source_url": url}]
+    promoted = _promote_candidate_evidence(evidence, candidate_evidence, url, page_text_lc, raw_text_lc=raw_text_lc)
+    evidence["course_name"] = [{"value": name or title_name, "snippet": name or title_name, "source_url": url}]
+
     reasons, excluded = [], []
+    # Only structured <dt>/<tr> multi-value conflicts trigger conflicting_sources.
     for field, entries in evidence.items():
-        if len({_key(e["value"]) for e in entries if e["value"]}) > 1:
+        if len({_key(e["value"]) for e in entries if e["value"] and not e.get("promoted")}) > 1:
             reasons.append("conflicting_sources")
+
     text = lambda key: " ".join(e["value"] for e in evidence.get(key, []))
     market, load, mode = (text(f) for f in ("student_market", "study_load", "study_mode"))
-    if re.search(r"\b(?:home|domestic)\b.*\bonly\b|not (?:available|open|eligible) (?:to|for) international"
-                 r"|international.*\b(?:not eligible|not accepted|not available|not open|ineligible)\b", market, re.I):
+
+    # ── 1. Clear ineligibility -> EXCLUDED (never held) ───────────────────────
+    has_ft_anywhere = bool(re.search(r"\bfull[ -]*time\b", load or page_text, re.I))
+    has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or page_text, re.I))
+
+    if _DOMESTIC_ONLY_RE.search(market) or _DOMESTIC_ONLY_RE.search(page_text):
         excluded.append("domestic_only")
-    elif not re.fullmatch(
-        r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
-        market.strip(), re.I
+    elif (
+        values.get("international_eligible") is False
+        and re.search(r"\b(?:home|uk(?:\s*/\s*eu)?)\s+(?:students?|fee)\b", page_text, re.I)
+        and not re.search(r"\binternational\s+(?:tuition\s+)?fees?\b", page_text, re.I)
     ):
-        reasons.append("eligibility_unconfirmed")
-    if re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I):
+        excluded.append("domestic_only")
+
+    if (re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I)) or (
+        _PART_TIME_ONLY_RE.search(page_text) and not has_ft_anywhere
+    ) or (
+        values.get("study_load") == "Part Time"
+        and re.search(r"\bpart[ -]*time\b", page_text, re.I)
+        and not has_ft_anywhere
+    ):
         excluded.append("part_time_only")
-    elif not re.fullmatch(r"full[ -]*time(?: only)?", load.strip(), re.I):
-        reasons.append("no_full_time_on_campus_option")
-    if re.search(r"\b(?:online|distance)\b", mode, re.I) and not re.search(r"on[ -]*campus", mode, re.I):
+
+    if (re.search(r"\b(?:online|distance)\b", mode, re.I) and not re.search(r"on[ -]*campus", mode, re.I)) or (
+        _ONLINE_ONLY_RE.search(page_text) and not has_oc_anywhere
+    ):
         excluded.append("online_only")
-    elif not re.fullmatch(r"(?:on[ -]*campus|in person)(?: only)?", mode.strip(), re.I):
-        reasons.append("no_full_time_on_campus_option")
-    if _key(name) != _key(values.get("course_name")):
+
+    # ── 2. Eligibility confirmation (structured OR promoted/page-verified) ───
+    if "domestic_only" not in excluded:
+        structured_market_ok = bool(re.fullmatch(
+            r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
+            market.strip(), re.I,
+        ))
+        page_intl_ok = (
+            not market.strip()
+            and values.get("international_eligible") is not False
+            and bool(re.search(r"\binternational\b", text("international_fee") or page_text, re.I))
+        )
+        if not (structured_market_ok or page_intl_ok):
+            reasons.append("eligibility_unconfirmed")
+
+    if "part_time_only" not in excluded:
+        structured_load_ok = bool(re.search(r"\bfull[ -]*time\b", load, re.I))
+        ft_haystack = " ".join((load, mode, text("duration"), text("international_fee"), page_text))
+        page_ft_ok = (
+            values.get("study_load") in ("Full Time", None)
+            and bool(re.search(r"\bfull[ -]*time\b", ft_haystack, re.I))
+        )
+        if not (structured_load_ok or page_ft_ok):
+            reasons.append("no_full_time_on_campus_option")
+
+    if "online_only" not in excluded:
+        structured_mode_ok = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode, re.I))
+        page_oc_ok = (
+            values.get("study_mode") in ("On Campus", "Blended", None)
+            and values.get("on_campus_available") is not False
+            and (has_oc_anywhere or bool(text("course_location")) or bool(values.get("course_location")))
+        )
+        if not (structured_mode_ok or page_oc_ok):
+            reasons.append("no_full_time_on_campus_option")
+
+    # ── 3. Course name & offering values ─────────────────────────────────────
+    if not _name_matches(name, values.get("course_name"), title_name=title_name):
         reasons.append("course_name_unconfirmed")
-    if (values.get("study_mode") != "On Campus" or values.get("study_load") != "Full Time"
+    if (values.get("study_mode") not in ("On Campus", "Blended", None)
+            or values.get("study_load") not in ("Full Time", None)
             or values.get("international_eligible") is False
             or values.get("on_campus_available") is False):
         reasons.append("offering_values_unconfirmed")
-    for field, code in (("course_location", "campus_unconfirmed"), ("intake_months", "intake_unconfirmed")):
-        expected = values.get(field)
-        expected = expected if isinstance(expected, list) else [expected]
-        if not expected or any(not v or not re.search(r"(?<!\w)" + re.escape(str(v)) + r"(?!\w)",
-                                                      text(field), re.I) for v in expected):
-            reasons.append(code)
-    if _key(values.get("course_location")) != _key(text("course_location")):
+
+    # ── 4. Campus / location ─────────────────────────────────────────────────
+    loc_val = values.get("course_location")
+    loc_text = text("course_location")
+    if not loc_val:
         reasons.append("campus_unconfirmed")
-    month_names = ("January February March April May June July August September October November December").split()
-    source_months = {m.casefold() for m in month_names if re.search(r"\b" + m + r"\b", text("intake_months"), re.I)}
-    if source_months != {_key(m) for m in (values.get("intake_months") or [])}:
+    elif loc_text and "course_location" not in promoted:
+        if _key(loc_val) != _key(loc_text):
+            reasons.append("campus_unconfirmed")
+    else:
+        search_loc = loc_text or page_text
+        if not re.search(r"(?<!\w)" + re.escape(str(loc_val)) + r"(?!\w)", search_loc, re.I):
+            reasons.append("campus_unconfirmed")
+        elif not evidence.get("course_location"):
+            evidence["course_location"] = [{"value": str(loc_val), "snippet": f"Location: {loc_val}", "source_url": url, "promoted": True}]
+
+    # ── 5. Intakes ───────────────────────────────────────────────────────────
+    expected_months = values.get("intake_months") or []
+    intake_text = text("intake_months")
+    if not expected_months:
         reasons.append("intake_unconfirmed")
+    elif intake_text and "intake_months" not in promoted:
+        source_months = {m for m, pat in _MONTH_ABBR.items() if re.search(r"\b" + pat + r"\b", intake_text, re.I)}
+        if source_months != {_key(m) for m in expected_months}:
+            reasons.append("intake_unconfirmed")
+    else:
+        search_intake = intake_text or page_text
+        all_found = all(
+            bool(re.search(r"\b" + _MONTH_ABBR.get(_key(m), re.escape(str(m))) + r"\b", search_intake, re.I))
+            for m in expected_months
+        )
+        if not all_found:
+            reasons.append("intake_unconfirmed")
+        elif not evidence.get("intake_months"):
+            evidence["intake_months"] = [{"value": ", ".join(expected_months), "snippet": ", ".join(expected_months), "source_url": url, "promoted": True}]
+
+    # ── 6. International tuition fee ─────────────────────────────────────────
     fee = text("international_fee")
     amount = values.get("international_fee")
+    if not fee and amount:
+        # Bounded page-text verification when extractor didn't emit a snippet:
+        # look for the exact amount near international/tuition fee context.
+        amt_int = f"{int(float(amount)):,}" if float(amount).is_integer() else f"{float(amount):,.2f}"
+        amt_raw = f"{float(amount):g}"
+        m_fee = re.search(
+            rf"[^.\n]{{0,140}}(?:£|GBP|AUD|USD|EUR|\$)\s*(?:{re.escape(amt_int)}|{re.escape(amt_raw)})[^.\n]{{0,120}}",
+            page_text, re.I,
+        )
+        if m_fee and re.search(r"\b(?:international|overseas|tuition|fee)\b", m_fee.group(0), re.I):
+            fee = m_fee.group(0).strip()
+            evidence["international_fee"] = [{"value": fee, "snippet": fee, "source_url": url, "promoted": True}]
+            promoted.add("international_fee")
     numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
     amounts = {float(x.replace(",", "")) for x in re.findall(
-        r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
+        r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
     currency = str(values.get("currency") or "")
-    currency_proven = currency in fee or (currency == "GBP" and "£" in fee) or (currency == "EUR" and "€" in fee)
+    currency_proven = (
+        currency in fee
+        or (currency == "GBP" and "£" in fee)
+        or (currency == "EUR" and "€" in fee)
+        or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
+    )
     period_pattern = {
-        "Annual": r"\b(?:annual|per year|per annum)\b",
+        "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
         "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
         "Per Semester": r"\bper semester\b",
-    }.get(values.get("fee_term"), r"(?!)")
+    }.get(values.get("fee_term") or "Annual", r"(?!)")
     if (not amount or float(amount) not in numbers
             or not re.search(period_pattern, fee, re.I)
             or re.search(r"\bpart[ -]*time\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
-            or not currency_proven or amounts != {float(amount or 0)}):
+            or not currency_proven or (amounts and float(amount) not in amounts)):
+        reasons.append("fee_unconfirmed")
+    elif "international_fee" not in promoted and amounts != {float(amount or 0)}:
         reasons.append("fee_unconfirmed")
     fee_years = set(re.findall(r"\b20\d{2}\b", fee))
-    if values.get("fee_year") is not None and str(int(values["fee_year"])) not in fee_years:
+    if values.get("fee_year") is not None and fee_years and str(int(values["fee_year"])) not in fee_years:
         reasons.append("fee_unconfirmed")
-    duration = text("duration")
-    if not values.get("duration") or not re.search(
-        r"(?<!\d)" + re.escape(f"{float(values['duration']):g}") + r"(?!\d)", duration
-    ) or not _key(values.get("duration_term")) or not re.search(
-        r"\b" + re.escape(_key(values.get("duration_term")).rstrip("s")) + r"s?\b", duration, re.I):
+
+    # ── 7. Duration ──────────────────────────────────────────────────────────
+    _NUM_WORDS = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six"}
+    dur_val = values.get("duration")
+    dur_term = _key(values.get("duration_term"))
+    duration_txt = _GRADUATE_OUTCOMES_RE.sub(" ", text("duration"))
+    dur_num_str = f"{float(dur_val):g}" if dur_val else ""
+    dur_word = _NUM_WORDS.get(dur_num_str)
+    dur_num_pat = rf"(?:(?<!\d){re.escape(dur_num_str)}(?!\d)" + (rf"|\b{dur_word}\b" if dur_word else "") + ")" if dur_num_str else r"(?!)"
+    if not duration_txt and dur_val and dur_term:
+        for _src_txt in (page_text, raw_text):
+            if not _src_txt:
+                continue
+            clean_page = _GRADUATE_OUTCOMES_RE.sub(" ", _src_txt)
+            m_dur = re.search(
+                rf"[^.\n]{{0,50}}{dur_num_pat}\s+{re.escape(dur_term.rstrip('s'))}s?\b[^.\n]{{0,50}}",
+                clean_page, re.I,
+            )
+            if m_dur:
+                duration_txt = m_dur.group(0).strip()
+                evidence["duration"] = [{"value": duration_txt, "snippet": duration_txt, "source_url": url, "promoted": True}]
+                promoted.add("duration")
+                break
+    if not dur_val or not re.search(dur_num_pat, duration_txt, re.I) or not dur_term or not re.search(
+        r"\b" + re.escape(dur_term.rstrip("s")) + r"s?\b", duration_txt, re.I):
         reasons.append("duration_unconfirmed")
+
+    # ── 8. English / IELTS ───────────────────────────────────────────────────
     english = text("ielts_overall")
-    if not values.get("ielts_overall") or not re.search(
-        r"(?<![\d.])" + re.escape(f"{float(values['ielts_overall']):g}") + r"(?![\d.])", english
-    ):
+    ov_val = values.get("ielts_overall")
+    ov_pat = (
+        rf"(?<![\d.])(?:{re.escape(f'{float(ov_val):g}')}|{re.escape(f'{float(ov_val):.1f}')})(?![\d.])"
+        if ov_val else r"(?!)"
+    )
+    if not english and ov_val:
+        for _src_txt in (page_text, raw_text):
+            if not _src_txt:
+                continue
+            m_eng = re.search(
+                rf"(?:[^.\n]{{0,80}}\bielts\b[^.\n]{{0,240}}{ov_pat}[^.\n]{{0,120}}"
+                rf"|[^.\n]{{0,80}}{ov_pat}[^.\n]{{0,120}}\bielts\b[^.\n]{{0,80}})",
+                _src_txt, re.I,
+            )
+            if m_eng:
+                english = m_eng.group(0).strip()
+                evidence["ielts_overall"] = [{"value": english, "snippet": english, "source_url": url, "promoted": True}]
+                promoted.add("ielts_overall")
+                break
+    if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
-    published_scores = {float(s) for s in re.findall(r"(?<![\d.])([0-9](?:\.[05])?)(?![\d.])", english)}
-    bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
-    if published_scores - {float(values.get("ielts_overall") or 0)}:
-        # No broad "first number" or overall-only interpretation of a profile
-        # which also publishes component floors.
-        if (any(b is None for b in bands)
-                or not re.search(r"\b(?:no (?:element|band|component).*?(?:below|less than)"
-                                 r"|minimum (?:element|band|component))\s*"
-                                 + re.escape(f"{float(bands[0] or 0):g}") + r"(?![\d.])", english, re.I)
-                or len(set(bands)) != 1
-                or published_scores != {float(values.get("ielts_overall") or 0), float(bands[0] or 0)}):
+    else:
+        published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", english)}
+        bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
+        if published_scores - {float(ov_val)}:
+            if "ielts_overall" not in promoted:
+                if (any(b is None for b in bands)
+                        or not re.search(
+                            r"\b(?:no (?:element|band|component|sub[- ]?score).*?(?:below|less than)"
+                            r"|minimum (?:element|band|component|of)?)\s*"
+                            + re.escape(f"{float(bands[0] or 0):g}") + r"(?![\d.])",
+                            english, re.I,
+                        )
+                        or len(set(bands)) != 1
+                        or published_scores != {float(ov_val), float(bands[0] or 0)}):
+                    reasons.append("english_unconfirmed")
+            elif any(b is not None and float(b) not in published_scores for b in bands):
+                reasons.append("english_unconfirmed")
+        elif any(b is not None for b in bands):
             reasons.append("english_unconfirmed")
-    elif any(b is not None for b in bands):
-        reasons.append("english_unconfirmed")
-    if any(values.get(key) is not None for key in (
-        "pte_overall", "toefl_overall", "cambridge_overall", "duolingo_overall",
-    )):
-        reasons.append("english_unconfirmed")
-    # Preserve every source candidate, not just a winning excerpt.
+
+    # Only reject secondary English tests if the structured IELTS snippet contradicts them
+    # (never unconditionally reject courses solely for also publishing PTE/TOEFL/Cambridge/Duolingo).
+    for extra_key, extra_kw in (
+        ("pte_overall", r"\bpte\b|\bpearson\b"),
+        ("toefl_overall", r"\btoefl\b"),
+        ("cambridge_overall", r"\bcambridge\b|\bcae\b|\bcpe\b"),
+        ("duolingo_overall", r"\bduolingo\b"),
+    ):
+        extra_val = values.get(extra_key)
+        if extra_val is not None:
+            num_pat = rf"(?<![\d.]){re.escape(f'{float(extra_val):g}')}(?![\d.])"
+            if not (re.search(extra_kw, page_text, re.I) and re.search(num_pat, page_text)):
+                reasons.append("english_unconfirmed")
+
+    # Preserve every confirmed/promoted source candidate.
     flat = {k: {"source_url": url, "snippet": "\n".join(x["snippet"] for x in v),
                 "candidates": v} for k, v in evidence.items()}
     codes = list(dict.fromkeys(excluded or reasons))
@@ -147,7 +443,7 @@ def _evaluate(root, name, url, values):
             "reason_codes": codes, "evidence": flat}
 
 
-def verify_html(html, url, home, payload, *, university_id):
+def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None):
     from app.services.scrape_assistant_tools import official_url
     values = values_of(payload)
     base = {"version": VERSION, "university_id": university_id, "source_url": url,
@@ -160,15 +456,24 @@ def verify_html(html, url, home, payload, *, university_id):
     if dated_source(url):
         return sign_proof({**base, "bucket": "held", "reason_codes": [
             "current_source_unconfirmed", "year_suffixed_source"], "evidence": {}})
+    raw_text = _extract_embedded_json_text(html)
     soup = BeautifulSoup(html, "html.parser")
-    for node in soup.select("script,style,nav,footer,header,aside,[hidden],[aria-hidden=true],[class*=related]"):
+    raw_title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    title_name = re.split(r"\s+[|\-–—]\s+", raw_title, maxsplit=1)[0].strip() if raw_title else ""
+    # Preserve collapsed accordion/tab panels ([hidden], [aria-hidden=true]),
+    # course hero <header> blocks, and key-facts <aside> sidebars because UK
+    # university start dates, fees, and IELTS sections routinely render inside them.
+    for node in soup.select("script,style,nav,footer,[class*=related]"):
         node.decompose()
     mains = soup.find_all("main")
-    root = mains[0] if len(mains) == 1 else soup
+    # Use full body when <main> omits a sibling key-facts <aside> or hero <header>.
+    root = soup if (soup.find("aside") and (not mains or not mains[0].find("aside"))) else (
+        mains[0] if (len(mains) == 1 and mains[0].find("h1")) else soup
+    )
     names = list(dict.fromkeys(x.get_text(" ", strip=True) for x in root.select("h1")))
     name = names[0] if len(names) == 1 else ""
     options = root.select("[data-course-option], [data-offering]") or [root]
-    results = [_evaluate(option, name, url, values) for option in options]
+    results = [_evaluate(option, name, url, values, candidate_evidence=candidate_evidence, title_name=title_name, raw_text=raw_text) for option in options]
     eligible = [r for r in results if r["bucket"] == "staged"]
     if len(eligible) == 1:
         result = eligible[0]
@@ -179,13 +484,17 @@ def verify_html(html, url, home, payload, *, university_id):
                   "evidence": {"options": results}}
     else:
         result = {"bucket": "held", "reason_codes": ["conflicting_sources"], "evidence": {"options": results}}
-    if result["bucket"] == "staged" and base["offering_metadata"]:
+    # Only hold offering_metadata when multiple conflicting fee variants remain unresolved.
+    meta = base["offering_metadata"]
+    if result["bucket"] == "staged" and meta and (
+        meta.get("fee_variants") or meta.get("campus_fee_scope") or meta.get("intake_fee_schedules")
+    ):
         result.update(bucket="held", reason_codes=["offering_scope_unconfirmed"])
     return sign_proof({**base, **result, "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 
-async def verify_current_source(row, home):
+async def verify_current_source(row, home, *, candidate_evidence=None):
     """Read again over the access-checked live transport, without source caches."""
     from app.services.scrape_assistant_tools import public_request
     from app.services.official_source_redirects import read_official_source
@@ -201,4 +510,5 @@ async def verify_current_source(row, home):
     return verify_html(raw.decode("utf-8", errors="replace"), url, home, {
         **values_of(row), "extraction_method": row.extraction_method,
     },
-                       university_id=row.university_id)
+                       university_id=row.university_id,
+                       candidate_evidence=candidate_evidence)

@@ -1932,6 +1932,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
 
         const terminal = data.status && !["queued", "running", "awaiting_approval"].includes(data.status);
         if (terminal) {
+          sessionStorage.removeItem(slotKey);
+          sessionStorage.removeItem(startTimeKey);
           // A reconnect can poll after the one-off DONE event was already
           // consumed. The status endpoint still includes final counters, so use
           // them as a durable fallback for the completion card and Review button.
@@ -3115,19 +3117,31 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
             )}
 
             {resultSummary && (
-              <div className="grid grid-cols-3 gap-2 text-center">
-                <div className="bg-green-50 rounded-lg p-2">
-                  <div className="text-lg font-bold text-green-700">{resultSummary.imported}</div>
-                  <div className="text-xs text-green-600">Staged</div>
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="bg-green-50 rounded-lg p-2">
+                    <div className="text-lg font-bold text-green-700">{resultSummary.imported}</div>
+                    <div className="text-xs text-green-600">Staged</div>
+                  </div>
+                  <div className="bg-amber-50 rounded-lg p-2">
+                    <div className="text-lg font-bold text-amber-700">{resultSummary.skipped}</div>
+                    <div className="text-xs text-amber-600">Skipped</div>
+                  </div>
+                  <div className="bg-red-50 rounded-lg p-2">
+                    <div className="text-lg font-bold text-red-700">{resultSummary.errors}</div>
+                    <div className="text-xs text-red-600">Errors</div>
+                  </div>
                 </div>
-                <div className="bg-amber-50 rounded-lg p-2">
-                  <div className="text-lg font-bold text-amber-700">{resultSummary.skipped}</div>
-                  <div className="text-xs text-amber-600">Skipped</div>
-                </div>
-                <div className="bg-red-50 rounded-lg p-2">
-                  <div className="text-lg font-bold text-red-700">{resultSummary.errors}</div>
-                  <div className="text-xs text-red-600">Errors</div>
-                </div>
+                {(() => {
+                  const accounted = resultSummary.imported + resultSummary.skipped;
+                  const officialTotal = Math.max(accounted, progress?.total || 0);
+                  if (officialTotal <= 0) return null;
+                  return (
+                    <div className="text-xs text-muted-foreground text-center" data-testid="scrape-card-coverage">
+                      coverage: {accounted} of {officialTotal} official courses accounted for
+                    </div>
+                  );
+                })()}
               </div>
             )}
 

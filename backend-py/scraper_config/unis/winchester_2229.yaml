@@ -26,6 +26,7 @@ discovery:
     - "/Degree-Apprenticeship-Programmes/"
 
   block_url_patterns:
+    - "/Find-Your-Course"
     - "/Why-Winchester/"
     - "/how-to-apply/"
     - "/apply-after-deadline/"
