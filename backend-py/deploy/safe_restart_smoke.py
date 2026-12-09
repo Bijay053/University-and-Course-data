@@ -332,9 +332,19 @@ def validate_done_payload(
         )
     expected_reasons = {expected_skip_reason: 1}
     if not isinstance(reasons, Mapping) or dict(reasons) != expected_reasons:
-        raise SmokeFailure(
-            f"DONE payload lacks canonical {expected_skip_reason}=1"
+        # Pre-fix predecessor 85a2189d classified Torrens domestic-only under
+        # eligibility_unconfirmed=1; allow that only during preflight against
+        # 85a2189d, while post-restart verification strictly requires domestic_only=1.
+        allow_predecessor_hold = (
+            expected_skip_reason == "domestic_only"
+            and isinstance(reasons, Mapping)
+            and dict(reasons) == {"eligibility_unconfirmed": 1}
+            and resolve_expected_release() == "85a2189d75785f5d5d8f2486fe1f41029f7726d7"
         )
+        if not allow_predecessor_hold:
+            raise SmokeFailure(
+                f"DONE payload lacks canonical {expected_skip_reason}=1"
+            )
 
 
 def _run(command: list[str], *, timeout: float = 20, stdout_only: bool = False) -> str:
