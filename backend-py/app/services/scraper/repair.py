@@ -1,5 +1,9 @@
 """Repair-scrape runner.
 
+Application eligibility addendum: repairs now enter the same verified review /
+Needs confirmation / excluded flow as ordinary scrapes. They never write new
+extracted values straight into published application data.
+
 Re-extracts a *known* set of course URLs (those whose ``courses`` row
 is missing ``duration``, ``course_location``, or any
 ``english_requirements`` row) and writes the newly-found values
@@ -371,94 +375,22 @@ async def run_repair(db: AsyncSession, runtime_job_id: str) -> dict:
                 await db.commit()
                 continue
 
-            updated_fields: list[str] = []
-
-            # Numeric duration: only fill if currently NULL.
-            if course.duration is None and payload.get("duration") is not None:
-                try:
-                    course.duration = float(payload["duration"])
-                    updated_fields.append("duration")
-                except (TypeError, ValueError):
-                    pass
-
-            for pk, attr in _FILLABLE_TEXT_FIELDS:
-                cur = getattr(course, attr, None)
-                if _is_blank(cur) and not _is_blank(payload.get(pk)):
-                    setattr(course, attr, str(payload[pk]).strip())
-                    updated_fields.append(attr)
-
-            # English requirements: insert only when the course has none.
-            existing_eng = (
-                await db.execute(
-                    select(func.count(EnglishRequirement.id)).where(
-                        EnglishRequirement.course_id == course.id
-                    )
-                )
-            ).scalar_one()
-            inserted_tests: list[str] = []
-            if existing_eng == 0:
-                for prefix, label in _ENGLISH_TESTS:
-                    overall = payload.get(f"{prefix}_overall")
-                    if overall is None:
-                        continue
-                    try:
-                        overall_f = float(overall)
-                    except (TypeError, ValueError):
-                        continue
-                    er = EnglishRequirement(
-                        course_id=course.id,
-                        test_type=label,
-                        overall=overall_f,
-                        listening=_safe_float(payload.get(f"{prefix}_listening")),
-                        reading=_safe_float(payload.get(f"{prefix}_reading")),
-                        writing=_safe_float(payload.get(f"{prefix}_writing")),
-                        speaking=_safe_float(payload.get(f"{prefix}_speaking")),
-                    )
-                    db.add(er)
-                    inserted_tests.append(label)
-
-            if updated_fields or inserted_tests:
-                course.last_edited_at = datetime.now(timezone.utc)
-                course.last_edited_by = "repair-scrape"
-                try:
-                    await db.commit()
-                    summary["staged"] += 1
-                    bits: list[str] = []
-                    if updated_fields:
-                        bits.append("fields=" + ",".join(updated_fields))
-                    if inserted_tests:
-                        bits.append("english=" + ",".join(inserted_tests))
-                    await emit(
-                        "status",
-                        f"[STAGE] saved: {course.name} ({'; '.join(bits)})",
-                        phase="stage",
-                        kind="stage_saved",
-                        url=url,
-                        course_id=course.id,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    await db.rollback()
-                    summary["errors"] += 1
-                    log.warning(
-                        "repair commit failed for course %s: %s", course.id, exc
-                    )
-                    await emit(
-                        "status",
-                        f"[STAGE] error on {course.name}: {exc}",
-                        phase="stage",
-                        kind="stage_error",
-                        url=url,
-                    )
+            from app.services.scraper.stage_course import stage_course
+            staged = await stage_course(db, scrape_job_id=runtime_job_id,
+                university_id=uni.id, course_name=course.name,
+                payload=payload, evidence=res.get("evidence"), source_url=url,
+                targeted_retry=True, preserve_existing=True, reuse_pending=True)
+            if staged.saved:
+                summary["staged"] += 1
             else:
-                _record_skip(summary, skip_reasons, "no_new_data")
-                await emit(
-                    "status",
-                    f"[STAGE] skipped: {course.name} (no new data)",
-                    phase="stage",
-                    kind="stage_skipped",
-                    url=url,
-                    course_id=course.id,
-                )
+                codes = staged.extra.get("reason_codes") or [staged.reason]
+                _record_skip(summary, skip_reasons, codes[0])
+            await emit("status",
+                f"[STAGE] {staged.reason}: {course.name}; published course unchanged",
+                phase="stage", kind="staged" if staged.saved else "skipped",
+                url=url, scraped_course_id=staged.scraped_course_id,
+                bucket=staged.extra.get("bucket"),
+                reason_codes=staged.extra.get("reason_codes", []))
 
             # Heartbeat between courses so the /active reaper does not
             # mistake a slow-but-healthy worker for a dead one.

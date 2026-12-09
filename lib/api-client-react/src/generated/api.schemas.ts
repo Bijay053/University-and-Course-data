@@ -5,6 +5,70 @@
  * University Course, Fee, Intake & Requirement Management System API
  * OpenAPI spec version: 0.1.0
  */
+export type ApplicationReviewRowEvidence = { [key: string]: unknown };
+
+export type ApplicationReviewRowCandidateEvidenceItem = {
+  [key: string]: unknown;
+};
+
+/**
+ * @nullable
+ */
+export type ApplicationReviewRowSourceFailure = {
+  [key: string]: unknown;
+} | null;
+
+export interface ApplicationReviewRow {
+  /** @nullable */
+  id: number | null;
+  /** @nullable */
+  name: string | null;
+  /** @nullable */
+  url: string | null;
+  status: string;
+  reasonCodes: string[];
+  evidence: ApplicationReviewRowEvidence;
+  candidateEvidence: ApplicationReviewRowCandidateEvidenceItem[];
+  /** @nullable */
+  sourceFailure: ApplicationReviewRowSourceFailure;
+}
+
+export type ApplicationReviewReasonCounts = { [key: string]: number };
+
+/**
+ * @nullable
+ */
+export type ApplicationReviewCatalogueBuckets = {
+  [key: string]: number;
+} | null;
+
+export interface ApplicationReview {
+  rows: ApplicationReviewRow[];
+  total: number;
+  held: number;
+  excluded: number;
+  reasonCounts: ApplicationReviewReasonCounts;
+  /** @nullable */
+  catalogueBuckets: ApplicationReviewCatalogueBuckets;
+  /** @nullable */
+  catalogueUnaccounted: number | null;
+  verificationComplete: boolean;
+}
+
+export interface ApplicationRecheck {
+  rowId: number;
+  status: string;
+  bucket: string;
+  reasonCodes: string[];
+  published: boolean;
+}
+
+export type UniversityCourseCountsCounts = { [key: string]: number };
+
+export interface UniversityCourseCounts {
+  counts: UniversityCourseCountsCounts;
+}
+
 export type UniversitySourceAccessPolicyMethod =
   (typeof UniversitySourceAccessPolicyMethod)[keyof typeof UniversitySourceAccessPolicyMethod];
 
@@ -688,6 +752,36 @@ export interface BulkUploadResult {
   updated: number;
   errors: string[];
 }
+
+export type ListApplicationReviewParams = {
+  /**
+   * @minimum 1
+   */
+  universityId: number;
+  /**
+   * @minimum 0
+   */
+  offset?: number;
+  /**
+   * @minimum 1
+   * @maximum 200
+   */
+  limit?: number;
+};
+
+export type RecheckApplicationParams = {
+  /**
+   * @minimum 1
+   */
+  universityId: number;
+};
+
+export type ConfirmApplicationParams = {
+  /**
+   * @minimum 1
+   */
+  universityId: number;
+};
 
 export type ListStagedCoursesParams = {
   jobId?: string;

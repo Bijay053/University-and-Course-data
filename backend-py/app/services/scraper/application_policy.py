@@ -1,0 +1,137 @@
+"""Fail-closed application eligibility shared by staging, repairs and approval."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+from datetime import datetime, timezone
+
+from app.config import settings
+
+VERSION = 1
+HOLD = "needs_confirmation"
+EXCLUDED = "excluded"
+REVIEW = {"pending", "review", "review_ready", "pending_review"}
+PROTECTED = (
+    "course_name", "course_location", "intake_months", "international_fee",
+    "currency", "fee_term", "fee_year", "duration", "duration_term", "ielts_overall",
+    "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
+    "study_mode", "study_load", "international_eligible", "on_campus_available",
+    "pte_overall", "toefl_overall", "cambridge_overall", "duolingo_overall",
+)
+
+
+def values_of(row):
+    def clean(value):
+        if isinstance(value, (list, tuple)):
+            return [clean(x) for x in value]
+        if value is None or isinstance(value, (str, bool)):
+            return value
+        return float(value)
+    return {key: clean(row.get(key) if isinstance(row, dict) else getattr(row, key, None))
+            for key in PROTECTED}
+
+
+def offering_metadata(row):
+    methods = row.get("extraction_method") if isinstance(row, dict) else getattr(row, "extraction_method", None)
+    methods = methods if isinstance(methods, dict) else {}
+    return {key: methods[key] for key in (
+        "fee_variants", "campus_fee_scope", "intake_fee_schedules", "fee_selection",
+    ) if methods.get(key)}
+
+
+def _signature(proof):
+    raw = json.dumps({k: v for k, v in proof.items() if k != "signature"},
+                     sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(settings.session_secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
+
+
+def sign_proof(proof):
+    return {**proof, "signature": _signature(proof)}
+
+
+def archived_url(url):
+    from urllib.parse import urlsplit
+    path = urlsplit(url or "").path.lower()
+    return bool(re.search(r"/(?:archive|archived)/", path))
+
+
+def dated_source(url):
+    from urllib.parse import urlsplit
+    year = re.search(r"-(20\d{2})/?$", urlsplit(url or "").path)
+    return bool(year and int(year[1]) < datetime.now(timezone.utc).year)
+
+
+def assess(row):
+    methods = getattr(row, "extraction_method", None) or {}
+    proof = methods.get("application_verification") if isinstance(methods, dict) else None
+    result = {"version": VERSION, "bucket": "held", "reason_codes": [
+        "current_source_unconfirmed", "eligibility_unconfirmed", "course_name_unconfirmed",
+        "campus_unconfirmed", "intake_unconfirmed", "fee_unconfirmed", "english_unconfirmed",
+    ],
+              "evidence": {}, "source_url": getattr(row, "course_website", None)}
+    if isinstance(methods, dict) and methods.get("application_pending_reason_codes"):
+        result["reason_codes"] = list(dict.fromkeys([
+            *methods["application_pending_reason_codes"], *result["reason_codes"],
+        ]))
+    if archived_url(result["source_url"]):
+        return {**result, "bucket": "excluded", "reason_codes": ["archived_page"]}
+    if dated_source(result["source_url"]):
+        return {**result, "reason_codes": ["current_source_unconfirmed", "year_suffixed_source"]}
+    if not isinstance(proof, dict):
+        return result
+    try:
+        valid = hmac.compare_digest(str(proof.get("signature", "")), _signature(proof))
+        same_source = proof["source_url"].rstrip("/") == (result["source_url"] or "").rstrip("/")
+        checked = datetime.fromisoformat(proof["checked_at"])
+        age = (datetime.now(timezone.utc) - checked).total_seconds()
+        same_values = (proof["values"] == values_of(row)
+                       and proof.get("offering_metadata", {}) == offering_metadata(row))
+        if not (valid and same_source and proof["university_id"] == row.university_id
+                and proof["version"] == VERSION and -60 <= age <= 86400):
+            return result
+        if not same_values:
+            return {**result, "reason_codes": ["offering_changed_since_verification"],
+                    "evidence": proof.get("evidence", {})}
+        bucket = proof.get("bucket")
+        if bucket not in {"staged", "held", "excluded"}:
+            return result
+        return {**result, "bucket": bucket, "reason_codes": proof.get("reason_codes") or [],
+                "evidence": proof.get("evidence", {}), "checked_at": proof["checked_at"],
+                "option_id": proof.get("option_id")}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return result
+
+
+def apply_policy(row):
+    """No publication, deletion, or release from a hold without a new proof."""
+    decision = assess(row)
+    if getattr(row, "status", None) in {"approved", "published"}:
+        return decision
+    if decision["bucket"] == "staged" and getattr(row, "status", None) in {HOLD, EXCLUDED}:
+        extra = (getattr(row, "extraction_method", None) or {}).get("application_pending_reason_codes") or []
+        decision = {**decision, "bucket": "held", "reason_codes": list(dict.fromkeys([
+            "staff_confirmation_required", *extra,
+        ]))}
+    methods = dict(getattr(row, "extraction_method", None) or {})
+    methods["application_eligibility"] = decision
+    row.extraction_method = methods
+    if decision["bucket"] != "staged":
+        row.status = HOLD if decision["bucket"] == "held" else EXCLUDED
+        row.auto_publish_status = "hold"
+        row.pub_decision = "hold"
+        row.decision_score = None
+        row.eligibility_status = "needs_confirmation" if decision["bucket"] == "held" else "ineligible"
+        row.eligibility_reason = ", ".join(decision["reason_codes"])
+        row.pub_decision_reason = row.eligibility_reason
+        row.rejection_reason = row.eligibility_reason
+    # A verified receipt does not itself promote/release an existing held row.
+    return decision
+
+
+def publication_block(row):
+    if getattr(row, "status", None) in {HOLD, EXCLUDED}:
+        return getattr(row, "eligibility_reason", None) or "Application eligibility needs confirmation"
+    decision = assess(row)
+    return None if decision["bucket"] == "staged" else ", ".join(decision["reason_codes"])

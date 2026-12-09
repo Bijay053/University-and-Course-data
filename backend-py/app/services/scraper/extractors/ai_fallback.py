@@ -280,6 +280,49 @@ def validate_ai_fallback_value(field: str, value: Any, page_text: str) -> bool:
     return True
 
 
+_COUNTRY_TO_CURRENCY: dict[str, str] = {
+    "australia": "AUD",
+    "united kingdom": "GBP",
+    "uk": "GBP",
+    "great britain": "GBP",
+    "england": "GBP",
+    "scotland": "GBP",
+    "wales": "GBP",
+    "northern ireland": "GBP",
+    "new zealand": "NZD",
+    "united states": "USD",
+    "usa": "USD",
+    "us": "USD",
+    "canada": "CAD",
+    "ireland": "EUR",
+    "germany": "EUR",
+    "france": "EUR",
+    "netherlands": "EUR",
+    "spain": "EUR",
+    "italy": "EUR",
+    "malaysia": "MYR",
+    "singapore": "SGD",
+    "hong kong": "HKD",
+    "switzerland": "CHF",
+    "japan": "JPY",
+}
+
+
+def _provider_currency(country: str | None, url: str) -> str | None:
+    if country:
+        code = _COUNTRY_TO_CURRENCY.get(country.strip().lower())
+        if code:
+            return code
+    try:
+        from app.services.scraper.currency_utils import infer_currency_from_url
+        inferred = infer_currency_from_url(url)
+        if inferred:
+            return inferred
+    except Exception:
+        pass
+    return None
+
+
 async def fill_missing(
     payload: dict[str, Any],
     *,
@@ -287,6 +330,7 @@ async def fill_missing(
     url: str,
     fields: list[str] | None = None,
     timeout_s: float | None = None,
+    country: str | None = None,
 ) -> dict[str, Any]:
     """Return ``{field_key: value}`` for fields the rule-based pass missed.
 
@@ -336,8 +380,20 @@ async def fill_missing(
 
     data = _parse_json(resp.text)
     out: dict[str, Any] = {}
+    provider_ccy = _provider_currency(country, url)
     for f in missing:
         coerced = _coerce(f, data.get(f))
+        if f == "fee_currency":
+            # Prefer an already-resolved currency on the payload, or the
+            # provider's country/TLD currency when the AI hallucinated a
+            # conflicting code (e.g. AUD for a UK .ac.uk university).
+            if payload.get("currency"):
+                coerced = str(payload["currency"]).strip().upper()
+            elif provider_ccy and coerced and coerced.upper() != provider_ccy:
+                if not re.search(rf"\b{re.escape(coerced.upper())}\b", text):
+                    coerced = provider_ccy
+            elif provider_ccy and not coerced:
+                coerced = provider_ccy
         if coerced is not None:
             out[f] = coerced
     if out:

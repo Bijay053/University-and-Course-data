@@ -27,15 +27,17 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models.code_repair import AssistantCodeRepair
 from app.services.assistant_field_anomalies import LABELS, problem
+from app.services.code_repair import config_versions, cross_replay, ladder
 from app.services.code_repair import sandbox as sandbox_mod
 from app.services.code_repair import targets
 
@@ -73,50 +75,96 @@ def release_token(repair: AssistantCodeRepair, secret: str) -> str:
 
 def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
     validation = repair.validation or {}
+    diagnosis = repair.diagnosis or {}
+    req = repair.request or {}
+    release = repair.release or {}
+    rung = req.get("rung") or (diagnosis.get("ladder") or {}).get("rung") or "code_repair"
+    can_rollback = bool(
+        can_release
+        and (
+            (repair.status == "config_applied" and release.get("versionId") and not release.get("rollbackId"))
+            or (repair.status in {"released", "completed"} and repair.release_revision and not release.get("rollbackId"))
+        )
+    )
     return {
         "id": repair.id,
         "field": repair.field,
         "fieldLabel": LABELS.get(repair.field, repair.field),
+        "rung": rung,
+        "rungLabel": ladder.RUNG_LABELS.get(rung, rung),
+        "proactive": bool(req.get("proactive")),
         "status": repair.status,
         "phase": repair.phase,
         "error": repair.error,
         "diagnosis": repair.diagnosis,
+        "summary": diagnosis.get("summary"),
+        "developerBrief": diagnosis.get("developerBrief"),
+        "cost": diagnosis.get("cost"),
+        "crossUniversity": validation.get("crossUniversity"),
         "patch": repair.patch,
         "patchSha256": repair.patch_sha256,
         "files": sorted({e["path"] for e in repair.edits or []}),
         "validation": validation,
         "baseRevision": repair.base_revision,
+        "approvedBy": repair.approved_by,
         "approvedAt": repair.approved_at.isoformat() if repair.approved_at else None,
         "releaseRevision": repair.release_revision,
         "release": repair.release,
         "reextraction": repair.reextraction,
         "canRelease": bool(can_release and repair.status == "passed"),
+        "canRollback": can_rollback,
+        "audit": {
+            "actorId": repair.actor_id,
+            "approvedBy": repair.approved_by,
+            "releaseId": release.get("versionId") or repair.release_revision,
+            "rollbackId": release.get("rollbackId"),
+        },
         "createdAt": repair.created_at.isoformat() if repair.created_at else None,
         "updatedAt": repair.updated_at.isoformat() if repair.updated_at else None,
     }
 
 
+async def _is_release_admin(db, actor: dict | None) -> bool:
+    """Owner or active super-admin may approve releases and rollbacks."""
+    from app.models.user import User
+    from app.services.assistant_import_pause import live_owner
+    if not actor or not actor.get("id"):
+        return False
+    if await live_owner(db, actor, lock=True):
+        return True
+    if not hasattr(db, "get"):
+        return False
+    user = await db.get(User, int(actor["id"]))
+    return bool(user and user.is_active and user.is_super_admin)
+
+
 # ── 1. start ─────────────────────────────────────────────────────────────────
 
 def choose_field(found: list[dict]) -> str | None:
+    from app.services.assistant_field_anomalies import SAMPLE_KEYS
     counts: dict[str, int] = {}
     for item in found:
-        if targets.supported(item["field"]):
+        if item["field"] in SAMPLE_KEYS and targets.supported(item["field"]):
             counts[item["field"]] = counts.get(item["field"], 0) + 1
     return max(sorted(counts), key=lambda f: counts[f]) if counts else None
 
 
-async def start(service, thread_id: str, ctx: dict, found: list[dict]) -> dict | None:
-    """Record and queue a code repair for a review-wide bug report."""
+async def start(service, thread_id: str, ctx: dict, found: list[dict], *, report: str = "") -> dict | None:
+    """Record and queue a repair on the lowest applicable rung for a bug report."""
     from app.config import settings
     if not settings.assistant_code_repair_enabled:
         return None
     field = choose_field(found)
+    decision = ladder.classify(report or "", field_hint=field)
+    if decision.rung == "escalate":
+        return await start_escalation(service, thread_id, ctx, report or "", decision, found)
     if not field:
+        field = decision.field
+    if not field or not targets.supported(field):
         return None
     rows = [{"id": i["id"], "name": i["name"], "url": i.get("url"), "value": i["value"],
              "reason": i["reason"]} for i in found if i["field"] == field and i.get("url")][:40]
-    if not rows:
+    if not rows and decision.rung == "code_repair" and targets.domain_of(field) == "extractor":
         return None
     async with service.AsyncSessionLocal() as db:
         existing = (await db.execute(select(AssistantCodeRepair).where(
@@ -125,33 +173,95 @@ async def start(service, thread_id: str, ctx: dict, found: list[dict]) -> dict |
             AssistantCodeRepair.status.in_(ACTIVE | RELEASING),
         ).order_by(AssistantCodeRepair.created_at.desc()).limit(1))).scalar_one_or_none()
         if existing:
-            return {"id": existing.id, "field": field, "reused": True}
+            return {"id": existing.id, "field": field, "rung": decision.rung, "reused": True}
+        max_concurrent = int(getattr(settings, "assistant_code_repair_max_concurrent", 3))
+        active_total = await db.scalar(select(func.count()).select_from(AssistantCodeRepair).where(
+            AssistantCodeRepair.status.in_(ACTIVE | RELEASING)
+        )) or 0
+        if active_total >= max_concurrent:
+            return {
+                "id": "", "field": field, "rung": decision.rung, "reused": False,
+                "blocked": f"Repair concurrency cap reached ({active_total}/{max_concurrent} active repairs). Wait for one to finish.",
+            }
         from app.models.scrape_assistant import ScrapeAssistantThread
         thread = await db.get(ScrapeAssistantThread, thread_id)
         repair = AssistantCodeRepair(
             id=uuid.uuid4().hex, university_id=ctx["university_id"], job_id=ctx["job"]["id"],
             thread_id=thread_id, actor_id=thread.actor_id if thread else 0, field=field,
-            status="queued", phase="Queued: diagnosing the extractor from stored pages",
-            request={"rows": rows},
+            status="queued", phase=f"Queued ({ladder.RUNG_LABELS[decision.rung]})",
+            request={"rows": rows, "report": report, "rung": decision.rung, "rungReason": decision.reason},
         )
         db.add(repair)
         await db.commit()
     from app.tasks.code_repair_tasks import run_code_repair
     run_code_repair.apply_async(args=[repair.id], countdown=1)
-    return {"id": repair.id, "field": field, "reused": False}
+    return {"id": repair.id, "field": field, "rung": decision.rung, "reused": False}
+
+
+async def start_escalation(
+    service,
+    thread_id: str,
+    ctx: dict,
+    report: str,
+    decision: ladder.LadderDecision,
+    evidence: list[dict] | None = None,
+) -> dict:
+    """Record a Rung-4 escalation with a complete developer brief and audit record."""
+    from app.models.audit import CourseAuditLog
+    from app.models.scrape_assistant import ScrapeAssistantThread
+
+    brief = ladder.build_developer_brief(
+        report=report, decision=decision,
+        university_name=ctx.get("name") or "", job_id=(ctx.get("job") or {}).get("id", ""),
+        evidence=evidence,
+    )
+    repair_id = uuid.uuid4().hex
+    async with service.AsyncSessionLocal() as db:
+        thread = await db.get(ScrapeAssistantThread, thread_id)
+        actor_id = thread.actor_id if thread else 0
+        repair = AssistantCodeRepair(
+            id=repair_id,
+            university_id=ctx["university_id"],
+            job_id=(ctx.get("job") or {}).get("id", ""),
+            thread_id=thread_id,
+            actor_id=actor_id,
+            field=decision.field,
+            status="escalated",
+            phase="Escalated to developer (outside scraper/assistant scope)",
+            request={"report": report, "rung": "escalate", "rungReason": decision.reason, "rows": []},
+            diagnosis={"ladder": decision.to_dict(), "developerBrief": brief},
+            created_at=now(),
+            updated_at=now(),
+        )
+        db.add(repair)
+        db.add(CourseAuditLog(
+            field_key="assistant_code_repair",
+            action="assistant_repair_escalated",
+            new_value=json.dumps({"repairId": repair_id, "category": decision.escalation_category}),
+            reason=decision.reason[:500],
+            actor=str(actor_id),
+        ))
+        await db.commit()
+    return {"id": repair_id, "field": decision.field, "rung": "escalate", "brief": brief}
 
 
 def chat_note(ref: dict | None) -> str:
     if not ref:
         return ""
+    if ref.get("blocked"):
+        return "\n\n" + str(ref["blocked"])
+    if ref.get("rung") == "escalate" and ref.get("brief"):
+        return "\n\n" + ref["brief"]["markdown"]
     label = LABELS.get(ref["field"], ref["field"])
+    rung_label = ladder.RUNG_LABELS.get(ref.get("rung") or "code_repair", "Code repair")
     if ref.get("reused"):
-        return (f"\n\nA {label} extractor repair is already being prepared for this university; "
+        return (f"\n\nA {label} repair ({rung_label}) is already being prepared for this university; "
                 "its progress is shown below.")
-    return (f"\n\nI'm also diagnosing the {label} extractor from the stored source pages, so the same "
-            "bug stops recurring on future scrapes. A drafted fix is tested in an isolated sandbox "
-            "against this university's retained pages and the extractor's regression suites. "
-            "Only a passing fix can be released, and only after the owner confirms it.")
+    return (f"\n\nSelected **{rung_label}**. I'm diagnosing the {label} root cause from stored source "
+            "pages, writing a failing regression test, and validating any fix in an isolated sandbox "
+            "against regression suites and cross-university snapshots. Config YAML fixes auto-apply "
+            "with one-click rollback when all gates pass; Python code fixes require one admin/owner "
+            "approval click before backend-only release.")
 
 
 # ── 2. run ───────────────────────────────────────────────────────────────────
@@ -285,7 +395,9 @@ def run_suites(box, suites: list[str], label: str) -> dict:
 
 
 def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
-             base_tests: dict, new_tests: dict) -> dict:
+             base_tests: dict, new_tests: dict,
+             *, cross_university: dict | None = None,
+             generated_test: dict | None = None) -> dict:
     """Decide whether a draft passes. Pure: unit-tested without a sandbox."""
     before = {p["key"]: p for p in baseline["pages"]}
     after = {p["key"]: p for p in patched["pages"]}
@@ -332,6 +444,10 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         reasons.append(f"{len(new_failures)} regression test(s) newly fail: " + ", ".join(new_failures[:5]))
     if new_tests["total"] < base_tests["total"]:
         reasons.append("Fewer regression tests ran after the change")
+    if generated_test is not None and not generated_test.get("passed"):
+        reasons.append(generated_test.get("reason") or "Generated regression test did not fail before and pass after the fix")
+    if cross_university is not None and not cross_university.get("passed"):
+        reasons.extend((cross_university.get("regressions") or ["Cross-university replay gate failed"])[:5])
     return {
         "passed": not reasons,
         "reasons": reasons[:20],
@@ -341,17 +457,96 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         "controls": sum(1 for p in pages if p["role"] == "control"),
         "tests": {"suites": new_tests.get("suites", []), "total": new_tests["total"],
                   "newFailures": new_failures, "preexistingFailures": base_tests["failed"]},
+        **({"generatedTest": generated_test} if generated_test is not None else {}),
+        **({"crossUniversity": cross_university} if cross_university is not None else {}),
+    }
+
+
+def _verify_generated_test(base_box, patched_box, code: str) -> dict:
+    """Confirm a generated regression test FAILS on baseline and PASSES on patched."""
+    if not code or not code.strip():
+        return {"present": False, "passed": True, "reason": "No standalone generated test provided"}
+    try:
+        rel_path = sandbox_mod.write_generated_test(base_box.root, code)
+        sandbox_mod.write_generated_test(patched_box.root, code)
+    except sandbox_mod.EditRejected as exc:
+        return {"present": True, "passed": False, "reason": str(exc)}
+    base_res = run_suites(base_box, [rel_path], "gen_base")
+    patch_res = run_suites(patched_box, [rel_path], "gen_patch")
+    failed_before = base_res["parsed"] and len(base_res["failed"]) > 0
+    passed_after = patch_res["parsed"] and patch_res["total"] > 0 and not patch_res["failed"]
+    ok = failed_before and passed_after
+    reason = ""
+    if not failed_before:
+        reason = "Generated regression test did not fail on the unpatched code"
+    elif not passed_after:
+        reason = "Generated regression test failed after applying the patch"
+    return {
+        "present": True,
+        "passed": ok,
+        "failedBefore": failed_before,
+        "passedAfter": passed_after,
+        "total": patch_res["total"],
+        "reason": reason,
+    }
+
+
+def _build_plain_english_summary(
+    *,
+    rung: str,
+    draft_result: dict | None,
+    files: dict,
+    outcome: dict | None,
+    cost_state: dict,
+    elapsed_seconds: float,
+) -> dict:
+    tests = (outcome or {}).get("tests") or {}
+    cross = (outcome or {}).get("crossUniversity") or {}
+    rows = (outcome or {}).get("rows") or []
+    return {
+        "rung": rung,
+        "rungLabel": ladder.RUNG_LABELS.get(rung, rung),
+        "cause": (draft_result or {}).get("diagnosis") or "",
+        "explanation": (draft_result or {}).get("explanation") or "",
+        "filesChanged": sorted(files.keys()),
+        "tests": {
+            "total": tests.get("total", 0),
+            "suites": len(tests.get("suites") or []),
+            "newFailures": len(tests.get("newFailures") or []),
+            "generatedTestPassed": bool(((outcome or {}).get("generatedTest") or {}).get("passed")),
+        },
+        "beforeAfter": [
+            {"course": r["name"], "before": r["currentExtractor"], "after": r["draftedExtractor"], "status": r["status"]}
+            for r in rows[:8]
+        ],
+        "crossUniversity": {
+            "universitiesChecked": cross.get("universitiesChecked", 0),
+            "pagesReplayed": cross.get("pagesReplayed", 0),
+            "droppedEligible": cross.get("droppedEligible", 0),
+            "newWrongValues": cross.get("newWrongValues", 0),
+            "passed": cross.get("passed", True),
+        },
+        "risk": (draft_result or {}).get("risk") or ("low" if rung == "config_repair" else "medium"),
+        "riskReason": (draft_result or {}).get("risk_reason") or "",
+        "cost": {"tokens": cost_state.get("tokens", 0), "usd": cost_state.get("usd", 0.0),
+                 "elapsedSeconds": round(elapsed_seconds, 2)},
     }
 
 
 async def run(repair_id: str) -> None:
     from app.database import AsyncSessionLocal
     from app.models import University
+    from app.models.audit import CourseAuditLog
+    started_at = time.monotonic()
+    cost_state = {"tokens": 0, "usd": 0.0}
     async with AsyncSessionLocal() as db:
         repair = (await db.execute(select(AssistantCodeRepair).where(
             AssistantCodeRepair.id == repair_id).with_for_update(skip_locked=True))).scalar_one_or_none()
         if not repair or repair.status != "queued":
             return
+        req = repair.request or {}
+        rung = req.get("rung") or "code_repair"
+        report_text = str(req.get("report") or "")
         await _update(db, repair, status="diagnosing", phase="Loading stored source pages")
         university = await db.get(University, repair.university_id)
         work = Path(tempfile.mkdtemp(prefix="code-repair-inputs-"))
@@ -365,7 +560,11 @@ async def run(repair_id: str) -> None:
                 return
             scrape_url = university.scrape_url or university.website or ""
             yaml_path = targets.university_yaml(university.id, scrape_url)
-            allowed = targets.editable_files(repair.field, yaml_path)
+            allowed = targets.editable_files(repair.field, yaml_path, rung=rung)
+            if not allowed:
+                await _update(db, repair, status="failed", phase="No editable target",
+                              error=f"No editable {'YAML recipe' if rung == 'config_repair' else 'source file'} found for this university.")
+                return
             spec = {"university": {"id": university.id, "name": university.name, "scrape_url": scrape_url,
                                    "scrape_config": university.scrape_config},
                     "pages": [{k: p[k] for k in ("key", "url", "html_path")} for p in pages],
@@ -389,6 +588,8 @@ async def run(repair_id: str) -> None:
                         reproduced.append({**page, "baseline": value, "reason": reason,
                                            "html": Path(page["html_path"]).read_text(encoding="utf-8")})
             diagnosis = {
+                "rung": rung,
+                "rungLabel": ladder.RUNG_LABELS.get(rung, rung),
                 "affectedPages": sum(p["role"] == "affected" for p in pages),
                 "controlPages": sum(p["role"] == "control" for p in pages),
                 "reproduced": len(reproduced),
@@ -405,6 +606,20 @@ async def run(repair_id: str) -> None:
                 await reextract(repair.id, allow_current=True)
                 return
 
+            # Collect cross-university snapshots for Rung-3 code repairs (mandatory gate).
+            cross_entries = []
+            cross_baseline = None
+            if rung == "code_repair":
+                await _update(db, repair, diagnosis=diagnosis, base_revision=base_revision,
+                              phase="Collecting cross-university snapshots for the replay gate")
+                cross_entries = await cross_replay.collect_cross_university_pages(
+                    db, exclude_university_id=university.id, inputs=work,
+                )
+                cross_baseline = await asyncio.to_thread(
+                    cross_replay.run_cross_replay, base_box, cross_entries,
+                    targets.REPLAY_FIELDS, work / "cross_baseline.json",
+                )
+
             suites = targets.regression_suites(repair.field, allowed, _slug(university))
             await _update(db, repair, diagnosis=diagnosis, base_revision=base_revision,
                           phase=f"Running {len(suites)} regression suites on the current code")
@@ -418,9 +633,15 @@ async def run(repair_id: str) -> None:
             feedback, outcome, draft_result, files = None, None, None, {}
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 await _update(db, repair, status="drafting", phase=f"Drafting a fix (attempt {attempt})")
-                from app.services.code_repair.drafting import draft
-                draft_result = await draft(repair.thread_id, repair.field, reproduced, base_box.root,
-                                           allowed, feedback)
+                from app.services.code_repair.drafting import RepairBudgetExceeded, draft
+                try:
+                    draft_result = await draft(
+                        repair.thread_id, repair.field, reproduced, base_box.root,
+                        allowed, feedback, report=report_text, rung=rung, cost_state=cost_state,
+                    )
+                except RepairBudgetExceeded as exc:
+                    outcome = {"passed": False, "reasons": [str(exc)]}
+                    break
                 if not draft_result["edits"]:
                     feedback = None
                     outcome = {"passed": False, "reasons": [
@@ -441,21 +662,69 @@ async def run(repair_id: str) -> None:
                 patched = await asyncio.to_thread(_replay, box, spec_path, work / f"patched{attempt}.json")
                 new_tests = await asyncio.to_thread(run_suites, box, suites, f"patched{attempt}")
                 new_tests["suites"] = suites
-                outcome = evaluate(repair.field, pages, baseline, patched, base_tests, new_tests)
+
+                gen_result = None
+                if draft_result.get("regression_test"):
+                    gen_base_box = await asyncio.to_thread(sandbox_mod.create)
+                    boxes.append(gen_base_box)
+                    gen_result = await asyncio.to_thread(
+                        _verify_generated_test, gen_base_box, box, draft_result["regression_test"],
+                    )
+
+                cross_eval = None
+                if rung == "code_repair":
+                    cross_patched = await asyncio.to_thread(
+                        cross_replay.run_cross_replay, box, cross_entries,
+                        targets.REPLAY_FIELDS, work / f"cross_patched{attempt}.json",
+                    )
+                    cross_eval = cross_replay.evaluate_cross_replay(
+                        repair.field, cross_baseline, cross_patched, required=True,
+                    )
+
+                outcome = evaluate(
+                    repair.field, pages, baseline, patched, base_tests, new_tests,
+                    cross_university=cross_eval, generated_test=gen_result,
+                )
                 outcome["attempt"] = attempt
                 outcome["isolation"] = patched.get("isolation")
                 if outcome["passed"]:
                     break
                 feedback = "\n".join(outcome["reasons"])
 
-            diagnosis["model"] = {k: draft_result.get(k) for k in ("diagnosis", "explanation")} if draft_result else None
+            elapsed = time.monotonic() - started_at
+            diagnosis["model"] = {k: draft_result.get(k) for k in ("diagnosis", "explanation", "risk", "risk_reason")} if draft_result else None
+            diagnosis["cost"] = {**cost_state, "elapsedSeconds": round(elapsed, 2)}
+            diagnosis["summary"] = _build_plain_english_summary(
+                rung=rung, draft_result=draft_result, files=files, outcome=outcome,
+                cost_state=cost_state, elapsed_seconds=elapsed,
+            )
             values = {"diagnosis": diagnosis, "validation": outcome}
             if files:
                 values.update(edits=draft_result["edits"], patch=sandbox_mod.unified_patch(files),
                               patch_sha256=sandbox_mod.edits_digest(draft_result["edits"], files))
-            if outcome and outcome.get("passed"):
+
+            # Rung-2 config repairs auto-apply after passing validation, with one-click rollback.
+            if outcome and outcome.get("passed") and rung == "config_repair" and yaml_path and files:
+                base_yaml_sha = hashlib.sha256(files[yaml_path][0].encode("utf-8")).hexdigest()
+                version = config_versions.apply_config_edits(yaml_path, draft_result["edits"], base_yaml_sha)
+                db.add(CourseAuditLog(
+                    field_key="assistant_config_repair",
+                    action="config_repair_auto_applied",
+                    old_value=version["beforeSha256"],
+                    new_value=json.dumps({"repairId": repair.id, "versionId": version["versionId"],
+                                          "yamlPath": yaml_path, "afterSha256": version["afterSha256"]}),
+                    reason=f"Auto-applied validated YAML config repair {repair.id} ({version['versionId']})",
+                    actor=str(repair.actor_id),
+                ))
+                await _update(
+                    db, repair, status="config_applied", error=None, release=version,
+                    phase=f"Config repair auto-applied ({version['versionId']}); one-click rollback available",
+                    **values,
+                )
+            elif outcome and outcome.get("passed"):
                 await _update(db, repair, status="passed", error=None,
-                              phase="Fix passed sandbox validation; waiting for the owner to release it", **values)
+                              phase="Fix passed sandbox & cross-university replay; awaiting admin/owner release approval",
+                              **values)
             else:
                 await _update(db, repair, status="failed",
                               phase="No fix passed validation; nothing was changed",
@@ -486,11 +755,11 @@ class ReleaseRefused(ValueError):
 
 
 async def approve_release(db, repair_id: str, actor: dict, expected_sha: str) -> AssistantCodeRepair:
-    """Owner confirmation for one production release of one passed fix."""
+    """Admin/owner confirmation for one production release of one passed fix."""
     from app.config import settings
-    from app.services.assistant_import_pause import live_owner
-    if not await live_owner(db, actor, lock=True):
-        raise PermissionError("Only the portal owner can release scraper code changes.")
+    from app.models.audit import CourseAuditLog
+    if not await _is_release_admin(db, actor):
+        raise PermissionError("Only a portal admin or owner can release scraper code changes.")
     repair = (await db.execute(select(AssistantCodeRepair).where(
         AssistantCodeRepair.id == repair_id).with_for_update())).scalar_one_or_none()
     if not repair:
@@ -510,8 +779,17 @@ async def approve_release(db, repair_id: str, actor: dict, expected_sha: str) ->
         raise ReleaseRefused("Another scraper fix is already waiting for release. Try again after it finishes.")
     repair.approved_by, repair.approved_at = int(actor["id"]), now()
     repair.release_token = release_token(repair, settings.session_secret)
-    repair.status, repair.phase = "release_approved", "Owner approved; waiting for the guarded release"
+    repair.status, repair.phase = "release_approved", "Admin approved; waiting for the guarded backend-only release"
     repair.updated_at = now()
+    if hasattr(db, "add"):
+        db.add(CourseAuditLog(
+            field_key="assistant_code_repair",
+            action="code_repair_release_approved",
+            old_value=repair.base_revision,
+            new_value=json.dumps({"repairId": repair.id, "patchSha256": repair.patch_sha256}),
+            reason=f"Approved scraper code repair {repair.id} for guarded backend-only release",
+            actor=str(actor["id"]),
+        ))
     from sqlalchemy.exc import IntegrityError
     try:
         await db.commit()
@@ -519,6 +797,60 @@ async def approve_release(db, repair_id: str, actor: dict, expected_sha: str) ->
         await db.rollback()
         raise ReleaseRefused("Another scraper fix is already waiting for release.") from exc
     return repair
+
+
+async def rollback_repair(db, repair_id: str, actor: dict) -> AssistantCodeRepair:
+    """One-click rollback for an auto-applied config repair or a released code repair."""
+    from app.models.audit import CourseAuditLog
+    if not await _is_release_admin(db, actor):
+        raise PermissionError("Only a portal admin or owner can roll back scraper repairs.")
+    repair = (await db.execute(select(AssistantCodeRepair).where(
+        AssistantCodeRepair.id == repair_id).with_for_update())).scalar_one_or_none()
+    if not repair:
+        raise LookupError("Code repair not found.")
+    release = dict(repair.release or {})
+    if repair.status == "config_applied":
+        try:
+            rb = config_versions.rollback_config_version(release)
+        except config_versions.ConfigRollbackError as exc:
+            raise ReleaseRefused(str(exc)) from exc
+        release.update(rb)
+        repair.release = release
+        repair.status = "rolled_back"
+        repair.phase = f"Config repair rolled back ({rb['rollbackId']})"
+        repair.updated_at = now()
+        db.add(CourseAuditLog(
+            field_key="assistant_config_repair",
+            action="config_repair_rolled_back",
+            old_value=release.get("afterSha256"),
+            new_value=json.dumps({"repairId": repair.id, "rollbackId": rb["rollbackId"],
+                                  "restoredSha256": rb["restoredSha256"]}),
+            reason=f"Rolled back config repair {repair.id} ({rb['rollbackId']})",
+            actor=str(actor["id"]),
+        ))
+        await db.commit()
+        return repair
+    if repair.status in {"released", "completed"} and repair.release_revision:
+        rb_id = f"rb-{uuid.uuid4().hex[:12]}"
+        release["rollbackId"] = rb_id
+        release["rollbackRequestedBy"] = int(actor["id"])
+        release["rollbackRequestedAt"] = now().isoformat()
+        release["rollbackTargetRevision"] = repair.base_revision
+        repair.release = release
+        repair.status = "rollback_requested"
+        repair.phase = f"Rollback requested ({rb_id}) to {str(repair.base_revision or '')[:12]}"
+        repair.updated_at = now()
+        db.add(CourseAuditLog(
+            field_key="assistant_code_repair",
+            action="code_repair_rollback_requested",
+            old_value=repair.release_revision,
+            new_value=json.dumps({"repairId": repair.id, "rollbackId": rb_id, "target": repair.base_revision}),
+            reason=f"Requested rollback of code repair {repair.id} ({rb_id})",
+            actor=str(actor["id"]),
+        ))
+        await db.commit()
+        return repair
+    raise ReleaseRefused("This repair cannot be rolled back in its current state.")
 
 
 # ── 4. re-extraction after release ──────────────────────────────────────────
@@ -570,8 +902,8 @@ async def reextract(repair_id: str, *, allow_current: bool = False) -> None:
                 record = (await db.execute(select(ScrapedCourse).where(
                     ScrapedCourse.id == item["rowId"],
                     ScrapedCourse.university_id == university_id).with_for_update())).scalar_one_or_none()
-                if not record or record.status not in service.REVIEW_STATUSES:
-                    outcome["detail"] = "No longer pending; left unchanged"
+                if not record or record.status not in (set(service.REVIEW_STATUSES) | {"needs_confirmation"}):
+                    outcome["detail"] = "No longer pending or held; left unchanged"
                     await db.rollback()
                     continue
                 old = getattr(record, field)
@@ -608,6 +940,12 @@ async def reextract(repair_id: str, *, allow_current: bool = False) -> None:
                     await db.rollback()
                     continue
                 setattr(record, field, new)
+                # Guardrail: mandatory full-time/on-campus/international eligibility + hold rule always applies.
+                try:
+                    from app.services.scraper.application_policy import apply_policy
+                    apply_policy(record)
+                except Exception:  # pragma: no cover
+                    pass
                 db.add(CourseAuditLog(
                     scraped_course_id=record.id, field_key=field, action="assistant_code_repair_reextract",
                     old_value=json.dumps(old, default=str), new_value=json.dumps(new, default=str),

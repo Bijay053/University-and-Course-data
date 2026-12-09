@@ -151,3 +151,30 @@ def _sync_canonical_course_url(
     from app.services.scraper.approval_guidance import public_approval_guidance
     if target.last_qualification_approval and public_approval_guidance(target) is None:
         target.last_qualification_approval = None
+    # Shared ORM boundary covers normal scraping, re-extraction, targeted Fix,
+    # assistant field edits, snapshot restores and split children. No repair
+    # caller can turn missing proof into an ordinary review/ready row.
+    from app.services.scraper.application_policy import REVIEW, HOLD, EXCLUDED, apply_policy
+    if target.status in REVIEW | {None, HOLD, EXCLUDED}:
+        previous = (target.extraction_method or {}).get("application_eligibility")
+        old_status = target.status
+        decision = apply_policy(target)
+        if previous != decision or old_status != target.status:
+            target._application_policy_audit = (old_status, target.status, decision)
+
+
+@event.listens_for(ScrapedCourse, "after_insert")
+@event.listens_for(ScrapedCourse, "after_update")
+def _audit_application_policy(_mapper, connection, target):
+    import json
+    change = getattr(target, "_application_policy_audit", None)
+    if change is None:
+        return
+    from app.models.audit import CourseAuditLog
+    old_status, new_status, decision = change
+    connection.execute(CourseAuditLog.__table__.insert().values(
+        scraped_course_id=target.id, field_key="status", action="application_eligibility",
+        old_value=old_status, new_value=new_status, reason=json.dumps(decision, default=str),
+        actor="application_policy",
+    ))
+    del target._application_policy_audit

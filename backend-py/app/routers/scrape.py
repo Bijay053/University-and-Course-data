@@ -44,6 +44,8 @@ router.include_router(course_reports_router)
 router.include_router(selected_approval_router)
 from app.routers.staged_campus_preparation import router as campus_preparation_router
 router.include_router(campus_preparation_router)
+from app.routers.application_review import router as application_review_router
+router.include_router(application_review_router)
 
 log = logging.getLogger(__name__)
 
@@ -329,6 +331,10 @@ def _staged_row_to_dict(r) -> dict:
         d["eligibilityStatus"] = r.eligibility_status
         d["autoPublishStatus"] = r.auto_publish_status
         d["eligibilityReason"] = r.eligibility_reason
+    if r.status in {"needs_confirmation", "excluded"}:
+        d["eligibilityStatus"] = d["eligibility_status"] = r.eligibility_status
+        d["eligibilityReason"] = d["eligibility_reason"] = r.eligibility_reason
+        d["autoPublishStatus"] = "hold"
         d["eligibility_reason"] = r.eligibility_reason
     # Normalise degree_level: the extractor writes "Bachelor's"/"Master's"
     # but the edit modal's Select only has "Bachelor"/"Master" as options,
@@ -1457,6 +1463,8 @@ async def history_list(
         runs.append({
             "runtimeJobId": r.runtime_job_id,
             "jobId": r.runtime_job_id,
+            "jobType": r.job_type,
+            "updatedExistingCount": (r.imported or 0) if r.job_type == "bulk_fix" else None,
             "universityId": r.university_id,
             "universityName": r.university_name,
             "url": r.url,
@@ -3039,14 +3047,12 @@ async def re_extract_staged(
             results.append({
                 "id": sc_id, "ok": True,
                 "outcome": (
-                    ("rejected_domestic_only" if domestic_only_found else "retained_online_only_review")
+                    ("excluded" if row.status == "excluded" else "held_needs_confirmation")
                     if quarantined or (row.course_id is None and row.status == "pending")
                     else "protected_published_course"
                 ),
                 "reason": (
-                    ("Explicit domestic-only row excluded from international review"
-                     if domestic_only_found else
-                     "Online-only row retained pending eligibility review; stale fee and campus cleared")
+                    "Restricted option moved out of normal review; stored values and evidence preserved"
                     if quarantined or (row.course_id is None and row.status == "pending") else
                     "Published/approved course unchanged; manual reconciliation required"
                 ),
@@ -3347,7 +3353,7 @@ async def re_extract_staged(
             row = (await db.execute(select(ScrapedCourse).where(
                 ScrapedCourse.id == sc_id,
                 ScrapedCourse.university_id == body.university_id,
-                ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+                ScrapedCourse.status.in_(("pending", "review", "review_ready", "needs_confirmation")),
             ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
             if row is None:
                 await db.commit()
@@ -3488,6 +3494,9 @@ async def re_extract_staged(
         try:
             # Commit each course independently. A slow later course cannot keep
             # earlier successful repairs in one long-lived transaction.
+            from app.services.scraper.application_persistence import verify_row
+            provider = await db.get(University, body.university_id)
+            await verify_row(db, row, provider.scrape_url, actor="system:reextract")
             await db.commit()
         except Exception as exc:  # noqa: BLE001
             await db.rollback()
@@ -3624,13 +3633,80 @@ def _bulk_fix_job_dict(job: ScrapeRuntimeJob) -> dict:
 
     summary = dict(job.approval_summary or {})
     counts = summary.get("counts") or {}
+    results = summary.get("results") or []
+    results_already_resolved = sum(r.get("outcome") == "already_resolved" for r in results)
+    results_skipped = sum(r.get("outcome") == "skipped" for r in results)
+    results_source_unchecked = sum(r.get("outcome") == "source_unchecked" for r in results)
+    already_resolved = (
+        int(counts["alreadyResolved"])
+        if counts.get("alreadyResolved") is not None
+        else results_already_resolved
+    )
+    skipped = (
+        int(counts["skipped"])
+        if counts.get("skipped") is not None
+        else results_skipped
+    )
+    # Courses whose official page was not read in time: unchecked and
+    # unchanged, never counted as failed repairs or plain noProgress.
+    source_unchecked = (
+        int(counts["sourceUnchecked"])
+        if counts.get("sourceUnchecked") is not None
+        else results_source_unchecked
+    )
+    # Persisted counts.noProgress / job.skipped aggregate every non-completed,
+    # non-failed outcome (including source_unchecked, already_resolved, and
+    # skipped) so DB columns keep imported + skipped + errors == current.
+    # The API splits sourceUnchecked, alreadyResolved, and skipped into their
+    # own fields, so noProgress reports only checked-but-unchanged items in
+    # both smart and standard modes.
+    if counts.get("noProgress") is not None:
+        no_progress = max(
+            0,
+            int(counts["noProgress"]) - source_unchecked - already_resolved - skipped,
+        )
+    elif results:
+        no_progress = sum(r.get("outcome") == "no_progress" for r in results)
+    else:
+        no_progress = max(
+            0,
+            int(job.skipped or 0) - source_unchecked - already_resolved - skipped,
+        )
+    smart = bool((job.request_payload or {}).get("smart"))
+    processed = int(job.current or 0)
+    if not smart:
+        attempted = processed
+        not_attempted = 0
+    elif len(results) >= processed:
+        attempted = sum(bool(r.get("attempted")) for r in results)
+        not_attempted = sum(not r.get("attempted") for r in results)
+    elif counts.get("attempted") is not None and counts.get("notAttempted") is not None:
+        attempted = max(0, int(counts["attempted"]))
+        not_attempted = max(0, int(counts["notAttempted"]))
+    elif counts.get("notAttempted") is not None:
+        not_attempted = min(processed, max(0, int(counts["notAttempted"])))
+        attempted = max(0, processed - not_attempted)
+    elif counts.get("attempted") is not None:
+        attempted = min(processed, max(0, int(counts["attempted"])))
+        not_attempted = max(0, processed - attempted)
+    else:
+        results_extra_not_attempted = sum(
+            not r.get("attempted")
+            and r.get("outcome") not in {"already_resolved", "skipped"}
+            for r in results
+        )
+        not_attempted = min(
+            processed,
+            max(0, already_resolved + skipped + results_extra_not_attempted),
+        )
+        attempted = max(0, processed - not_attempted)
     return {
         "fieldChanges": field_change_counts(
-            summary.get("results") or [],
+            results,
             _targeted_reextract_fields((job.request_payload or {}).get("targetFields") or []),
         ),
         "jobId": job.runtime_job_id,
-        "smart": bool((job.request_payload or {}).get("smart")),
+        "smart": smart,
         "sourceJobId": (job.request_payload or {}).get("sourceJobId"),
         "targetFields": (job.request_payload or {}).get("targetFields") or [],
         "forceFields": (job.request_payload or {}).get("forceFields") or [],
@@ -3640,25 +3716,15 @@ def _bulk_fix_job_dict(job: ScrapeRuntimeJob) -> dict:
         "queued": counts.get("queued", max(0, job.total_found - job.current)),
         "running": counts.get("running", 0),
         "completed": counts.get("completed", job.imported),
-        "noProgress": sum(
-            r.get("outcome") == "no_progress" for r in summary.get("results") or []
-        ) if (job.request_payload or {}).get("smart") else counts.get("noProgress", job.skipped),
-        "alreadyResolved": sum(
-            r.get("outcome") == "already_resolved" for r in summary.get("results") or []
-        ),
-        "skipped": sum(r.get("outcome") == "skipped" for r in summary.get("results") or []),
+        "noProgress": no_progress,
+        "alreadyResolved": already_resolved,
+        "skipped": skipped,
         "failed": counts.get("failed", job.errors),
-        # Courses whose official page was not read in time: unchecked and
-        # unchanged, never counted as failed repairs.
-        "sourceUnchecked": sum(
-            r.get("outcome") == "source_unchecked" for r in summary.get("results") or []
-        ),
+        "sourceUnchecked": source_unchecked,
         "processed": job.current,
-        "attempted": sum(bool(r.get("attempted")) for r in summary.get("results") or [])
-        if (job.request_payload or {}).get("smart") else job.current,
-        "notAttempted": sum(not r.get("attempted") for r in summary.get("results") or [])
-        if (job.request_payload or {}).get("smart") else 0,
-        "results": summary.get("results") or [],
+        "attempted": attempted,
+        "notAttempted": not_attempted,
+        "results": results,
         "errorMessage": job.error_message,
         "createdAt": job.created_at.isoformat() if job.created_at else None,
         "completedAt": job.completed_at.isoformat() if job.completed_at else None,
@@ -3793,12 +3859,19 @@ async def start_bulk_fix_job(
             "maxPasses": 2,
         },
         approval_summary={
+            "sourceJobId": body.source_job_id,
+            "targetFields": list(body.target_fields),
+            "forceFields": list(body.force_fields),
+            "smart": body.smart,
             "counts": {
                 "queued": len(found_ids),
                 "running": 0,
                 "completed": 0,
                 "noProgress": 0,
                 "failed": 0,
+                "sourceUnchecked": 0,
+                "alreadyResolved": 0,
+                "skipped": 0,
             },
             "results": [],
         },

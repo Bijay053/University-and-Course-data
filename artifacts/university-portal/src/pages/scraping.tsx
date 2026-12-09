@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState, useRef, useCallback, useMemo } from "react";
+import type { UniversityCourseCounts } from "@workspace/api-client-react";
 import { PublishedFeeVariants, feeVariantAuthority, type FeeVariantCarrier } from "@/components/published-fee-variants";
 import { shouldLoadForBackgroundJob } from "@/utils/scraping-poll-guard";
 import { mergeReextractFieldResults } from "@/utils/reextract-field-aggregation";
@@ -51,6 +52,7 @@ import {
 import { DurationReviewNotice, type DurationReviewStatus } from "@/components/duration-review-status";
 import { TargetedRetryAllFilteredNotice, type TargetedRetryDiagnostic } from "@/components/targeted-retry-diagnostic";
 import { DatedCatalogueReview } from "@/components/dated-catalogue-review";
+import { ApplicationConfirmation } from "@/components/application-confirmation";
 import { QualificationRefresh } from "@/components/qualification-refresh";
 import { ApprovedQualificationCohorts } from "@/components/approved-qualification-cohorts";
 import { DEGREE_LEVELS, FEE_TERM_OPTIONS, STUDY_LOADS, STUDY_MODES } from "@/lib/course-constants";
@@ -1493,6 +1495,8 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     }>;
     durationMs: number | null;
     stagedCount: number;
+    jobType?: string;
+    updatedExistingCount?: number | null;
     approvedCount: number;
     rejectedCount: number;
     requeueCount: number;
@@ -1994,19 +1998,25 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
 
   useEffect(() => { fetchJobs(); }, []);
 
-  useEffect(() => {
+  const refreshUniversityCoverage = useCallback(async (signal?: AbortSignal) => {
     if (!uniData?.data) return;
-    Promise.all(
-      uniData.data.map(async (u) => {
-        const res = await fetch(`/api/courses?universityId=${u.id}&limit=1`);
-        if (!res.ok) {
-          return { id: u.id, name: u.name, country: u.country, city: u.city, courseCount: 0 };
-        }
-        const d = await readResponseJson<{ total?: number }>(res);
-        return { id: u.id, name: u.name, country: u.country, city: u.city, courseCount: d?.total ?? 0 };
-      })
-    ).then(setUniStats);
-  }, [uniData]);
+    const res = await fetch("/api/courses/counts-by-university", { signal });
+    if (!res.ok) throw new Error("University coverage could not be loaded.");
+    const data = await readResponseJson<UniversityCourseCounts>(res);
+    if (!data?.counts) throw new Error("University coverage response was incomplete.");
+    if (!signal?.aborted) setUniStats(uniData.data.map(u => ({
+      id: u.id, name: u.name, country: u.country, city: u.city,
+      courseCount: data.counts[String(u.id)] ?? 0,
+    })));
+  }, [uniData?.data]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshUniversityCoverage(controller.signal).catch(error => {
+      if (!controller.signal.aborted) toast({ title: "Coverage unavailable", description: String(error), variant: "destructive" });
+    });
+    return () => controller.abort();
+  }, [refreshUniversityCoverage]);
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -2875,12 +2885,9 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       setSelectedIds(new Set([...nextSelection].filter(id => stagedCoursesRef.current.some(course => course.id === id))));
       fetchJobs();
       if (uniData?.data) {
-        void Promise.all(uniData.data.map(async u => {
-          const res = await fetch(`/api/courses?universityId=${u.id}&limit=1`);
-          if (!res.ok) return { id: u.id, name: u.name, country: u.country, city: u.city, courseCount: 0 };
-          const d = await readResponseJson<{ total?: number }>(res);
-          return { id: u.id, name: u.name, country: u.country, city: u.city, courseCount: d?.total ?? 0 };
-        })).then(setUniStats).catch(() => {});
+        void refreshUniversityCoverage().catch(error => toast({
+          title: "Coverage unavailable", description: String(error), variant: "destructive",
+        }));
       }
       toast({
         title: `${approvedCourseCount} course${approvedCourseCount === 1 ? "" : "s"} approved`,
@@ -3805,6 +3812,8 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
         </Can>
       </div>
 
+      <ApplicationConfirmation selectedUni={selectedUni} onChanged={handleAssistantReviewChanged} />
+
       {/* ── Multi-Slot Scraper Panel ─────────────────────────────────────── */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
@@ -4308,7 +4317,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               <div className={`mb-3 rounded-lg border p-3 ${
                 ["queued", "running"].includes(bulkFixJob.status)
                   ? "border-blue-200 bg-blue-50"
-                  : bulkFixJob.failed > 0 || bulkFixJob.noProgress > 0
+                  : bulkFixJob.failed > 0 || bulkFixJob.noProgress > 0 || (bulkFixJob.sourceUnchecked ?? 0) > 0
                     ? "border-orange-200 bg-orange-50"
                     : "border-slate-200 bg-slate-50"
               }`}>
@@ -4316,7 +4325,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   <div className="flex items-center gap-2 text-sm font-medium">
                     {["queued", "running"].includes(bulkFixJob.status)
                       ? <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-                      : bulkFixJob.failed > 0 || bulkFixJob.noProgress > 0
+                      : bulkFixJob.failed > 0 || bulkFixJob.noProgress > 0 || (bulkFixJob.sourceUnchecked ?? 0) > 0
                         ? <AlertTriangle className="h-4 w-4 text-orange-600" />
                         : <Info className="h-4 w-4 text-slate-600" />}
                     {["queued", "running"].includes(bulkFixJob.status)
@@ -6053,7 +6062,11 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                       {/* Stats group */}
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600 flex-1 min-w-0">
                         <span>Found: <span className="font-semibold text-gray-800">{run.totalFound ?? 0}</span></span>
-                        <span>Staged: <span className="font-semibold text-gray-800">{run.stagedCount}</span></span>
+                        {run.jobType === "bulk_fix" ? (
+                          <span>Updated <span className="font-semibold text-gray-800">{run.updatedExistingCount ?? 0}</span> existing rows</span>
+                        ) : (
+                          <span>Staged: <span className="font-semibold text-gray-800">{run.stagedCount}</span></span>
+                        )}
                         <span>Approved: <span className="font-semibold text-green-700">{run.approvedCount}</span></span>
                         <span>Rejected: <span className="font-semibold text-red-700">{run.rejectedCount}</span></span>
                         {(run.errors ?? 0) > 0 && (
@@ -6072,6 +6085,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                           </span>
                         )}
                         <span
+                          data-testid="history-release-revision"
                           title={
                             run.releaseHistory?.length
                               ? run.releaseHistory
@@ -6079,7 +6093,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                                 .join("\n")
                               : "This job predates release tracking or the worker could not resolve release metadata."
                           }
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono ${
+                          className={`inline-flex min-w-0 max-w-full break-all items-center gap-1 px-1.5 py-0.5 rounded font-mono ${
                             mixedRelease
                               ? "bg-orange-100 text-orange-800"
                               : run.releaseRevision

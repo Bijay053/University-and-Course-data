@@ -48,8 +48,12 @@ def _normalise_db_url(raw: str) -> str:
 class Settings(BaseSettings):
     scrape_agent_v2_enabled: bool = False
     # Sandbox-validated extractor/YAML repairs drafted from staff bug reports.
-    # Drafting and validation never change live code; release needs the owner.
+    # Drafting and validation never change live code; release needs admin/owner approval.
     assistant_code_repair_enabled: bool = True
+    assistant_code_repair_max_concurrent: int = 3
+    assistant_code_repair_max_llm_tokens: int = 120_000
+    assistant_code_repair_max_usd: float = 1.50
+    assistant_code_repair_max_browser_minutes: float = 5.0
     assistant_document_uploads_enabled: bool = False
     scrape_agent_v2_user_ids: str = ""
     scrape_assistant_auto_pending_user_ids: str = ""

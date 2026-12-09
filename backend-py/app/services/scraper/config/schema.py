@@ -1258,6 +1258,14 @@ class SitemapLocHostCanonicalizationConfig(BaseModel):
 
 
 class DiscoveryConfig(BaseModel):
+    static_catalogue_urls: list[str] = Field(
+        default_factory=list,
+        description="Authoritative static catalogue pages; enumerate all links before selecting a bounded run.",
+    )
+    prefer_current_year_slug: bool = Field(
+        default=False,
+        description="Exclude a year-suffixed URL only when its unsuffixed or newer course URL is also in the catalogue.",
+    )
     skip_auto_api_discovery: bool = Field(
         default=False,
         description="Use verified catalogue discovery instead of an automatically detected API.",

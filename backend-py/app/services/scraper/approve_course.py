@@ -199,10 +199,11 @@ async def approve_scraped_course(
         raise ApprovalValidationError(
             f"scraped_course id={sc.id} has empty course_name; cannot promote"
         )
-    from app.services.scraper.delivery_review import publication_hold_reason
-    if (not actor or actor == "system") and publication_hold_reason(sc):
+    from app.services.scraper.application_policy import publication_block
+    blocked_reason = publication_block(sc)
+    if blocked_reason:
         raise ApprovalValidationError(
-            "Automatic publication blocked: " + publication_hold_reason(sc)
+            "Publication blocked: " + blocked_reason
         )
     if sc.status == "rejected" and sc.rejection_reason == "online_only":
         raise ApprovalValidationError(

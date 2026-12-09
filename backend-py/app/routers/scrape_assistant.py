@@ -318,6 +318,11 @@ async def response(thread, db, job_id=None):
                 action["state"] = "error"
                 action["error"] = "Dispatch could not be confirmed. Check existing jobs before starting another correction."
                 changed = True
+    from app.services.assistant_action_result import clear_nonfailure_error
+    for message in messages:
+        for action in message.get("actions", []):
+            if clear_nonfailure_error(action):
+                changed = True
     if changed:
         thread.messages = prefix + messages
         await db.commit()
@@ -960,7 +965,6 @@ async def _code_repair(job_id: str, repair_id: str, db, *, lock=False):
 
 @router.get("/jobs/{job_id}/assistant/code-repairs/{repair_id}")
 async def code_repair_status(job_id: str, repair_id: str, db: Database, actor: Actor):
-    from app.services.assistant_import_pause import live_owner
     from app.services.code_repair import workflow
     repair = await _code_repair(job_id, repair_id, db)
     if (repair.status in workflow.ACTIVE | {"reextracting"}
@@ -971,7 +975,7 @@ async def code_repair_status(job_id: str, repair_id: str, db: Database, actor: A
             repair.error = "The background worker stopped before this repair finished. Nothing was changed; ask again to retry."
             repair.updated_at = workflow.now()
             await db.commit()
-    return workflow.public(repair, can_release=await live_owner(db, actor))
+    return workflow.public(repair, can_release=await workflow._is_release_admin(db, actor))
 
 
 class CodeRepairReleaseBody(BaseModel):
@@ -980,10 +984,15 @@ class CodeRepairReleaseBody(BaseModel):
     confirm: StrictBool
 
 
+class CodeRepairRollbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: StrictBool
+
+
 @router.post("/jobs/{job_id}/assistant/code-repairs/{repair_id}/release")
 async def code_repair_release(job_id: str, repair_id: str, body: CodeRepairReleaseBody,
                               db: Database, actor: Actor):
-    """Owner confirmation for one guarded production release of one passed fix."""
+    """Admin/owner confirmation for one guarded production release of one passed fix."""
     from app.services.code_repair import workflow
     if not body.confirm:
         raise HTTPException(400, "Release must be explicitly confirmed.")
@@ -999,4 +1008,24 @@ async def code_repair_release(job_id: str, repair_id: str, body: CodeRepairRelea
         raise HTTPException(404, str(exc)) from exc
     except workflow.ReleaseRefused as exc:
         raise HTTPException(409, str(exc)) from exc
-    return workflow.public(repair)
+    return workflow.public(repair, can_release=True)
+
+
+@router.post("/jobs/{job_id}/assistant/code-repairs/{repair_id}/rollback")
+async def code_repair_rollback(job_id: str, repair_id: str, body: CodeRepairRollbackBody,
+                               db: Database, actor: Actor):
+    """One-click rollback for an auto-applied config repair or released code repair."""
+    from app.services.code_repair import workflow
+    if not body.confirm:
+        raise HTTPException(400, "Rollback must be explicitly confirmed.")
+    await _code_repair(job_id, repair_id, db)
+    await db.rollback()
+    try:
+        repair = await workflow.rollback_repair(db, repair_id, actor)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except workflow.ReleaseRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return workflow.public(repair, can_release=True)

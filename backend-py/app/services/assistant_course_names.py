@@ -194,7 +194,7 @@ async def resolve(prompt, messages, ctx, factory, catalogue_reader):
         ).order_by(Course.id).limit(2001))).all()
         pending = (await db.execute(select(ScrapedCourse.course_name, ScrapedCourse.course_website).where(
             ScrapedCourse.university_id == ctx["university_id"],
-            ScrapedCourse.status.in_(["pending", "review", "review_ready"]),
+            ScrapedCourse.status.in_(["pending", "review", "review_ready", "needs_confirmation"]),
         ).order_by(ScrapedCourse.id.desc()).limit(2001))).all()
     incomplete = len(published) > 2000 or len(pending) > 2000
     choices = candidates([*published[:2000], *pending[:2000]], ctx["home"])

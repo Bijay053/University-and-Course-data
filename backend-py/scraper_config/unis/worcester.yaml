@@ -1,0 +1,32 @@
+# University of Worcester
+# Hostname: www.worcester.ac.uk
+#
+# Discovery:
+#   - Official A-Z catalogue at /study/find-a-course/a-z-of-courses.aspx is static HTML
+#     containing ~234 /courses/<slug> links.
+#   - Setting seed_urls to the A-Z page and allow_url_patterns to /courses/<slug>
+#     ensures a full run discovers the complete A-Z catalogue without collapsing to 0.
+#   - use_wayback=false avoids stale Archive.org snapshots.
+#
+# Extraction:
+#   - UK provider: default currency is GBP.
+#   - Strip "University of Worcester" title suffixes.
+
+discovery:
+  official_catalogue_fallback: false
+  static_catalogue_urls:
+    - https://www.worcester.ac.uk/study/find-a-course/a-z-of-courses.aspx
+  prefer_current_year_slug: true
+  use_wayback: false
+  seed_urls:
+    - https://www.worcester.ac.uk/study/find-a-course/a-z-of-courses.aspx
+  allow_url_patterns:
+    - '^https://www\.worcester\.ac\.uk/courses/[^/?#]+/?$'
+  expected_min_courses: 180
+
+extraction:
+  fees:
+    default_currency: GBP
+  course_name:
+    university_aliases:
+      - University of Worcester

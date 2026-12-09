@@ -90,6 +90,10 @@ _PHASE_A_MIN_COMPLETENESS = 85
 def should_auto_publish(sc: ScrapedCourse) -> AutoPublishDecision:
     completeness = sc.completeness or 0
     score = float(sc.decision_score or 0)
+    from app.services.scraper.application_policy import publication_block
+    blocked = publication_block(sc)
+    if blocked:
+        return AutoPublishDecision(False, "Application eligibility: " + blocked, score)
 
     # ── Hard-required field checks ────────────────────────────────────────
     from app.services.scraper.approve_course import is_part_time_only_course, PART_TIME_APPROVAL_MESSAGE

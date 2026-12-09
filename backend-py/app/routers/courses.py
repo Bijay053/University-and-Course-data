@@ -29,6 +29,15 @@ def _f(v: object) -> object:
     return float(v) if isinstance(v, Decimal) else v
 
 
+@router.get("/courses/counts-by-university")
+async def course_counts_by_university(db: AsyncSession = Depends(get_db)):
+    """Count active, non-aliased published courses in one aggregate query."""
+    stmt = select(Course.university_id, func.count()).where(Course.status == "active")
+    stmt = exclude_aliased_courses(stmt).group_by(Course.university_id)
+    rows = (await db.execute(stmt)).all()
+    return {"counts": {str(university_id): count for university_id, count in rows}}
+
+
 @router.get("/courses")
 async def list_courses(
     db: Annotated[AsyncSession, Depends(get_db)],

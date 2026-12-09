@@ -94,105 +94,31 @@ async def quarantine_reextracted_online_course(
     source_url: str,
     domestic_only: bool = False,
 ) -> bool:
-    """Audit an online-only rediscovery without touching a published course.
-
-    Returns whether the unlinked review row was quarantined. A linked or
-    approved row is never changed here: removing it would alter a published
-    course without a reviewer-authorised reconciliation.
-    """
-    from app.models import CourseAuditLog, ScrapeFeedback
-
-    if row.status == "rejected" and row.rejection_reason in {"online_only", "domestic_only"}:
-        return False  # already quarantined and audited
-
-    protected = row.course_id is not None or row.status not in {"pending", "review"}
-    reason = (
-        "Online-only delivery confirmed on re-extraction; published/approved "
-        "course retained for manual reconciliation"
-        if protected else
-        "Online-only delivery confirmed on re-extraction; staged course "
-        "retained for visa-eligibility review"
-    )
-    if domestic_only and not protected:
-        reason = "Explicit domestic-only admission confirmed on re-extraction; excluded from international review."
-    existing = await db.scalar(
-        select(ScrapeFeedback.id).where(
-            ScrapeFeedback.scraped_course_id == row.id,
-            ScrapeFeedback.issue_type == "online_only_reextract",
-            ScrapeFeedback.reason == reason,
-            ScrapeFeedback.status == "active",
-        ).limit(1)
-    )
-    if (existing is not None and not protected and not domestic_only
-            and row.status == "pending" and row.auto_publish_status == "review"
-            and row.eligibility_status == "unverified" and row.study_mode == "Online"
-            and row.international_fee is None and row.course_location is None):
-        return False  # Same restriction already audited; do not create repeat changes.
-    if existing is None:
-        db.add(ScrapeFeedback(
-            university_id=row.university_id,
-            scraped_course_id=row.id,
-            course_name=row.course_name,
-            field_key="study_mode",
-            issue_type="online_only_reextract",
-            reason=reason,
-            preferred_value=source_url,
-            status="active",
-        ))
-    if protected:
+    """Preserve stored values and quarantine restricted re-extraction attempts."""
+    from app.models import CourseAuditLog, University
+    from .application_policy import HOLD, EXCLUDED, REVIEW, assess, apply_policy
+    from .application_persistence import verify_row
+    if row.status not in REVIEW | {HOLD, EXCLUDED}:
+        db.add(CourseAuditLog(
+            scraped_course_id=row.id, field_key="application_eligibility",
+            action="published_application_reconciliation_required",
+            reason="Restricted re-extraction did not change the published course",
+            actor="system:reextract", new_value=source_url))
         return False
-
-    db.add(CourseAuditLog(
-        scraped_course_id=row.id,
-        field_key="online_only",
-        action="staged_domestic_only_exclusion" if domestic_only else "staged_online_only_review",
-        old_value=json.dumps({
-            "status": row.status,
-            "international_fee": row.international_fee,
-            "fee_year": row.fee_year,
-            "course_location": row.course_location,
-            "fee_variants": (row.extraction_method or {}).get("fee_variants"),
-        }, default=str),
-        new_value=json.dumps({"status": "rejected" if domestic_only else "pending", "source_url": source_url}),
-        reason=reason,
-        actor="system:reextract",
-    ))
-    row.status = "rejected" if domestic_only else "pending"
-    row.rejection_reason = "domestic_only" if domestic_only else None
-    row.auto_publish_status = "review"
-    row.eligibility_status = "ineligible" if domestic_only else "unverified"
-    row.eligibility_reason = reason
-    row.decision_score = None
-    row.pub_decision = None
-    row.pub_decision_reason = reason
-    # Do not leave a campus or fee (including campus fee variants) that can
-    # appear current if this row is subsequently reopened by a reviewer.
-    for key in (
-        "international_fee", "fee_term", "fee_year", "currency",
-        "course_location", "study_mode", "delivery_mode",
-    ):
-        setattr(row, key, None)
-    row.on_campus_available = False
-    row.study_mode = "Online"
-    row.international_eligible = False if domestic_only else None
     methods = dict(row.extraction_method or {})
-    for key in (
-        "international_fee", "fee_term", "fee_year", "currency",
-        "course_location", "study_mode", "delivery_mode", "fee_variants",
-    ):
-        methods.pop(key, None)
-    row.extraction_method = methods
-    warnings = list(row.scrape_warnings or [])
-    if "online_only_reextract" not in warnings:
-        warnings.append("online_only_reextract")
-    row.scrape_warnings = warnings
-    await refresh_evidence_for_fields(
-        db, scraped_course_id=row.id, evidence=[], source_url=source_url,
-        field_keys={
-            "international_fee", "fee_term", "fee_year", "currency",
-            "course_location", "study_mode", "delivery_mode",
-        },
-    )
+    methods["application_reextract_restriction"] = {
+        "reason_code": "domestic_only" if domestic_only else "online_only",
+        "source_url": source_url, "state": "requires_current_verification",
+    }
+    row.extraction_method, row.status = methods, HOLD
+    uni = await db.get(University, row.university_id)
+    await verify_row(db, row, uni.scrape_url if uni else "", actor="system:reextract")
+    if assess(row)["bucket"] == "staged":
+        # The new restriction and current verification disagree. Never silently
+        # reopen review or erase the original staff values/evidence.
+        row.extraction_method = {**row.extraction_method,
+                                "application_pending_reason_codes": ["conflicting_sources"]}
+        apply_policy(row)
     return True
 
 
@@ -506,6 +432,30 @@ async def stage_course(
     if len(name) < 3:
         return StageResult(False, "course_name too short")
 
+    # Verify the complete offering before legacy fallback, preservation or
+    # permissive degree/fee guards can admit it to ordinary review. A hold is
+    # persisted separately and never reported as an imported course.
+    from app.services.scraper.application_persistence import check_candidate, persist_quarantine
+    from app.services.scraper.application_policy import HOLD, EXCLUDED
+    candidate, application_decision = await check_candidate(
+        db, university_id, name, payload, source_url,
+    )
+    existing_hold = (await db.execute(select(ScrapedCourse.id).where(
+        ScrapedCourse.university_id == university_id,
+        ScrapedCourse.canonical_course_url == canonical_course_url_key(source_url),
+        ScrapedCourse.status.in_((HOLD, EXCLUDED)),
+    ).limit(1))).scalar_one_or_none()
+    if application_decision["bucket"] != "staged" or existing_hold is not None:
+        row, application_decision = await persist_quarantine(db, candidate, scrape_job_id, evidence)
+        return StageResult(False, application_decision["bucket"], scraped_course_id=row.id, extra={
+            "bucket": application_decision["bucket"],
+            "reason_codes": application_decision["reason_codes"],
+            "quarantined": True,
+        })
+    payload = {**payload, "extraction_method": {
+        **(payload.get("extraction_method") or {}), **candidate.extraction_method,
+    }}
+
     # Diff item G (MIGRATION_AUDIT.md §6): reject staging when course_name
     # is just a catalogue header ("Business", "Master's Degrees", "Single
     # Subjects"). These slip through when discovery walks a category
@@ -624,25 +574,9 @@ async def stage_course(
     # catches harmless transport variants without loading and normalising the
     # university's entire review queue in Python. Semantic query parameters and
     # different paths remain distinct.
-    try:
-        _source_url_key = canonical_course_url_key(source_url)
-        if _source_url_key and not preserve_existing and not reuse_pending:
-            _alias_deleted = await db.execute(
-                delete(ScrapedCourse).where(
-                    ScrapedCourse.university_id == university_id,
-                    ScrapedCourse.scrape_job_id != scrape_job_id,
-                    ScrapedCourse.status.not_in(["approved", "published"]),
-                    ScrapedCourse.canonical_course_url == _source_url_key,
-                )
-            )
-            if _alias_deleted.rowcount:
-                log.info(
-                    "stage_course: URL-alias dedup — deleted %d stale row(s) "
-                    "for canonical URL %r (uni %s, different job)",
-                    _alias_deleted.rowcount, _source_url_key, university_id,
-                )
-    except Exception as _adep:  # noqa: BLE001 — never abort on dedup check failure
-        log.warning("stage_course: URL-alias dedup check failed for %r: %s", source_url, _adep)
+    # Cross-job reviews are evidence and staff work, not disposable aliases.
+    # Preserve them during imports/rechecks; per-job URL uniqueness still
+    # prevents duplicate writes without deleting another review's records.
 
     # Phase A: drop critical fields (fee, english tests, location, study_mode,
     # duration) that lack source proof.  Better to publish "unknown" than
@@ -1173,14 +1107,26 @@ async def stage_course(
         from app.services.scraper.pending_imports import match_pending, record_attempt
         sc.course_website = sc.course_website or source_url
         proposed, reused = await match_pending(db, sc)
-        if len(reused) == len(proposed):
+        if proposed and len(reused) == len(proposed):
             ids = [row.id for row in reused.values()]
             comparisons = await record_attempt(db, sc, proposed, reused, ids, evidence)
+            from .application_policy import apply_policy, publication_block
+            reasons = set()
+            for existing in reused.values():
+                existing.extraction_method = {
+                    **(existing.extraction_method or {}),
+                    "application_verification": (sc.extraction_method or {}).get("application_verification"),
+                }
+                decision = apply_policy(existing)
+                if publication_block(existing):
+                    reasons.update(decision["reason_codes"])
             await db.commit()
-            return StageResult(True, "reused_pending", scraped_course_id=ids[0], extra={
+            return StageResult(not reasons, "held" if reasons else "reused_pending", scraped_course_id=ids[0], extra={
                 "staged_course_ids": ids, "reused_pending": True,
                 "reused_course_ids": ids,
                 "existing_reviews": comparisons,
+                "application_bucket": "held" if reasons else "staged",
+                "application_reason_codes": sorted(reasons),
             })
     db.add(sc)
     try:
@@ -1366,10 +1312,12 @@ async def stage_course(
         return StageResult(False, f"commit failed: {exc}")
 
     return StageResult(
-        True,
-        "staged",
+        sc.status not in {HOLD, EXCLUDED},
+        "staged" if sc.status not in {HOLD, EXCLUDED} else "held" if sc.status == HOLD else "excluded",
         scraped_course_id=sc.id,
         extra={
+            "bucket": "held" if sc.status == HOLD else "excluded" if sc.status == EXCLUDED else "staged",
+            "reason_codes": (sc.extraction_method or {}).get("application_eligibility", {}).get("reason_codes", []),
             "evidence_rows": evidence_count,
             "completeness": sc.completeness,
             "conflicts": conflicts_written,

@@ -80,7 +80,7 @@ async def _replay(spec: dict) -> dict:
         config_error = f"{type(exc).__name__}: {exc}"[:500]
     pages = []
     for page in spec["pages"]:
-        item = {"key": page["key"], "url": page["url"], "values": None, "error": None}
+        item = {"key": page["key"], "url": page["url"], "values": None, "eligible": None, "error": None}
         if config_error:
             item["error"] = "config: " + config_error
             pages.append(item)
@@ -98,10 +98,40 @@ async def _replay(spec: dict) -> dict:
                 item["error"] = "extraction produced no course data"
             else:
                 item["values"] = {field: _jsonable(payload.get(field)) for field in spec["fields"]}
+                # Track whether the extracted offering looks eligible (full-time, on-campus, international)
+                # so cross-university replay detects dropped eligible courses.
+                mode = str(payload.get("study_mode") or "").lower()
+                load = str(payload.get("study_load") or "").lower()
+                intl = payload.get("international_eligible")
+                item["eligible"] = (
+                    intl is not False
+                    and "online only" not in mode
+                    and mode != "online"
+                    and load != "part time"
+                )
         except Exception as exc:
             item["error"] = f"{type(exc).__name__}: {exc}"[:500]
         pages.append(item)
     return {"pages": pages, "configError": config_error}
+
+
+async def _cross_replay(spec: dict) -> dict:
+    """Replay stored snapshots across multiple universities in one sandbox run."""
+    results = []
+    for entry in spec.get("universities", []):
+        uni_result = await _replay({
+            "university": entry["university"],
+            "pages": entry["pages"],
+            "fields": spec["fields"],
+            "page_timeout": spec.get("page_timeout", 45),
+        })
+        results.append({
+            "universityId": entry["university"]["id"],
+            "universityName": entry["university"]["name"],
+            "configError": uni_result.get("configError"),
+            "pages": uni_result["pages"],
+        })
+    return {"universities": results}
 
 
 def main(argv: list[str]) -> int:
@@ -112,6 +142,14 @@ def main(argv: list[str]) -> int:
         with open(argv[2], encoding="utf-8") as handle:
             spec = json.load(handle)
         result = asyncio.run(_replay(spec))
+        with open(argv[3], "w", encoding="utf-8") as handle:
+            json.dump(result, handle)
+        return 0
+    if mode == "cross_replay":
+        import asyncio
+        with open(argv[2], encoding="utf-8") as handle:
+            spec = json.load(handle)
+        result = asyncio.run(_cross_replay(spec))
         with open(argv[3], "w", encoding="utf-8") as handle:
             json.dump(result, handle)
         return 0

@@ -30,6 +30,12 @@ def discovery_negated(prompt):
 
 
 def catalogue_forbidden(prompt):
+    if not discovery_negated(prompt) and re.match(
+        r"^\s*(?:please\s+)?(?:add|import|discover|find)\s+only\s+"
+        r"(?:full[ -]*time\s+on[ -]*campus\s+international|"
+        r"international\s+full[ -]*time\s+on[ -]*campus)\s+courses\b", prompt, re.I
+    ):
+        return False
     # Source URLs supply evidence, not commands or field-selection keywords.
     from app.services.assistant_short_requests import parse
     if parse(prompt) is not None:

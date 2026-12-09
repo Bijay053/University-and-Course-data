@@ -1,10 +1,14 @@
-"""Delivery restrictions retain pending records, but never grant publication."""
+"""Delivery restrictions use the global application eligibility quarantine."""
 from .guards import is_online_only_for_staging, is_part_time_only_for_staging
 from app.study_modes import normalize_study_mode
 
 
 def publication_hold_reason(row):
     """Stored review restrictions survive scoring and field-proof cleanup."""
+    from .application_policy import publication_block
+    blocked = publication_block(row)
+    if blocked:
+        return blocked
     warnings = getattr(row, "scrape_warnings", None) or []
     retained = [w for w in warnings if isinstance(w, str) and w.startswith(
         ("Online-only delivery:", "Part-time-only study:"))]
@@ -22,6 +26,10 @@ def publication_hold_reason(row):
 
 def apply_delivery_review(row, name, payload, source_url=None):
     """Apply before persistence, including split children. Protect published rows."""
+    from .application_policy import apply_policy
+    decision = apply_policy(row)
+    if decision["bucket"] != "staged":
+        return True
     if row.course_id is not None or row.status not in {"pending", "review"}:
         return False
     warnings = []

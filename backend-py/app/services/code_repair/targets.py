@@ -1,8 +1,16 @@
 """Which files an assistant code repair may touch, and which suites guard them.
 
-The allowlist is deliberately narrow: the shared extractor that owns the
-reported field, plus the affected university's tracked YAML recipe. Pipeline,
-transport, persistence, approval and deployment code are never editable.
+Covers the full scraping and Scrape Assistant backend surface:
+- Field extractors (location, intake, study_mode, fee, english_test, course_name, duration, ai_fallback)
+- Discovery & catalogue inventory (discovery.py, catalogue_inventory.py, orchestrator.py fast-mode/inventory)
+- Eligibility & application policy (application_policy.py, application_source.py, guards.py)
+- Assistant routing & review commands (assistant_review_commands.py, assistant_short_requests.py,
+  assistant_document_review.py, assistant_action_result.py, assistant_application_review.py)
+- Bulk-fix durable logging (tasks/scrape_tasks.py)
+- Per-university tracked YAML recipes (scraper_config/unis/<slug>.yaml)
+
+Frontend UI, auth, payments, DB schema/migrations, infrastructure and secrets
+are never editable — those escalate to a structured developer brief.
 """
 from __future__ import annotations
 
@@ -18,6 +26,7 @@ FIELD_TARGETS: dict[str, dict] = {
         "tests": ["tests/test_location.py", "tests/test_location_placeholders.py",
                   "tests/test_worcester_intake_location.py", "tests/test_bcu_location.py"],
         "modules": ["location"],
+        "domain": "extractor",
     },
     "intake_months": {
         "files": ["app/services/scraper/extractors/intake.py",
@@ -25,32 +34,97 @@ FIELD_TARGETS: dict[str, dict] = {
         "tests": ["tests/test_intake.py", "tests/test_worcester_intake_location.py",
                   "tests/test_bedfordshire_intakes.py", "tests/test_hud_intake_source.py"],
         "modules": ["intake", "field_normalizers"],
+        "domain": "extractor",
     },
     "study_mode": {
         "files": ["app/services/scraper/extractors/study_mode.py"],
         "tests": ["tests/test_study_mode.py", "tests/test_richmond_study_mode.py"],
         "modules": ["study_mode"],
+        "domain": "extractor",
     },
     "international_fee": {
-        "files": ["app/services/scraper/extractors/fee.py"],
-        "tests": ["tests/test_fee.py", "tests/test_fee_selection.py"],
-        "modules": ["fee"],
+        "files": ["app/services/scraper/extractors/fee.py",
+                  "app/services/scraper/extractors/ai_fallback.py"],
+        "tests": ["tests/test_fee.py", "tests/test_fee_selection.py",
+                  "tests/test_worcester_batch_fixes.py"],
+        "modules": ["fee", "ai_fallback"],
+        "domain": "extractor",
     },
     "ielts_overall": {
         "files": ["app/services/scraper/extractors/english_test.py"],
-        "tests": ["tests/test_english_test_table_layouts.py", "tests/test_ielts_edge_cases.py"],
+        "tests": ["tests/test_english_test_table_layouts.py", "tests/test_ielts_edge_cases.py",
+                  "tests/test_worcester_batch_fixes.py"],
         "modules": ["english_test"],
+        "domain": "extractor",
+    },
+    "course_name": {
+        "files": ["app/services/scraper/extractors/course_name.py"],
+        "tests": ["tests/test_worcester_batch_fixes.py"],
+        "modules": ["course_name"],
+        "domain": "extractor",
+    },
+    "duration": {
+        "files": ["app/services/scraper/extractors/duration.py"],
+        "tests": ["tests/test_duration.py"],
+        "modules": ["duration"],
+        "domain": "extractor",
+    },
+    "discovery": {
+        "files": ["app/services/scraper/discovery.py",
+                  "app/services/scraper/catalogue_inventory.py",
+                  "app/services/scraper/orchestrator.py"],
+        "tests": ["tests/test_worcester_batch_fixes.py", "tests/test_discovery_skip_and_fallback.py"],
+        "modules": ["discovery", "catalogue_inventory"],
+        "domain": "discovery",
+    },
+    "eligibility": {
+        "files": ["app/services/scraper/application_policy.py",
+                  "app/services/scraper/application_source.py",
+                  "app/services/scraper/guards.py"],
+        "tests": ["tests/test_application_eligibility_policy.py", "tests/test_guards.py"],
+        "modules": ["application_policy", "application_source", "guards"],
+        "domain": "eligibility",
+    },
+    "assistant_routing": {
+        "files": ["app/services/assistant_review_commands.py",
+                  "app/services/assistant_short_requests.py",
+                  "app/services/assistant_document_review.py",
+                  "app/services/assistant_action_result.py",
+                  "app/services/assistant_application_review.py"],
+        "tests": ["tests/test_worcester_batch_fixes.py", "tests/test_application_eligibility_policy.py"],
+        "modules": ["assistant_review_commands", "assistant_short_requests",
+                    "assistant_document_review", "assistant_action_result"],
+        "domain": "assistant_routing",
+    },
+    "bulk_fix_logging": {
+        "files": ["app/tasks/scrape_tasks.py"],
+        "tests": ["tests/test_worcester_batch_fixes.py"],
+        "modules": ["scrape_tasks"],
+        "domain": "assistant_routing",
+    },
+    "config_yaml": {
+        "files": [],
+        "tests": ["tests/test_worcester_batch_fixes.py"],
+        "modules": [],
+        "domain": "config",
     },
 }
 
 # Output keys of extract_course() compared during replay.
-REPLAY_FIELDS = ["course_name", "course_location", "intake_months", "study_mode",
-                 "international_fee", "ielts_overall", "duration", "degree_level"]
+REPLAY_FIELDS = [
+    "course_name", "course_location", "intake_months", "study_mode",
+    "international_fee", "currency", "fee_term", "ielts_overall",
+    "duration", "duration_term", "degree_level",
+]
 MAX_SUITES = 24
 
 
 def supported(field: str) -> bool:
     return field in FIELD_TARGETS
+
+
+def domain_of(field: str) -> str:
+    return (FIELD_TARGETS.get(field) or {}).get("domain", "extractor")
 
 
 def university_yaml(university_id: int, scrape_url: str, root: Path = BACKEND_ROOT) -> str | None:
@@ -69,8 +143,19 @@ def university_yaml(university_id: int, scrape_url: str, root: Path = BACKEND_RO
     return str(path.relative_to(root))
 
 
-def editable_files(field: str, yaml_path: str | None) -> list[str]:
-    files = list(FIELD_TARGETS[field]["files"])
+def editable_files(field: str, yaml_path: str | None, *, rung: str = "code_repair") -> list[str]:
+    """Files editable for this field and repair rung.
+
+    Config repairs may touch ONLY the university's tracked YAML recipe.
+    Code repairs may touch the domain's Python modules plus the YAML recipe.
+    Existing test files are NEVER editable.
+    """
+    if rung == "config_repair":
+        return [yaml_path] if yaml_path else []
+    target = FIELD_TARGETS.get(field)
+    if not target:
+        return []
+    files = list(target["files"])
     if yaml_path:
         files.append(yaml_path)
     return files
@@ -78,12 +163,12 @@ def editable_files(field: str, yaml_path: str | None) -> list[str]:
 
 def regression_suites(field: str, touched: list[str], slug_hint: str = "",
                       root: Path = BACKEND_ROOT) -> list[str]:
-    """Curated suites, plus every test importing a touched extractor module."""
-    suites = [t for t in FIELD_TARGETS[field]["tests"] if (root / t).exists()]
+    """Curated suites, plus every test importing a touched module."""
+    suites = [t for t in FIELD_TARGETS.get(field, {}).get("tests", []) if (root / t).exists()]
     modules = {Path(p).stem for p in touched if p.endswith(".py")}
     if modules:
         pattern = re.compile(
-            r"scraper\.(?:extractors\.)?(?:" + "|".join(map(re.escape, sorted(modules))) + r")\b"
+            r"(?:scraper\.(?:extractors\.)?|services\.)(?:" + "|".join(map(re.escape, sorted(modules))) + r")\b"
             r"|extractors\s+import\s+[^\n]*\b(?:" + "|".join(map(re.escape, sorted(modules))) + r")\b")
         for path in sorted((root / "tests").glob("test_*.py")):
             rel = str(path.relative_to(root))

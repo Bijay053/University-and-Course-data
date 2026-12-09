@@ -2782,6 +2782,7 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
               <LiveScrapeAssistant
                 key={activeJobId}
                 jobId={activeJobId}
+                progress={progressLog?.total ? { current: progressLog.current ?? 0, total: progressLog.total } : undefined}
                 onChanged={handleAssistantChanged}
                 onReviewJob={id => onReviewReady(id, uniName, true)}
               />

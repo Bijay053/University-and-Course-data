@@ -12,6 +12,7 @@ class _Session:
         self.job = job
         self.course_names = course_names or {}
         self.snapshots = []
+        self.rollbacks = 0
 
     async def __aenter__(self):
         return self
@@ -30,6 +31,7 @@ class _Session:
         self.snapshots.append(copy.deepcopy(self.job.approval_summary))
 
     async def rollback(self):
+        self.rollbacks += 1
         return None
 
     async def refresh(self, job, attribute_names=None):
@@ -180,6 +182,8 @@ async def test_bulk_fix_persists_post_batch_counts_and_audit_metadata(monkeypatc
         "noProgress": 1,
         "failed": 0,
         "sourceUnchecked": 0,
+        "alreadyResolved": 0,
+        "skipped": 0,
     }
     assert post_batch["results"][0]["ai_provider"] == "openai"
     assert post_batch["results"][0]["course_name"] == "Master of Applied Science"
@@ -526,3 +530,318 @@ def test_worker_startup_does_not_reset_active_bulk_fix_jobs():
     from app.tasks.celery_app import _RESET_SQL
 
     assert "job_type <> 'bulk_fix'" in _RESET_SQL
+
+
+class _StartBulkFixSession:
+    def __init__(self, university, found_ids):
+        self.university = university
+        self.found_ids = list(found_ids)
+        self.added = []
+        self._execute_calls = 0
+
+    async def get(self, _model, _key):
+        return self.university
+
+    async def execute(self, _statement):
+        self._execute_calls += 1
+        if self._execute_calls == 1:
+            return SimpleNamespace(scalars=lambda: iter(self.found_ids))
+        return SimpleNamespace(scalars=lambda: iter([]))
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def commit(self):
+        for obj in self.added:
+            for attr, default in (
+                ("current", 0),
+                ("imported", 0),
+                ("skipped", 0),
+                ("errors", 0),
+                ("stop_requested", False),
+            ):
+                if getattr(obj, attr, None) is None:
+                    setattr(obj, attr, default)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_start_bulk_fix_seeds_and_retains_metadata_through_completion(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.routers import scrape as scrape_router
+    from app.services.scraper import job_claim
+    from app.tasks import scrape_tasks
+
+    uni = SimpleNamespace(
+        id=7,
+        name="Example University",
+        scrape_url="https://example.edu/courses",
+        website="https://example.edu",
+    )
+    router_db = _StartBulkFixSession(uni, [11, 12, 13, 14, 15, 16])
+    queued_ids: list[str] = []
+    locked_ids: list[str] = []
+
+    monkeypatch.setattr(
+        scrape_tasks.bulk_fix_staged_courses,
+        "delay",
+        lambda job_id: queued_ids.append(job_id),
+    )
+    monkeypatch.setattr(
+        scrape_tasks,
+        "set_initial_dispatch_lock",
+        lambda job_id: locked_ids.append(job_id),
+    )
+
+    body = scrape_router.StartBulkFixBody(
+        ids=[11, 12, 13, 14, 15, 16],
+        universityId=7,
+        sourceJobId="review-job-42",
+        targetFields=["duration", "international_fee"],
+        forceFields=["duration"],
+        forceReasons={"duration": "Official duration updated"},
+        smart=False,
+    )
+    response = await scrape_router.start_bulk_fix_job(body, router_db, {})
+
+    assert len(router_db.added) == 1
+    job = router_db.added[0]
+    assert queued_ids == [job.runtime_job_id]
+    assert locked_ids == [job.runtime_job_id]
+    assert response["jobId"] == job.runtime_job_id
+
+    expected_metadata = {
+        "sourceJobId": "review-job-42",
+        "targetFields": ["duration", "international_fee"],
+        "forceFields": ["duration"],
+        "smart": False,
+    }
+
+    # Before _async_bulk_fix runs
+    for key, value in expected_metadata.items():
+        assert job.approval_summary[key] == value
+    assert job.approval_summary["counts"]["queued"] == 6
+    assert job.approval_summary["results"] == []
+
+    worker_session = _Session(job)
+    monkeypatch.setattr(scrape_tasks, "AsyncSessionLocal", lambda: worker_session)
+    monkeypatch.setattr(job_claim, "claim_runtime_job", AsyncMock(return_value=True))
+
+    observed_during_run: list[dict] = []
+
+    async def extract(extract_body, _db):
+        observed_during_run.append(copy.deepcopy(job.approval_summary))
+        return {
+            "results": [
+                {"id": course_id, "ok": True, "updated_fields": ["duration"]}
+                for course_id in extract_body.ids
+            ]
+        }
+
+    monkeypatch.setattr(scrape_router, "re_extract_staged", extract)
+
+    await scrape_tasks._async_bulk_fix(job.runtime_job_id)
+
+    # During _async_bulk_fix (in-flight chunks and every persisted snapshot)
+    assert len(observed_during_run) == 2
+    assert observed_during_run[0]["counts"]["running"] == 5
+    assert observed_during_run[1]["counts"]["running"] == 1
+    for snapshot in [*observed_during_run, *worker_session.snapshots]:
+        for key, value in expected_metadata.items():
+            assert snapshot[key] == value
+
+    # After _async_bulk_fix completes
+    assert job.status == "completed"
+    for key, value in expected_metadata.items():
+        assert job.approval_summary[key] == value
+    assert job.approval_summary["counts"]["completed"] == 6
+    assert job.approval_summary["counts"]["queued"] == 0
+    assert job.approval_summary["counts"]["running"] == 0
+
+
+@pytest.mark.asyncio
+async def test_start_bulk_fix_retains_smart_metadata_when_stopped(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.routers import scrape as scrape_router
+    from app.services.scraper import job_claim, smart_fix
+    from app.tasks import scrape_tasks
+
+    uni = SimpleNamespace(
+        id=7,
+        name="Example University",
+        scrape_url="https://example.edu/courses",
+        website="https://example.edu",
+    )
+    router_db = _StartBulkFixSession(uni, [1, 2, 3, 4, 5, 6])
+    monkeypatch.setattr(scrape_tasks.bulk_fix_staged_courses, "delay", lambda _job_id: None)
+    monkeypatch.setattr(scrape_tasks, "set_initial_dispatch_lock", lambda _job_id: None)
+
+    body = scrape_router.StartBulkFixBody(
+        ids=[1, 2, 3, 4, 5, 6],
+        universityId=7,
+        sourceJobId="review-smart-99",
+        targetFields=["ielts_overall"],
+        smart=True,
+    )
+    await scrape_router.start_bulk_fix_job(body, router_db, {})
+    job = router_db.added[0]
+
+    expected_metadata = {
+        "sourceJobId": "review-smart-99",
+        "targetFields": ["ielts_overall"],
+        "forceFields": [],
+        "smart": True,
+    }
+    for key, value in expected_metadata.items():
+        assert job.approval_summary[key] == value
+
+    worker_session = _Session(job)
+    monkeypatch.setattr(scrape_tasks, "AsyncSessionLocal", lambda: worker_session)
+    monkeypatch.setattr(job_claim, "claim_runtime_job", AsyncMock(return_value=True))
+
+    async def run_smart(extract_body, _db):
+        for key, value in expected_metadata.items():
+            assert job.approval_summary[key] == value
+        job.stop_requested = True
+        job.status = "stopped"
+        job.error_message = "Stopped by user"
+        return {
+            "results": [
+                {"id": course_id, "ok": True, "attempted": True, "updated_fields": ["ielts_overall"]}
+                for course_id in extract_body.ids
+            ]
+        }
+
+    monkeypatch.setattr(smart_fix, "run_smart_batch", run_smart)
+
+    await scrape_tasks._async_bulk_fix(job.runtime_job_id)
+
+    assert job.status == "stopped"
+    assert worker_session.snapshots
+    for snapshot in worker_session.snapshots:
+        for key, value in expected_metadata.items():
+            assert snapshot[key] == value
+    assert job.approval_summary["counts"]["remaining"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("smart", [False, True])
+async def test_bulk_fix_retains_metadata_on_every_commit_snapshot_during_mid_batch_crash(
+    monkeypatch,
+    smart,
+):
+    from unittest.mock import AsyncMock
+
+    from app.routers import scrape as scrape_router
+    from app.services.scraper import job_claim, smart_fix
+    from app.tasks import scrape_tasks
+
+    course_ids = list(range(11, 22))
+    uni = SimpleNamespace(
+        id=7,
+        name="Example University",
+        scrape_url="https://example.edu/courses",
+        website="https://example.edu",
+    )
+    router_db = _StartBulkFixSession(uni, course_ids)
+    monkeypatch.setattr(scrape_tasks.bulk_fix_staged_courses, "delay", lambda _job_id: None)
+    monkeypatch.setattr(scrape_tasks, "set_initial_dispatch_lock", lambda _job_id: None)
+
+    body = scrape_router.StartBulkFixBody(
+        ids=course_ids,
+        universityId=7,
+        sourceJobId="review-crash-77",
+        targetFields=["duration", "international_fee"],
+        forceFields=["duration"],
+        forceReasons={"duration": "Official duration updated"},
+        smart=smart,
+    )
+    await scrape_router.start_bulk_fix_job(body, router_db, {})
+    job = router_db.added[0]
+
+    expected_metadata = {
+        "sourceJobId": "review-crash-77",
+        "targetFields": ["duration", "international_fee"],
+        "forceFields": ["duration"],
+        "smart": smart,
+    }
+    for key, value in expected_metadata.items():
+        assert job.approval_summary[key] == value
+
+    worker_session = _Session(job)
+    monkeypatch.setattr(scrape_tasks, "AsyncSessionLocal", lambda: worker_session)
+    monkeypatch.setattr(job_claim, "claim_runtime_job", AsyncMock(return_value=True))
+
+    batch_calls: list[list[int]] = []
+
+    async def extract_batch(extract_body, _db):
+        batch_calls.append(list(extract_body.ids))
+        if len(batch_calls) == 2:
+            raise RuntimeError("transient batch crash")
+        return {
+            "results": [
+                {
+                    "id": course_id,
+                    "ok": True,
+                    "updated_fields": ["duration"],
+                    **({"attempted": True} if smart else {}),
+                }
+                for course_id in extract_body.ids
+            ]
+        }
+
+    if smart:
+        monkeypatch.setattr(smart_fix, "run_smart_batch", extract_batch)
+    else:
+        monkeypatch.setattr(scrape_router, "re_extract_staged", extract_batch)
+
+    await scrape_tasks._async_bulk_fix(job.runtime_job_id)
+
+    assert batch_calls == [[11, 12, 13, 14, 15], [16, 17, 18, 19, 20], [21]]
+    assert worker_session.rollbacks == 1
+    # 3 chunks * (pre-batch + post-batch) + final completion commit = 7 snapshots
+    assert len(worker_session.snapshots) == 7
+
+    for snapshot in worker_session.snapshots:
+        for key, value in expected_metadata.items():
+            assert snapshot[key] == value
+
+    crash_post_batch = worker_session.snapshots[3]
+    assert crash_post_batch["counts"] == {
+        "queued": 1,
+        "running": 0,
+        "completed": 5,
+        "noProgress": 0,
+        "failed": 5,
+        "sourceUnchecked": 0,
+        "alreadyResolved": 0,
+        "skipped": 0,
+    }
+    synthetic_failures = [
+        item for item in crash_post_batch["results"] if item["id"] in range(16, 21)
+    ]
+    assert [item["id"] for item in synthetic_failures] == [16, 17, 18, 19, 20]
+    assert all(
+        item["ok"] is False
+        and item["outcome"] == "failed"
+        and item["error"] == "transient batch crash"
+        for item in synthetic_failures
+    )
+
+    assert job.status == "completed_with_errors"
+    assert job.current == len(course_ids)
+    assert job.imported == 6
+    assert job.errors == 5
+    assert job.approval_summary["counts"] == {
+        "queued": 0,
+        "running": 0,
+        "completed": 6,
+        "noProgress": 0,
+        "failed": 5,
+        "sourceUnchecked": 0,
+        "alreadyResolved": 0,
+        "skipped": 0,
+    }
+    assert [item["id"] for item in job.approval_summary["results"]] == course_ids

@@ -135,6 +135,10 @@ class RuntimeGate:
         self.lock = asyncio.Lock()
         self.last_poll = 0
         self.registered = False
+        self.owners = set()
+
+    def owns_current_task(self):
+        return asyncio.current_task() in self.owners
 
     async def refresh(self):
         async with self.lock:
@@ -183,8 +187,10 @@ class RuntimeGate:
             await self.refresh()
             if self.active < self.values["concurrency"]:
                 self.active += 1
+                self.owners.add(asyncio.current_task())
                 return self
             await asyncio.sleep(0.25)
 
     async def __aexit__(self, *exc):
+        self.owners.discard(asyncio.current_task())
         self.active -= 1

@@ -316,6 +316,77 @@ async def _async_repair(runtime_job_id: str) -> None:
         await run_repair(db, runtime_job_id)
 
 
+def _upsert_bulk_fix_result(
+    results: list[dict],
+    index_by_id: dict[int, int],
+    item: dict,
+) -> None:
+    """Insert or replace a bulk-fix result in place keyed by course ID."""
+    raw_id = item.get("id")
+    try:
+        course_id = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        course_id = 0
+    if course_id > 0 and course_id in index_by_id:
+        results[index_by_id[course_id]] = item
+        return
+    if course_id > 0:
+        index_by_id[course_id] = len(results)
+    results.append(item)
+
+
+def _summarize_bulk_fix_results(results: list[dict]) -> tuple[int, int, int, int, int, int]:
+    """Derive (completed, no_progress, failed, source_unchecked, already_resolved, skipped) from deduplicated results.
+
+    ``no_progress`` is the aggregate non-completed/non-failed count stored in
+    ``job.skipped`` and ``approval_summary["counts"]["noProgress"]`` (including
+    ``source_unchecked``, ``already_resolved``, and ``skipped``) so DB columns
+    satisfy ``imported + skipped + errors == current``. ``_bulk_fix_job_dict``
+    splits ``sourceUnchecked``, ``alreadyResolved``, and ``skipped`` out of the
+    serialized API ``noProgress`` field consistently for smart and standard jobs.
+    """
+    completed = 0
+    no_progress = 0
+    failed = 0
+    source_unchecked = 0
+    already_resolved = 0
+    skipped = 0
+    for item in results:
+        outcome = item.get("outcome")
+        if outcome == "completed":
+            completed += 1
+        elif outcome == "failed":
+            failed += 1
+        elif outcome == "source_unchecked":
+            no_progress += 1
+            source_unchecked += 1
+        elif outcome == "already_resolved":
+            no_progress += 1
+            already_resolved += 1
+        elif outcome == "skipped":
+            no_progress += 1
+            skipped += 1
+        elif outcome == "no_progress":
+            no_progress += 1
+        elif item.get("ok") is False:
+            failed += 1
+        elif item.get("updated_fields") or item.get("refreshed_evidence_fields"):
+            completed += 1
+        else:
+            no_progress += 1
+    return completed, no_progress, failed, source_unchecked, already_resolved, skipped
+
+
+def _append_bulk_fix_log(db, job, event: str, message: str, **progress) -> None:
+    """Persist repair logs in the same transaction as its checkpoint."""
+    from app.models import ScrapeRuntimeLog
+    job.log_count = (job.log_count or 0) + 1
+    db.add(ScrapeRuntimeLog(
+        runtime_job_id=job.runtime_job_id, sequence=job.log_count,
+        event=event, payload={"message": message, **progress},
+    ))
+
+
 async def _async_bulk_fix(runtime_job_id: str) -> None:
     """Run selected staged-course fixes in durable five-course batches."""
     from app.models import ScrapedCourse, ScrapeRuntimeJob
@@ -357,13 +428,65 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
         }
         target_fields.update(force_fields)
         university_id = int(job.university_id or 0)
-        persisted_summary = job.approval_summary or {}
-        results: list[dict] = list(persisted_summary.get("results") or [])
+        persisted_summary = (
+            dict(job.approval_summary)
+            if isinstance(job.approval_summary, dict)
+            else {}
+        )
+        summary_metadata = {
+            key: value
+            for key, value in persisted_summary.items()
+            if key not in {"counts", "results"}
+        }
+
+        def _build_approval_summary(
+            counts: dict[str, int], results_snapshot: list[dict]
+        ) -> dict:
+            return {
+                **summary_metadata,
+                "counts": counts,
+                "results": results_snapshot,
+            }
+
+        results: list[dict] = []
+        result_index_by_id: dict[int, int] = {}
+        for existing_item in persisted_summary.get("results") or []:
+            if isinstance(existing_item, dict):
+                _upsert_bulk_fix_result(results, result_index_by_id, existing_item)
         persisted_counts = persisted_summary.get("counts") or {}
-        completed = int(persisted_counts.get("completed") or job.imported or 0)
-        no_progress = int(persisted_counts.get("noProgress") or job.skipped or 0)
-        failed = int(persisted_counts.get("failed") or job.errors or 0)
-        source_unchecked = int(persisted_counts.get("sourceUnchecked") or 0)
+        if results:
+            base_completed = base_no_progress = base_failed = base_source_unchecked = 0
+            base_already_resolved = base_skipped = 0
+            (
+                completed,
+                no_progress,
+                failed,
+                source_unchecked,
+                already_resolved,
+                skipped,
+            ) = _summarize_bulk_fix_results(results)
+        else:
+            base_completed = int(persisted_counts.get("completed") or job.imported or 0)
+            base_no_progress = int(persisted_counts.get("noProgress") or job.skipped or 0)
+            base_failed = int(persisted_counts.get("failed") or job.errors or 0)
+            base_source_unchecked = int(persisted_counts.get("sourceUnchecked") or 0)
+            base_already_resolved = int(persisted_counts.get("alreadyResolved") or 0)
+            base_skipped = int(persisted_counts.get("skipped") or 0)
+            (
+                completed,
+                no_progress,
+                failed,
+                source_unchecked,
+                already_resolved,
+                skipped,
+            ) = (
+                base_completed,
+                base_no_progress,
+                base_failed,
+                base_source_unchecked,
+                base_already_resolved,
+                base_skipped,
+            )
         from app.services.source_timeout import is_source_unchecked
         resume_at = min(max(int(job.current or 0), 0), len(ids))
 
@@ -378,15 +501,20 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
             job.status = "stopped"
             job.completed_at = job.completed_at or datetime.now(timezone.utc)
             job.error_message = job.error_message or "Stopped by user"
-            job.approval_summary = {
-                "counts": {
+            job.imported = completed
+            job.skipped = no_progress
+            job.errors = failed
+            job.approval_summary = _build_approval_summary(
+                {
                     "queued": 0, "running": 0, "completed": completed,
                     "noProgress": no_progress, "failed": failed,
                     "sourceUnchecked": source_unchecked,
+                    "alreadyResolved": already_resolved,
+                    "skipped": skipped,
                     "remaining": max(0, len(ids) - int(job.current or 0)),
                 },
-                "results": list(results),
-            }
+                list(results),
+            )
             await db.commit()
             return True
 
@@ -394,19 +522,24 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
             if await acknowledge_stop():
                 return
             chunk = ids[offset : offset + 5]
-            job.approval_summary = {
-                "counts": {
+            job.approval_summary = _build_approval_summary(
+                {
                     "queued": len(ids) - offset - len(chunk),
                     "running": len(chunk),
                     "completed": completed,
                     "noProgress": no_progress,
                     "failed": failed,
                     "sourceUnchecked": source_unchecked,
+                    "alreadyResolved": already_resolved,
+                    "skipped": skipped,
                 },
-                "results": results,
-            }
+                list(results),
+            )
             job.current = offset
             job.heartbeat_at = datetime.now(timezone.utc)
+            _append_bulk_fix_log(db, job, "progress",
+                f"Checking {len(chunk)} existing rows against official sources",
+                current=offset, total=len(ids), course_ids=chunk)
             await db.commit()
 
             try:
@@ -441,6 +574,10 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                         for course_id in chunk
                     ]
                 }
+            # Extraction may roll back internally or raise after a rollback.
+            # Reload the log sequence explicitly; expired ORM attributes must
+            # never initiate synchronous IO while recording the result.
+            await db.refresh(job, attribute_names=["log_count", "runtime_job_id"])
             for result in part.get("results") or []:
                 item = {
                     **result,
@@ -472,10 +609,8 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                         "already_resolved"
                         if item.get("reason_code") == "already_resolved" else "skipped"
                     )
-                    no_progress += 1
                 elif not item.get("ok") and "no course_website" in str(item.get("error") or ""):
                     item["outcome"] = "no_progress"
-                    no_progress += 1
                 elif is_source_unchecked(item):
                     # The official page was not read within its time budget.
                     # Saved values are unchanged and the source is unchecked;
@@ -485,59 +620,83 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
                         "reason",
                         "Official page check reached its time budget; saved values were left unchanged.",
                     )
-                    no_progress += 1
-                    source_unchecked += 1
                 elif not item.get("ok"):
                     item["outcome"] = "failed"
-                    failed += 1
                 elif item.get("made_progress", (
                     bool(item.get("updated_fields"))
                     or bool(item.get("refreshed_evidence_fields"))
                 )):
                     item["outcome"] = "completed"
-                    completed += 1
                 else:
                     item["outcome"] = "no_progress"
                     item.setdefault(
                         "reason",
                         "Requested target fields and selected evidence were unchanged",
                     )
-                    no_progress += 1
-                results.append(item)
+                _upsert_bulk_fix_result(results, result_index_by_id, item)
+                _append_bulk_fix_log(db, job, "course_result",
+                    f"Row {item.get('id')}: {item.get('outcome')}",
+                    course_id=item.get("id"), outcome=item.get("outcome"))
+
+            (
+                res_completed,
+                res_no_progress,
+                res_failed,
+                res_source_unchecked,
+                res_already_resolved,
+                res_skipped,
+            ) = _summarize_bulk_fix_results(results)
+            completed = base_completed + res_completed
+            no_progress = base_no_progress + res_no_progress
+            failed = base_failed + res_failed
+            source_unchecked = base_source_unchecked + res_source_unchecked
+            already_resolved = base_already_resolved + res_already_resolved
+            skipped = base_skipped + res_skipped
 
             job.current = min(offset + len(chunk), len(ids))
             job.imported = completed
             job.skipped = no_progress
             job.errors = failed
             job.heartbeat_at = datetime.now(timezone.utc)
-            job.approval_summary = {
-                "counts": {
+            job.approval_summary = _build_approval_summary(
+                {
                     "queued": max(0, len(ids) - job.current),
                     "running": 0,
                     "completed": completed,
                     "noProgress": no_progress,
                     "failed": failed,
                     "sourceUnchecked": source_unchecked,
+                    "alreadyResolved": already_resolved,
+                    "skipped": skipped,
                 },
-                "results": list(results),
-            }
+                list(results),
+            )
+            _append_bulk_fix_log(db, job, "progress",
+                f"Updated {completed} existing rows; {no_progress} without verified progress; {failed} failed",
+                current=job.current, total=len(ids), imported=completed,
+                skipped=no_progress, errors=failed, sourceUnchecked=source_unchecked)
             await db.commit()
 
         if await acknowledge_stop():
             return
         job.status = "completed" if failed == 0 else "completed_with_errors"
         job.completed_at = datetime.now(timezone.utc)
-        job.approval_summary = {
-            "counts": {
+        job.approval_summary = _build_approval_summary(
+            {
                 "queued": 0,
                 "running": 0,
                 "completed": completed,
                 "noProgress": no_progress,
                 "failed": failed,
                 "sourceUnchecked": source_unchecked,
+                "alreadyResolved": already_resolved,
+                "skipped": skipped,
             },
-            "results": results,
-        }
+            list(results),
+        )
+        _append_bulk_fix_log(db, job, "done",
+            f"Updated {completed} existing rows; {failed} failed; {source_unchecked} sources unchecked. Nothing published.",
+            current=job.current, total=len(ids), imported=completed, errors=failed)
         await db.commit()
 
 
@@ -747,6 +906,16 @@ def bulk_fix_staged_courses(self, runtime_job_id: str) -> dict:  # noqa: ANN001
         except Exception:
             pass
         return {"ok": False, "id": runtime_job_id, "error": str(exc)}
+    except BaseException as exc:
+        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+            raise
+        log.error("bulk_fix_staged_courses BaseException id=%s: %s", runtime_job_id, exc)
+        try:
+            _sync_dispose()
+            _run_in_fresh_loop(_mark_failed(runtime_job_id, f"BaseException: {exc}"))
+        except Exception:
+            pass
+        return {"ok": False, "id": runtime_job_id, "error": f"BaseException: {exc}"}
     finally:
         _immediate_requeue_hook()
 

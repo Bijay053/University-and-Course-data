@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
-SCHEMA = 1
+SCHEMA = 2
 
 
 def is_course(url):
@@ -86,10 +86,17 @@ def english_facts(html, url):
     text = sections[0].get_text(" ", strip=True)
     matches = list(re.finditer(
         r"\bminimum level of ([4-9](?:\.0|\.5)?) IELTS\s*"
-        r"\(and minimum of ([4-9](?:\.0|\.5)?) in each element\)", text, re.I))
+        r"\(and minimum of ([4-9](?:\.0|\.5)?) in each element\)"
+        r"|\bIELTS(?:\s+score)?\s+(?:for\s+international\s+applicants\s+is|of)\s+"
+        r"([4-9](?:\.0|\.5)?)\s*\(\s*(?:with\s+)?no\s+(?:less|lower)\s+than\s+"
+        r"([4-9](?:\.0|\.5)?)\s+in\s+(?:each|any|every)\s+(?:component|element|band)\s*\)",
+        text, re.I))
     if len(matches) != 1:
         return None
-    overall, floor = map(float, matches[0].groups())
+    groups = [g for g in matches[0].groups() if g is not None]
+    if len(groups) != 2:
+        return None
+    overall, floor = map(float, groups)
     if floor > overall:
         return None
     return {"ielts_overall": overall, **{

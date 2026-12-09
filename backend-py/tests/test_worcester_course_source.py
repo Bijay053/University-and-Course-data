@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.services.worcester_course_source import materialize_english, english_facts
+from app.services.worcester_course_source import SCHEMA, materialize_english, english_facts
 
 URL = "https://www.worcester.ac.uk/courses/advanced-clinical-practice-msc?option=chosen"
 QUOTE = ("Students whose first language is not English are required to demonstrate "
@@ -156,8 +156,138 @@ async def test_stale_worcester_source_is_refreshed_once(monkeypatch):
     reader = AsyncMock(return_value=deepcopy(old))
     first = await cache.cached_source(service, "thread", "turn", "owner", URL,
                                      "https://www.worcester.ac.uk", reader, 1)
-    assert first["_worcesterEnglishSchema"] == 1
+    assert first["_worcesterEnglishSchema"] == SCHEMA
     assert reader.await_count == 1
     await cache.cached_source(service, "thread", "turn", "owner", URL,
                               "https://www.worcester.ac.uk", reader, 1)
     assert reader.await_count == 1
+
+
+def test_worcester_english_facts_matches_no_less_than_each_component():
+    data = state()
+    new_content = (
+        "<p>The IELTS score for international applicants is 6.0 "
+        "(with no less than 5.5 in each component).</p>"
+    )
+    for entry in (data["routing"]["mappedEntry"], data["course"]["options"][0]):
+        items = entry["entryRequirements"]["additionalRequirements"][1]["value"]["accordionItem"]
+        items[1]["content"] = new_content
+    html = page(data)
+    facts = english_facts(html, URL)
+    assert facts is not None
+    scores, quote = facts
+    assert scores == {
+        "ielts_overall": 6.0,
+        "ielts_listening": 5.5,
+        "ielts_reading": 5.5,
+        "ielts_writing": 5.5,
+        "ielts_speaking": 5.5,
+    }
+    assert "no less than 5.5 in each component" in quote
+
+
+def test_english_test_extracts_score_before_ielts_and_no_less_than_component():
+    from app.services.scraper.extractors.english_test import _ielts
+
+    ai_msc = (
+        "Students whose first language is not English are required to demonstrate "
+        "proficiency to a minimum level of 6.5 IELTS (and minimum of 5.5 in each "
+        "element) or equivalent."
+    )
+    assert _ielts(ai_msc) == {
+        "overall": 6.5,
+        "listening": 5.5,
+        "reading": 5.5,
+        "writing": 5.5,
+        "speaking": 5.5,
+    }
+
+    sport_msc = (
+        "International students require IELTS of 6.5 "
+        "(with no less than 5.5 in any component) or equivalent."
+    )
+    assert _ielts(sport_msc) == {
+        "overall": 6.5,
+        "listening": 5.5,
+        "reading": 5.5,
+        "writing": 5.5,
+        "speaking": 5.5,
+    }
+
+
+def test_requirement_status_verifies_no_less_than_each_or_any_component():
+    from app.services.scraper.requirement_status import build_requirement_status
+
+    for snippet in (
+        "The IELTS score for international applicants is 6.0 (with no less than 5.5 in each component).",
+        "International students require IELTS of 6.5 (with no less than 5.5 in any component) or equivalent.",
+    ):
+        row = SimpleNamespace(
+            ielts_overall=6.5 if "6.5" in snippet else 6.0,
+            ielts_listening=5.5,
+            ielts_reading=5.5,
+            ielts_writing=5.5,
+            ielts_speaking=5.5,
+            academic_score=None,
+            score_type=None,
+            academic_level=None,
+            other_requirement=None,
+        )
+        ev = [{
+            "field_key": "ielts_overall",
+            "value": row.ielts_overall,
+            "method": "english.worcester_selected_option",
+            "source_url": URL,
+            "snippet": snippet,
+            "decision_status": "selected",
+        }]
+        status = build_requirement_status(row, evidence=ev, source_url=URL)
+        assert status["englishComponents"]["state"] == "verified"
+
+        wrong_row = SimpleNamespace(**{**row.__dict__, "ielts_listening": 6.0})
+        wrong_status = build_requirement_status(wrong_row, evidence=ev, source_url=URL)
+        assert wrong_status["englishComponents"]["state"] == "unknown"
+
+
+def test_supported_payload_retains_ielts_bands_proven_by_overall_evidence():
+    from app.services.assistant_source_fields import supported_payload
+
+    targets = {
+        "ielts_overall",
+        "ielts_listening",
+        "ielts_reading",
+        "ielts_writing",
+        "ielts_speaking",
+    }
+    payload = {
+        "ielts_overall": 6.5,
+        "ielts_listening": 5.5,
+        "ielts_reading": 5.5,
+        "ielts_writing": 5.5,
+        "ielts_speaking": 5.5,
+    }
+    proven_ev = {
+        "ielts_overall": {
+            "field_key": "ielts_overall",
+            "value": 6.5,
+            "confidence": 0.99,
+            "method": "english.worcester_selected_option",
+            "source_url": URL,
+            "snippet": "minimum level of 6.5 IELTS (and minimum of 5.5 in each element) or equivalent.",
+            "decision_status": "selected",
+        }
+    }
+    assert supported_payload(payload, targets, proven_ev, URL) == payload
+
+    overall_only_ev = {
+        "ielts_overall": {
+            "field_key": "ielts_overall",
+            "value": 6.5,
+            "confidence": 0.9,
+            "method": "regex",
+            "source_url": URL,
+            "snippet": "you will need to show that you have language skills at IELTS level 6.5 or equivalent.",
+            "decision_status": "selected",
+        }
+    }
+    assert supported_payload(payload, targets, overall_only_ev, URL) == {"ielts_overall": 6.5}

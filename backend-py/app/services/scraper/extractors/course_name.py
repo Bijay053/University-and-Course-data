@@ -26,7 +26,8 @@ _ACRONYMS = {
     "MBA", "BBA", "BA", "MA", "BS", "BSc", "MSc", "PhD", "ICT", "IT", "AI",
     "MD", "JD", "LLM", "LLB", "ME", "MEng", "MPH", "EMBA", "GDip", "GCert",
     "BEng", "BAcc", "BEd", "BCom", "BTech", "MEd", "MPhil", "MRes", "MCom",
-    "DPhil", "PGCert", "PGDip",
+    "DPhil", "PGCert", "PGDip", "PGCE", "PGDE", "QTS", "EYTS",
+    "FdA", "FdSc", "HNC", "HND", "TESOL", "BNurs", "MNurs",
     "MIT", "USQ", "CSU", "UTS", "ANU", "UNSW", "UoN", "RMIT",
     # Issue 3b: Roman numerals used in AQF course names (Certificate III,
     # Certificate IV, Diploma etc.). Without these, _smart_case title-cases

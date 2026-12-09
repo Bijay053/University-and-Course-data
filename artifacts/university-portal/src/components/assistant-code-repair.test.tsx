@@ -69,3 +69,56 @@ it("never offers release to staff or for a failed draft", async () => {
   expect((await screen.findAllByText(/unaffected control course/)).length).toBeGreaterThan(0);
   expect(screen.queryByTestId("button-release-code-repair-rep")).toBeNull();
 });
+
+it("shows rung badge, cross-university replay summary, and one-click rollback for auto-applied config", async () => {
+  const configApplied: CodeRepair = {
+    ...passed,
+    id: "cfg1",
+    status: "config_applied",
+    rung: "config_repair",
+    rungLabel: "Rung 2 · Config repair (university YAML recipe)",
+    canRelease: false,
+    canRollback: true,
+    release: { versionId: "cfg-123456" },
+    summary: {
+      rung: "config_repair",
+      risk: "low",
+      riskReason: "University-only YAML seed change",
+      crossUniversity: { universitiesChecked: 4, pagesReplayed: 12, droppedEligible: 0, newWrongValues: 0, passed: true },
+      cost: { tokens: 1500, usd: 0.012, elapsedSeconds: 42 },
+    },
+  };
+  const fetcher = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(json(configApplied))
+    .mockResolvedValueOnce(json({ ...configApplied, status: "rolled_back", canRollback: false }));
+  render(<AssistantCodeRepair jobId="job" repairRef={{ id: "cfg1", field: "config_yaml" }} />);
+  await screen.findByTestId("code-repair-rung-cfg1");
+  expect(screen.getByTestId("code-repair-cross-cfg1").textContent).toContain("4 universities");
+  fireEvent.click(screen.getByTestId("button-rollback-code-repair-cfg1"));
+  await waitFor(() => expect(screen.getByTestId("code-repair-status-cfg1").textContent).toBe("Rolled back"));
+  expect(String(fetcher.mock.calls[1][0])).toContain("/assistant/code-repairs/cfg1/rollback");
+});
+
+it("renders structured developer brief for escalated out-of-scope reports", async () => {
+  const escalated: CodeRepair = {
+    ...passed,
+    id: "esc1",
+    status: "escalated",
+    rung: "escalate",
+    rungLabel: "Rung 4 · Escalate to developer",
+    canRelease: false,
+    developerBrief: {
+      blockedBy: "Outside scraper/assistant scope (frontend ui)",
+      details: "Staff reported a button overflow on the history card.",
+      acceptanceCriteria: ["Hash badge wraps cleanly inside card"],
+      category: "frontend_ui",
+      markdown: "",
+    },
+  };
+  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json(escalated));
+  render(<AssistantCodeRepair jobId="job" repairRef={{ id: "esc1", field: "frontend_ui" }} />);
+  const brief = await screen.findByTestId("code-repair-brief-esc1");
+  expect(brief.textContent).toContain("Blocked By:");
+  expect(brief.textContent).toContain("Acceptance Criteria:");
+  expect(screen.queryByTestId("button-release-code-repair-esc1")).toBeNull();
+});

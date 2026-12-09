@@ -296,6 +296,16 @@ vi.mock("@workspace/api-client-react", () => ({
   useListUniversities: () => ({
     data: { data: [{ id: 7, name: "Batch University", country: "AU", city: "Sydney" }] },
   }),
+  getListApplicationReviewQueryKey: (params: unknown) => ["application-review", params],
+  useListApplicationReview: () => ({
+    data: { held: 0, excluded: 0, total: 0, reasonCounts: {}, rows: [], verificationComplete: true },
+    isLoading: false,
+    isFetching: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
+  useRecheckApplication: () => ({ mutate: vi.fn(), isPending: false }),
+  useConfirmApplication: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 vi.mock("@/hooks/use-toast", () => ({
@@ -2462,6 +2472,51 @@ describe("Scraping repair reviewer", () => {
       },
     });
   }, 10_000);
+
+  it("renders a completed bulk-fix banner as a warning when only sourceUnchecked > 0", async () => {
+    const review = initialReview();
+    localStorage.setItem("activeBulkFixJob", "time-limited-fix");
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/import/history") return jsonResponse([]);
+      if (url.startsWith("/api/courses?")) return jsonResponse({ total: 0 });
+      if (url.endsWith("/course-quality")) return jsonResponse({ courses: [] });
+      if (url === "/api/scrape/staged/repair-job?view=summary") return jsonResponse(review.courses);
+      if (url.startsWith("/api/scrape/staged/fix-jobs?")) return jsonResponse(null);
+      if (url === "/api/scrape/staged/fix-jobs/time-limited-fix") {
+        return jsonResponse({
+          jobId: "time-limited-fix",
+          sourceJobId: "repair-job",
+          targetFields: ["ielts_overall"],
+          status: "completed",
+          total: 2,
+          queued: 0,
+          running: 0,
+          completed: 0,
+          noProgress: 0,
+          failed: 0,
+          sourceUnchecked: 2,
+          processed: 2,
+          results: [],
+          errorMessage: null,
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    render(<ScrapingForTest initialReviewState={review} />);
+
+    const heading = await screen.findByText("Background Fix finished — review results");
+    const banner = heading.closest("div.rounded-lg.border");
+    expect(banner).not.toBeNull();
+    expect(banner?.className).toContain("border-orange-200");
+    expect(banner?.className).toContain("bg-orange-50");
+    expect(banner?.className).not.toContain("border-slate-200");
+    expect(banner?.querySelector("svg.text-orange-600")).not.toBeNull();
+    expect(banner?.querySelector("svg.text-slate-600")).toBeNull();
+    expect(within(banner as HTMLElement).getByText("2 not checked (time limit, values unchanged)")).toBeTruthy();
+  });
 });
 it("keeps the university conversation available for an opened review with zero pending rows", async () => {
   const jobId = "approved-review";

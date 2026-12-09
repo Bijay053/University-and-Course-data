@@ -38,6 +38,10 @@ def split_preservation(prompt):
 
 def scope(prompt, samples):
     """Resolve positive course scope without treating preservation as expansion."""
+    if re.search(r"\bpending\b", prompt, re.I) and not re.search(
+        r"\b(?:held|on hold|needs confirmation)\b", prompt, re.I
+    ):
+        samples = [r for r in samples if r.get("status") in (None, "pending", "review", "review_ready")]
     normal = lambda s: " ".join(re.findall(r"\w+", s.casefold()))
     positive, protected_text = split_preservation(prompt)
 

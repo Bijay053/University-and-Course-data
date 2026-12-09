@@ -106,12 +106,13 @@ async def claim(repair_id: str | None) -> dict | None:
                                    .with_for_update(skip_locked=True))).scalar_one_or_none()
         if repair is None:
             return None
+        from app.services.code_repair.workflow import _is_release_admin, now, release_token
         problem = None
         if not repair.release_token or not hmac.compare_digest(
                 repair.release_token, release_token(repair, settings.session_secret)):
-            problem = "The owner's release approval signature does not match this fix."
-        elif not repair.approved_by or not await live_owner(db, {"id": repair.approved_by}):
-            problem = "The approving owner is no longer an active owner."
+            problem = "The admin's release approval signature does not match this fix."
+        elif not repair.approved_by or not await _is_release_admin(db, {"id": repair.approved_by}):
+            problem = "The approving admin/owner is no longer an active admin."
         if problem:
             repair.status, repair.phase, repair.error = "release_failed", "Release refused", problem
             repair.updated_at = now()

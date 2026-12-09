@@ -18,6 +18,12 @@ vi.mock("@/components/scrape-prompt-assistant", () => ({
 import { LiveDiagnosticsPanel, LiveScrapeAssistant, LIVE_DIAGNOSTICS_POLL_MS, liveDiagnosticsUrl } from "./live-scrape-assistant";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); permissions.allowed = true; });
+
+it("uses the slot's progress for the same job instead of a stale diagnosis total", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(json(diag("slot", { processed: 0, total: 0 })));
+  render(<LiveScrapeAssistant jobId="slot" progress={{ current: 0, total: 20 }} />);
+  await waitFor(() => expect(screen.getByTestId("text-live-processed").textContent).toBe("0/20"));
+});
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const diag = (jobId: string, extra: Record<string, unknown> = {}) => ({
   jobId, status: "running", processed: 12, total: 40, elapsedSeconds: 130, coursesPerMinute: 5.5, etaSeconds: 300,

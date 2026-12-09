@@ -170,6 +170,29 @@ def _ielts(text: str) -> dict[str, float] | None:
         if 4 <= floor <= overall <= 9:
             return dict(overall=overall, listening=floor, reading=floor,
                         writing=floor, speaking=floor)
+    # Score-before-IELTS phrasing with an explicit uniform component floor:
+    # "minimum level of 6.5 IELTS (and minimum of 5.5 in each element)" or
+    # "6.5 IELTS (with no less than 5.5 in any component)".
+    m = re.search(
+        r"\b(?:minimum(?:\s+level)?\s+of\s+)?([4-9](?:\.[05])?)\s+"
+        r"(?:academic\s+)?ielts(?:\s+academic)?\s*\(\s*"
+        r"(?:and\s+|with\s+)?(?:(?:a\s+)?minimum(?:\s+of)?|no(?:t)?\s+(?:less|lower)\s+than|at\s+least)\s+"
+        r"([4-9](?:\.[05])?)\s+in\s+(?:each|every|any|all(?:\s+four)?)\s+"
+        r"(?:individual\s+)?(?:element|component|band|skill|section)s?\s*\)",
+        text,
+        re.I,
+    )
+    if m:
+        ov, mn = float(m.group(1)), float(m.group(2))
+        if 4 <= mn <= ov <= 9:
+            return {
+                "overall": ov,
+                "listening": mn,
+                "reading": mn,
+                "writing": mn,
+                "speaking": mn,
+            }
+
     # "Overall Academic IELTS band score of 6.0, with no band less than 6.0"
     # — common in embedded course JSON where "overall" precedes the test name.
     m = re.search(
@@ -227,7 +250,7 @@ def _ielts(text: str) -> dict[str, float] | None:
         r"(?:academic\s+)?ielts(?:\s+academic)?\s+"
         r"([0-9]+(?:\.[0-9]+)?)"
         r"[^0-9\n]{0,50}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+(?:score\s+)?(?:below|less\s+than|under|lower\s+than)|"
-        r"not\s+less\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
+        r"no(?:t)?\s+(?:less|lower)\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
         r"\s*([0-9]+(?:\.[0-9]+)?)",
         text,
         re.I,
@@ -248,7 +271,7 @@ def _ielts(text: str) -> dict[str, float] | None:
         r"([0-9]+(?:\.[0-9]+)?)"
         r"[^0-9\n]{0,60}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+"
         r"(?:score\s+)?(?:below|less\s+than|lower\s+than|under)|"
-        r"not\s+less\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
+        r"no(?:t)?\s+(?:less|lower)\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
         r"\s*([0-9]+(?:\.[0-9]+)?)",
         text,
         re.I,

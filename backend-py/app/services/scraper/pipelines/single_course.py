@@ -8522,6 +8522,7 @@ async def extract_course(
                         url=url,
                         fields=_af_fields_override,
                         timeout_s=_effective_ai_timeout,
+                        country=country,
                     ),
                     timeout=_effective_ai_timeout,
                 )

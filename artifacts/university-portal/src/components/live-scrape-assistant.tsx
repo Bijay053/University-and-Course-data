@@ -89,10 +89,10 @@ function Metric({ label, value, testId, warn }: { label: string; value: string; 
   );
 }
 
-export function LiveDiagnosticsPanel({ jobId, active = true, onTune }: { jobId: string; active?: boolean; onTune?: (prompt: string) => Promise<void> }) {
+export function LiveDiagnosticsPanel({ jobId, active = true, onTune, progress }: { jobId: string; active?: boolean; onTune?: (prompt: string) => Promise<void>; progress?: { current: number; total: number } }) {
   const { data, error, loading, retry } = useLiveDiagnostics(jobId, active);
   const [open, setOpen] = useState(false);
-  const processed = num(data?.processed), total = num(data?.total);
+  const processed = num(progress?.current ?? data?.processed), total = num(progress?.total ?? data?.total);
   const rate = num(data?.coursesPerMinute), eta = num(data?.etaSeconds);
   const hb = num(data?.heartbeatAgeSeconds);
   const issues = Array.isArray(data?.issues) ? data!.issues!.filter(i => i && typeof i.title === "string") : null;
@@ -236,6 +236,7 @@ function RuntimeControls({ runtime, onTune }: {
 }
 
 export type LiveScrapeAssistantProps = {
+  progress?: { current: number; total: number };
   jobId: string;
   onChanged?: () => void;
   onReviewJob?: (jobId: string) => void;
@@ -243,7 +244,7 @@ export type LiveScrapeAssistantProps = {
 };
 
 /** Live diagnosis + chat for one running job. Parent must key this by jobId. */
-export function LiveScrapeAssistant({ jobId, onChanged, onReviewJob, disabled }: LiveScrapeAssistantProps) {
+export function LiveScrapeAssistant({ jobId, onChanged, onReviewJob, disabled, progress }: LiveScrapeAssistantProps) {
   const [chatOpen, setChatOpen] = useState(false);
   const [chatVersion, setChatVersion] = useState(0);
   async function tune(prompt: string) {
@@ -257,7 +258,7 @@ export function LiveScrapeAssistant({ jobId, onChanged, onReviewJob, disabled }:
   }
   return (
     <div className="space-y-2 min-w-0" data-testid={`live-scrape-assistant-${jobId}`}>
-      <LiveDiagnosticsPanel jobId={jobId} onTune={disabled ? undefined : tune} />
+      <LiveDiagnosticsPanel jobId={jobId} onTune={disabled ? undefined : tune} progress={progress} />
       <button type="button" onClick={() => setChatOpen(o => !o)} aria-expanded={chatOpen}
         className="flex w-full items-center justify-between rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-800 hover:bg-slate-50"
         data-testid="button-toggle-live-assistant">

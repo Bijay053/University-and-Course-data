@@ -7,6 +7,79 @@
  */
 import * as zod from "zod";
 
+export const listApplicationReviewQueryOffsetDefault = 0;
+export const listApplicationReviewQueryOffsetMin = 0;
+
+export const listApplicationReviewQueryLimitDefault = 50;
+export const listApplicationReviewQueryLimitMax = 200;
+
+export const ListApplicationReviewQueryParams = zod.object({
+  universityId: zod.coerce.number().min(1),
+  offset: zod.coerce
+    .number()
+    .min(listApplicationReviewQueryOffsetMin)
+    .default(listApplicationReviewQueryOffsetDefault),
+  limit: zod.coerce
+    .number()
+    .min(1)
+    .max(listApplicationReviewQueryLimitMax)
+    .default(listApplicationReviewQueryLimitDefault),
+});
+
+export const ListApplicationReviewResponse = zod.object({
+  rows: zod.array(
+    zod.object({
+      id: zod.number().nullable(),
+      name: zod.string().nullable(),
+      url: zod.string().nullable(),
+      status: zod.string(),
+      reasonCodes: zod.array(zod.string()),
+      evidence: zod.record(zod.string(), zod.unknown()),
+      candidateEvidence: zod.array(zod.record(zod.string(), zod.unknown())),
+      sourceFailure: zod.record(zod.string(), zod.unknown()).nullable(),
+    }),
+  ),
+  total: zod.number(),
+  held: zod.number(),
+  excluded: zod.number(),
+  reasonCounts: zod.record(zod.string(), zod.number()),
+  catalogueBuckets: zod.record(zod.string(), zod.number()).nullable(),
+  catalogueUnaccounted: zod.number().nullable(),
+  verificationComplete: zod.boolean(),
+});
+
+export const RecheckApplicationParams = zod.object({
+  rowId: zod.coerce.number(),
+});
+
+export const RecheckApplicationQueryParams = zod.object({
+  universityId: zod.coerce.number().min(1),
+});
+
+export const RecheckApplicationResponse = zod.object({
+  rowId: zod.number(),
+  status: zod.string(),
+  bucket: zod.string(),
+  reasonCodes: zod.array(zod.string()),
+  published: zod.boolean(),
+});
+
+export const ConfirmApplicationParams = zod.object({
+  rowId: zod.coerce.number(),
+});
+
+export const ConfirmApplicationQueryParams = zod.object({
+  universityId: zod.coerce.number().min(1),
+});
+
+export const ConfirmApplicationResponse = zod.object({
+  rowId: zod.number(),
+  status: zod.string(),
+  bucket: zod.string(),
+  reasonCodes: zod.array(zod.string()),
+  published: zod.boolean(),
+});
+
 export const ListUniversitySourceAccessParams = zod.object({
   universityId: zod.coerce.number(),
 });
@@ -338,6 +411,18 @@ export const UpdateUniversityResponse = zod.object({
  */
 export const DeleteUniversityParams = zod.object({
   id: zod.coerce.number(),
+});
+
+/**
+ * @summary Count active published courses per university in one query
+ */
+export const getCourseCountsByUniversityResponseCountsMinOne = 0;
+
+export const GetCourseCountsByUniversityResponse = zod.object({
+  counts: zod.record(
+    zod.string(),
+    zod.number().min(getCourseCountsByUniversityResponseCountsMinOne),
+  ),
 });
 
 /**

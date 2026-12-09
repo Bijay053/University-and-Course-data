@@ -1,7 +1,8 @@
-"""Ask the model for a bounded extractor/YAML change from stored-page evidence.
+"""Ask the model for a bounded scraper/YAML repair plus a failing regression test.
 
-The model only proposes text edits. It never runs code, sees credentials or
-touches the live tree; every proposal is applied and judged in a sandbox.
+The model only proposes text edits and a standalone pytest regression test. It
+never runs code, sees credentials, touches existing tests, or modifies the live
+tree; every proposal is applied and judged in a namespace-jailed sandbox.
 """
 from __future__ import annotations
 
@@ -11,26 +12,38 @@ from pathlib import Path
 
 from app.services.assistant_field_anomalies import LABELS
 
-SYSTEM = """You fix bugs in a Python web-scraper's field extractors.
-You receive: the field that is wrong, real retained course pages (HTML excerpts),
-the wrong value the current extractor produces for each page, and the full text of
-the only files you may change (shared extractor modules and possibly the
-university's YAML recipe).
+SYSTEM = """You fix bugs in a Python university-course web scraper and Scrape Assistant backend.
+You receive:
+- The plain-English staff bug report and chosen repair rung (config_repair or code_repair)
+- Failing course pages / evidence excerpts (when available)
+- The full text of the ONLY files you may change
 
-Return JSON: {"diagnosis": str, "edits": [{"path": str, "find": str, "replace": str}],
-"explanation": str}.
+Return JSON:
+{
+  "diagnosis": str,
+  "explanation": str,
+  "risk": "low" | "medium" | "high",
+  "risk_reason": str,
+  "regression_test": str,
+  "edits": [{"path": str, "find": str, "replace": str}]
+}
+
 Rules:
-- Each "find" must be copied exactly from the given file and occur exactly once.
-- Make the smallest general fix: stop the extractor capturing non-field text. Never
-  hard-code a specific course, URL or expected value. Prefer cleaning/stopping at
-  boundaries over adding new sources.
-- Do not add imports other than re; do not use eval/exec/open/os/sys/subprocess/network.
-- A YAML change is preferred when the problem is specific to this university's page
-  layout and the recipe already has a suitable option; a code change when the shared
-  extractor is wrong for every site.
-- It is acceptable for the field to become empty when the page has no genuine value.
+- Each "find" must be copied verbatim from the given file and occur exactly once.
+- Make the smallest general fix. Never hard-code a specific course, URL, or university hostname
+  in shared Python code — per-university quirks belong ONLY in the university's YAML recipe.
+- Never edit any existing test file. Instead, put a standalone pytest test in "regression_test"
+  (imports + one or more def test_... functions) that FAILS before your edits and PASSES after.
+- Do not add imports other than standard-library text/typing helpers (re, unicodedata, html,
+  datetime, collections, typing); never use eval/exec/open/os/sys/subprocess/network.
+- Respect the mandatory eligibility rule: only full-time, on-campus, international options may
+  be staged; unclear/ambiguous/conflicting facts go to the hold state; never auto-publish.
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
+
+
+class RepairBudgetExceeded(RuntimeError):
+    pass
 
 
 def _excerpt(html: str, value) -> str:
@@ -48,47 +61,164 @@ def _excerpt(html: str, value) -> str:
     return re.sub(r"\s+", " ", snippet)[:3500]
 
 
-def build_prompt(field: str, examples: list[dict], files: dict[str, str], feedback: str | None) -> str:
-    parts = [f"Field: {field} ({LABELS.get(field, field)})", "", "Failing pages:"]
-    for item in examples[:6]:
-        parts.append(json.dumps({
-            "url": item["url"],
-            "storedValue": item.get("stored"),
-            "currentExtractorValue": item.get("baseline"),
-            "problem": item.get("reason"),
-        }, default=str))
-        parts.append("HTML excerpt: " + _excerpt(item["html"], item.get("baseline") or item.get("stored")))
-        parts.append("")
+def _select_file_windows(text: str, report: str, field: str, max_chars: int = 44_000) -> str:
+    """For large Python files, include imports plus windows around symbols matching the report."""
+    if len(text) <= max_chars:
+        return text
+    lines = text.splitlines(keepends=True)
+    keywords = {
+        w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", f"{report} {field}")
+        if w.lower() not in {
+            "that", "this", "with", "from", "when", "only", "into", "their", "have",
+            "should", "never", "must", "course", "courses", "university", "scrape",
+            "assistant", "repair", "code", "fix", "wrong", "still", "page", "pages",
+        }
+    }
+    scored: list[tuple[int, int]] = []
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        hits = sum(1 for kw in keywords if kw in low)
+        if hits:
+            bonus = 2 if re.match(r"^\s*(?:async\s+)?def\s+|^\s*_[A-Z_]+\s*=", line) else 0
+            scored.append((hits + bonus, idx))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+
+    ranges: list[tuple[int, int]] = [(0, min(80, len(lines)))]
+    budget = sum(len(lines[i]) for i in range(ranges[0][0], ranges[0][1]))
+    for _score, center in scored:
+        start = max(0, center - 35)
+        end = min(len(lines), center + 65)
+        if any(not (end < r0 or start > r1) for r0, r1 in ranges):
+            continue
+        chunk_len = sum(len(lines[i]) for i in range(start, end))
+        if budget + chunk_len > max_chars:
+            continue
+        ranges.append((start, end))
+        budget += chunk_len
+        if budget >= max_chars - 2000:
+            break
+    ranges.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in ranges:
+        if merged and s <= merged[-1][1] + 5:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    out = []
+    prev_end = 0
+    for s, e in merged:
+        if s > prev_end:
+            out.append(f"\n# ... [lines {prev_end + 1}-{s} omitted] ...\n")
+        out.append("".join(lines[s:e]))
+        prev_end = e
+    if prev_end < len(lines):
+        out.append(f"\n# ... [lines {prev_end + 1}-{len(lines)} omitted] ...\n")
+    return "".join(out)
+
+
+def build_prompt(
+    field: str,
+    examples: list[dict],
+    files: dict[str, str],
+    feedback: str | None,
+    *,
+    report: str = "",
+    rung: str = "code_repair",
+) -> str:
+    parts = [
+        f"Repair rung: {rung}",
+        f"Target domain/field: {field} ({LABELS.get(field, field)})",
+    ]
+    if report:
+        parts.append(f"Staff report: {report}")
+    parts.append("")
+    if examples:
+        parts.append("Failing pages / evidence:")
+        for item in examples[:6]:
+            parts.append(json.dumps({
+                "url": item.get("url"),
+                "storedValue": item.get("stored"),
+                "currentExtractorValue": item.get("baseline"),
+                "problem": item.get("reason"),
+            }, default=str))
+            if item.get("html"):
+                parts.append("HTML excerpt: " + _excerpt(item["html"], item.get("baseline") or item.get("stored")))
+            parts.append("")
     for path, text in files.items():
         parts.append(f"===== FILE {path} =====")
-        parts.append(text)
+        parts.append(_select_file_windows(text, report, field))
     if feedback:
         parts.append("")
         parts.append("Your previous attempt was rejected by the sandbox:\n" + feedback[:4000])
     return "\n".join(parts)
 
 
-async def draft(thread_id: str, field: str, examples: list[dict], root: Path,
-                allowed: list[str], feedback: str | None = None) -> dict:
-    """Return {"diagnosis", "edits", "explanation"}; raise on budget/provider failure."""
+async def draft(
+    thread_id: str,
+    field: str,
+    examples: list[dict],
+    root: Path,
+    allowed: list[str],
+    feedback: str | None = None,
+    *,
+    report: str = "",
+    rung: str = "code_repair",
+    cost_state: dict | None = None,
+) -> dict:
+    """Return {"diagnosis", "explanation", "risk", "risk_reason", "regression_test", "edits", "usage"}."""
     from app.config import settings
     from app.database import AsyncSessionLocal
     from app.services.ai.openai_client import _MODEL, _client
-    from app.services.scrape_agent_v2.spend import reserve, settle
+    from app.services.scrape_agent_v2.spend import estimate, rates, reserve, settle
 
-    files = {path: (root / path).read_text(encoding="utf-8") for path in allowed}
-    user = build_prompt(field, examples, files, feedback)
+    cost = cost_state if cost_state is not None else {"tokens": 0, "usd": 0.0}
+    max_tokens = int(getattr(settings, "assistant_code_repair_max_llm_tokens", 120_000))
+    max_usd = float(getattr(settings, "assistant_code_repair_max_usd", 1.50))
+    if cost["tokens"] >= max_tokens:
+        raise RepairBudgetExceeded(
+            f"Repair stopped: per-repair LLM token cap reached ({cost['tokens']:,} / {max_tokens:,} tokens)."
+        )
+    if cost["usd"] >= max_usd:
+        raise RepairBudgetExceeded(
+            f"Repair stopped: per-repair cost cap reached (${cost['usd']:.4f} / ${max_usd:.2f})."
+        )
+
+    files = {path: (root / path).read_text(encoding="utf-8") for path in allowed if (root / path).exists()}
+    user = build_prompt(field, examples, files, feedback, report=report, rung=rung)
     client = _client()
     if client is None:
         raise RuntimeError("The AI connection is not configured, so no repair could be drafted.")
-    receipt, prices = await reserve(AsyncSessionLocal, settings, thread_id, _MODEL,
-                                    {"system": SYSTEM, "user": user})
+
+    # Use spend reservation when DB is reachable; in standalone evals without DB, still enforce local caps.
+    receipt = prices = None
+    try:
+        receipt, prices = await reserve(AsyncSessionLocal, settings, thread_id, _MODEL,
+                                        {"system": SYSTEM, "user": user})
+    except Exception:
+        if thread_id != "eval-harness":
+            raise
+
     response = await client.with_options(max_retries=0).responses.create(
-        model=_MODEL, input=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-        text={"format": {"type": "json_object"}}, reasoning={"effort": "medium"},
-        max_output_tokens=12000, store=False, service_tier="default", timeout=240,
+        model=_MODEL,
+        input=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+        text={"format": {"type": "json_object"}},
+        reasoning={"effort": "medium"},
+        max_output_tokens=12000,
+        store=False,
+        service_tier="default",
+        timeout=240,
     )
-    await settle(AsyncSessionLocal, receipt, prices, response.usage)
+    if receipt is not None:
+        await settle(AsyncSessionLocal, receipt, prices, response.usage)
+
+    in_tok = int(getattr(response.usage, "input_tokens", 0) or 0)
+    out_tok = int(getattr(response.usage, "output_tokens", 0) or 0)
+    call_tokens = in_tok + out_tok
+    _, price_in, price_out = rates(settings)
+    call_usd = float(estimate(in_tok, out_tok, price_in, price_out))
+    cost["tokens"] = int(cost.get("tokens", 0)) + call_tokens
+    cost["usd"] = round(float(cost.get("usd", 0.0)) + call_usd, 6)
+
     if response.status != "completed":
         raise RuntimeError("The model did not finish drafting a repair.")
     try:
@@ -96,9 +226,16 @@ async def draft(thread_id: str, field: str, examples: list[dict], root: Path,
     except json.JSONDecodeError as exc:
         raise RuntimeError("The drafted repair was not valid JSON.") from exc
     edits = data.get("edits") if isinstance(data.get("edits"), list) else []
+    risk = str(data.get("risk") or "medium").lower()
+    if risk not in ("low", "medium", "high"):
+        risk = "medium"
     return {
         "diagnosis": str(data.get("diagnosis") or "")[:2000],
         "explanation": str(data.get("explanation") or "")[:2000],
+        "risk": risk,
+        "risk_reason": str(data.get("risk_reason") or "")[:500],
+        "regression_test": str(data.get("regression_test") or "")[:12000],
         "edits": [{"path": str(e.get("path") or ""), "find": e.get("find"), "replace": e.get("replace")}
                   for e in edits if isinstance(e, dict)],
+        "usage": {"inputTokens": in_tok, "outputTokens": out_tok, "totalTokens": call_tokens, "usd": call_usd},
     }

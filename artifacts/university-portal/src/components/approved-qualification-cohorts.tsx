@@ -35,7 +35,7 @@ export function ApprovedQualificationCohorts({ universities, onApplied }: {
 
   return <Can permission="staged.approve">
     <Card>
-      <CardHeader><CardTitle className="text-base">Refresh an approved Legal Technology cohort</CardTitle></CardHeader>
+      <CardHeader><CardTitle className="text-base">Refresh an approved course cohort</CardTitle></CardHeader>
       <CardContent className="space-y-3">
         <p className="text-sm text-muted-foreground">Already approved courses are not in pending Review. Find their original award cohort here, preview current official fees and campuses, then return it to Review without changing the published catalogue.</p>
         <div className="flex flex-wrap items-end gap-2">

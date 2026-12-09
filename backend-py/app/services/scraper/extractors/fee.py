@@ -636,6 +636,9 @@ def _maybe_compute_full_course(amount: int, fee_term: str, text: str) -> tuple[i
 
 
 def _normalize_fee_term(ctx: str, *, prefer_year_one: bool = False) -> str:
+    # An explicit module price is never annual, even beside an annual label.
+    if re.search(r"\bper\s+(?:\d+\s*[- ]\s*credits?\s+)?modules?\b", ctx, re.I):
+        return "Per Unit"
     # When the per-uni knob ``extraction.fees.prefer_year_one_over_total``
     # is set, a year-1 label near the amount means the operator wants the
     # value stored as Annual.  Must run BEFORE the total/full-course
@@ -1458,6 +1461,11 @@ def _candidates(text: str) -> Iterable[tuple[int, str, str]]:
         start = max(0, m.start() - 160)
         end = min(len(text), m.end() + 160)
         ctx = text[start:end]
+        before = max(text.rfind(mark, 0, m.start()) for mark in (".", ";", "\n")) + 1
+        boundaries = [p for mark in (".", ";", "\n") if (p := text.find(mark, m.end())) >= 0]
+        clause = text[before:min(boundaries) if boundaries else len(text)]
+        if re.search(r"\bpart[ -]*time\b", clause, re.I) and not re.search(r"\bfull[ -]*time\b", clause, re.I):
+            continue
         # Week 2 P6 — log-and-accept low values.  The historic floor of
         # 5_000 silently dropped pathway / TAFE / micro-credential courses;
         # we now reject only below 1_000 (clearly noise) or above 200_000
@@ -1615,12 +1623,21 @@ def _select_latest_explicit_dated_fee(
         r"visa|accommodation)\s+(?:charge|cost|fee|fees|payment)\b",
         re.IGNORECASE,
     )
+    part_time_re = re.compile(r"\bpart[\s-]*time\b", re.IGNORECASE)
+    full_time_re = re.compile(r"\bfull[\s-]*time\b", re.IGNORECASE)
+    per_module_or_credit_re = re.compile(
+        r"\bper\s+(?:\d+[\s-]*(?:credit|point)s?\s+)?(?:module|unit|credit|subject|paper|course\s+unit)s?\b"
+        r"|\bper\s+\d+\s*(?:credit|point)s?\b",
+        re.IGNORECASE,
+    )
 
     def eligible_clause(clause: str, amount: int) -> bool:
         return bool(
             1_000 <= amount <= 500_000
             and _INTL_CTX.search(clause)
             and re.search(r"\btuition\b|\bcost\s+of\s+study\b", clause, re.IGNORECASE)
+            and not (part_time_re.search(clause) and not full_time_re.search(clause))
+            and not per_module_or_credit_re.search(clause)
             and not _SCHOLARSHIP_CTX.search(clause)
             and not _ADDITIONAL_TRAINING_COST_CTX.search(clause)
             and not _CSP_DOMESTIC_CTX.search(clause)

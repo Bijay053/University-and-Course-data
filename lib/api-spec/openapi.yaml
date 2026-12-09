@@ -31,6 +31,48 @@ tags:
     description: Bulk upload/download
 
 paths:
+  /scrape/application-review:
+    get:
+      operationId: listApplicationReview
+      tags: [scraping]
+      parameters:
+        - {in: query, name: universityId, required: true, schema: {type: integer, minimum: 1}}
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        "200":
+          description: Separate held and excluded records, never the normal approval queue
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApplicationReview"}
+  /scrape/application-review/{rowId}/recheck:
+    parameters:
+      - {in: path, name: rowId, required: true, schema: {type: integer}}
+    post:
+      operationId: recheckApplication
+      tags: [scraping]
+      parameters:
+        - {in: query, name: universityId, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200":
+          description: Current source rechecked without releasing, approving or publishing
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApplicationRecheck"}
+  /scrape/application-review/{rowId}/confirm:
+    parameters:
+      - {in: path, name: rowId, required: true, schema: {type: integer}}
+    post:
+      operationId: confirmApplication
+      tags: [scraping]
+      parameters:
+        - {in: query, name: universityId, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200":
+          description: Staff confirmed a freshly verified offering into normal review; never publishes
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApplicationRecheck"}
   /universities/{universityId}/source-access:
     parameters:
       - in: path
@@ -255,6 +297,18 @@ paths:
         "204":
           description: Deleted
 
+  /courses/counts-by-university:
+    get:
+      operationId: getCourseCountsByUniversity
+      tags: [Courses]
+      summary: Count active published courses per university in one query
+      responses:
+        "200":
+          description: Active non-aliased course counts keyed by university ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UniversityCourseCounts"
   /courses:
     get:
       operationId: listCourses
@@ -1084,6 +1138,48 @@ paths:
         '503': {description: Private storage unavailable or uploads disabled}
 components:
   schemas:
+    ApplicationReviewRow:
+      type: object
+      required: [id, name, url, status, reasonCodes, evidence, candidateEvidence, sourceFailure]
+      properties:
+        id: {type: [integer, "null"]}
+        name: {type: [string, "null"]}
+        url: {type: [string, "null"]}
+        status: {type: string}
+        reasonCodes: {type: array, items: {type: string}}
+        evidence: {type: object, additionalProperties: true}
+        candidateEvidence: {type: array, items: {type: object, additionalProperties: true}}
+        sourceFailure: {type: [object, "null"], additionalProperties: true}
+    ApplicationReview:
+      type: object
+      required: [rows, total, held, excluded, reasonCounts, catalogueBuckets, catalogueUnaccounted, verificationComplete]
+      properties:
+        rows: {type: array, items: {$ref: "#/components/schemas/ApplicationReviewRow"}}
+        total: {type: integer}
+        held: {type: integer}
+        excluded: {type: integer}
+        reasonCounts: {type: object, additionalProperties: {type: integer}}
+        catalogueBuckets: {type: [object, "null"], additionalProperties: {type: integer}}
+        catalogueUnaccounted: {type: [integer, "null"]}
+        verificationComplete: {type: boolean}
+    ApplicationRecheck:
+      type: object
+      required: [rowId, status, bucket, reasonCodes, published]
+      properties:
+        rowId: {type: integer}
+        status: {type: string}
+        bucket: {type: string}
+        reasonCodes: {type: array, items: {type: string}}
+        published: {type: boolean}
+    UniversityCourseCounts:
+      type: object
+      required: [counts]
+      properties:
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
     UniversitySourceAccessPolicy:
       type: object
       additionalProperties: false

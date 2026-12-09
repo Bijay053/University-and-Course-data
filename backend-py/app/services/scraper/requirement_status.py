@@ -101,7 +101,7 @@ def _evidence_for(
                 for marker in (
                     "regex", "heading", "table", "pdf", "dom", "css", "xpath",
                     "json", "structured", "central", "searchstax", "selector",
-                    "static", "label", "entry_panel",
+                    "static", "label", "entry_panel", "selected_option",
                 )
             ):
                 continue
@@ -216,11 +216,12 @@ def _component_evidence_matches(field: str, value: Any, snippet: str) -> bool:
         ):
             return True
 
-    # Uniform floor: "minimum 5.5 in each component", "each band 6", or
-    # "no band less than 5.5". The score must be in the same bounded phrase.
+    # Uniform floor: "minimum 5.5 in each component", "each band 6",
+    # "no band less than 5.5", or "no less than 5.5 in each/any component".
+    # The score must be in the same bounded phrase.
     all_band = (
-        rf"(?:minimum(?:\s+of)?|at\s+least)\s+{score}\b[^.;:]{{0,24}}"
-        rf"\b(?:in\s+)?(?:each|every|all(?:\s+four)?)\s+(?:individual\s+)?"
+        rf"(?:minimum(?:\s+of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s+{score}\b[^.;:]{{0,24}}"
+        rf"\b(?:in\s+)?(?:each|every|any|all(?:\s+four)?)\s+(?:individual\s+)?"
         rf"(?:IELTS\s+)?(?:component|band|skill|section|element|sub[ -]?score)s?\b"
         rf"|\b(?:each|every|all(?:\s+four)?)\s+(?:individual\s+)?"
         rf"(?:IELTS\s+)?(?:component|band|skill|section|element|sub[ -]?score)s?\b"

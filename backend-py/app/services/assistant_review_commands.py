@@ -4,6 +4,60 @@ from sqlalchemy import select
 from app.models import ScrapedCourse, University
 
 
+async def filtered_review_read(service, thread_id, turn_id, run_id, ctx, prompt):
+    """Read the complete loaded review, preserving the requested predicate."""
+    text = prompt.strip().rstrip(".?!")
+    if not re.match(r"^(?:please\s+)?(?:how many|count|list|show)\b", text, re.I):
+        return False
+    if re.search(r"\b(?:fix|change|delete|remove|approve|publish|except|excluding)\b|https?://", text, re.I):
+        return False
+    # Only these explicit predicates are supported here. Never reinterpret
+    # arbitrary qualified queries as unfiltered row totals.
+    english = bool(re.search(r"\bunverified\s+IELTS\b", text, re.I))
+    intakes = bool(re.search(
+        r"\bintakes?\s+field\s+contains\s+(?:a\s+)?campus\s+or\s+location\s+name\b", text, re.I))
+    if not (english or intakes):
+        return False
+    rows = [r for r in ctx.get("samples", [])
+            if r.get("status") in (None, "pending", "review", "review_ready")]
+    from app.services.assistant_eligibility import scope
+    explicit = scope(prompt, rows)
+    if explicit or re.search(r"\b(?:row|record)\s*#?\s*\d+", prompt, re.I):
+        rows = explicit
+    if english:
+        rows = [r for r in rows if r.get("englishVerification") not in {"verified", "overall_only"}]
+        label = "pending review rows with IELTS verification missing, unknown or unverified"
+    else:
+        from app.services.assistant_field_anomalies import problem
+        locations = {str(r.get("location") or "").strip().casefold() for r in ctx.get("samples", [])}
+        locations.discard("")
+        def campus_in_intakes(row):
+            value = " ".join(str(x) for x in row.get("intakes") or [])
+            return bool(problem("intake_months", row.get("intakes"))) and bool(
+                re.search(r"\bcampus\b", value, re.I)
+                or any(re.search(r"(?<!\w)" + re.escape(place) + r"(?!\w)", value, re.I)
+                       for place in locations)
+            )
+        rows = [r for r in rows if campus_in_intakes(r)]
+        label = "pending review rows where intakes contain a campus label or a saved review location name"
+    limit_match = re.match(r"(?:please\s+)?(?:list|show)\s+(\d+)\b", text, re.I)
+    limit = min(200, max(1, int(limit_match.group(1)))) if limit_match else min(200, len(rows))
+    displayed = rows[:limit]
+    lines = [f"{len(rows)} rows matched. Filter: {label}."]
+    lines += [f"- Row {r['id']}: {r['name']}" + (
+        f" — IELTS {r.get('englishVerification') or 'unknown'}" if english
+        else f" — intakes: {r.get('intakes')!r}") for r in displayed]
+    if len(displayed) < len(rows):
+        lines.append(f"Showing {len(displayed)} of {len(rows)} matching rows.")
+    lines.append("Current review database only. No website was fetched and nothing was changed.")
+    await service.save_research_reply(thread_id, turn_id, run_id, {
+        "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
+        "content": "\n".join(lines), "actions": [], "sources": [],
+        "matchedRowIds": [r["id"] for r in rows], "matchedCount": len(rows),
+    }, detail="Filtered database-only review query completed.")
+    return True
+
+
 async def saved_ielts_status(service, thread_id, turn_id, run_id, ctx, prompt):
     """Explicit saved-value reads must not fall through to web research."""
     if not (
@@ -35,6 +89,11 @@ async def saved_ielts_status(service, thread_id, turn_id, run_id, ctx, prompt):
 
 
 async def handle_read_or_rule(service, thread_id, turn_id, run_id, ctx, prompt, messages):
+    from app.services.assistant_application_review import handle as application_review
+    if await application_review(service, thread_id, turn_id, run_id, ctx, prompt):
+        return True
+    if await filtered_review_read(service, thread_id, turn_id, run_id, ctx, prompt):
+        return True
     from app.services.assistant_pending_removal import handle as remove_pending
     if await remove_pending(service, thread_id, turn_id, run_id, ctx, prompt):
         return True
@@ -178,7 +237,9 @@ async def handle_read_or_rule(service, thread_id, turn_id, run_id, ctx, prompt, 
             counts = {}
             for row in rows:
                 counts[row.status] = counts.get(row.status, 0) + 1
-            content = "Current review database: " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())) + ". No website was fetched."
+            content = ("Current review database: " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items()))
+                       if counts else "0 rows matched. Filter: this job's review rows")
+            content += ". No website was fetched."
     await service.save_research_reply(thread_id, turn_id, run_id, {
         "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
         "content": content, "sources": [], "actions": [],

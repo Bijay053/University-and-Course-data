@@ -15,15 +15,25 @@ type RowDiff = {
 };
 export type CodeRepair = {
   id: string; field: string; fieldLabel: string; status: string; phase: string; error: string | null;
+  rung?: string; rungLabel?: string; proactive?: boolean;
   diagnosis: { reproduced?: number; affectedPages?: number; controlPages?: number; isolation?: string;
-    model?: { diagnosis?: string; explanation?: string } | null } | null;
+    model?: { diagnosis?: string; explanation?: string; risk?: string; risk_reason?: string } | null } | null;
+  summary?: {
+    rung?: string; rungLabel?: string; cause?: string; explanation?: string;
+    filesChanged?: string[]; risk?: string; riskReason?: string;
+    crossUniversity?: { universitiesChecked: number; pagesReplayed: number; droppedEligible: number; newWrongValues: number; passed: boolean };
+    cost?: { tokens: number; usd: number; elapsedSeconds: number };
+  } | null;
+  developerBrief?: { blockedBy: string; details: string; acceptanceCriteria: string[]; category: string; markdown: string } | null;
   patch: string | null; patchSha256: string | null; files: string[];
   validation: { passed?: boolean; reasons?: string[]; fixed?: number; controls?: number; rows?: RowDiff[];
+    crossUniversity?: { universitiesChecked: number; pagesReplayed: number; droppedEligible: number; newWrongValues: number; passed: boolean };
     tests?: { suites: string[]; total: number; newFailures: string[]; preexistingFailures: string[] } } | null;
   releaseRevision: string | null;
-  release: { error?: string; output?: string } | null;
+  release: { error?: string; output?: string; versionId?: string; rollbackId?: string } | null;
   reextraction: { updated: number; rows: { rowId: number; status: string; detail?: string }[] } | null;
   canRelease: boolean;
+  canRollback?: boolean;
 };
 
 const RUNNING = new Set(["queued", "diagnosing", "drafting", "validating", "release_approved", "releasing", "released", "reextracting"]);
@@ -31,7 +41,9 @@ const RUNNING = new Set(["queued", "diagnosing", "drafting", "validating", "rele
 const RELEASE_STATES = new Set(["release_approved", "releasing"]);
 const STATUS_TEXT: Record<string, string> = {
   queued: "Queued", diagnosing: "Diagnosing", drafting: "Drafting fix", validating: "Testing in sandbox",
-  passed: "Passed — awaiting owner release", failed: "No safe fix", no_code_change: "No code change needed",
+  passed: "Passed — awaiting admin release", failed: "No safe fix", no_code_change: "No code change needed",
+  config_applied: "Config auto-applied", rolled_back: "Rolled back", rollback_requested: "Rollback requested",
+  escalated: "Escalated — developer brief",
   release_approved: "Release approved", releasing: "Releasing", released: "Released", release_failed: "Release failed",
   reextracting: "Re-extracting pending rows", completed: "Completed",
 };
@@ -88,12 +100,36 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
     finally { if (mounted.current) { setBusy(false); setConfirming(false); } }
   };
 
+  const rollback = async () => {
+    if (!repair) return;
+    setBusy(true); setError("");
+    try {
+      const response = await fetch(`${url}/rollback`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      if (!response.ok) throw new Error(await getFetchErrorMessage(response));
+      const value = await readResponseJson<CodeRepair>(response);
+      if (value && mounted.current) { setRepair(value); }
+    } catch (e) { if (mounted.current) setError(String(e instanceof Error ? e.message : e)); }
+    finally { if (mounted.current) setBusy(false); }
+  };
+
   const v = repair?.validation;
+  const cross = repair?.summary?.crossUniversity ?? v?.crossUniversity;
+  const brief = repair?.developerBrief;
   return (
     <section className="mt-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-[12.5px] text-slate-900"
       aria-label="Scraper code repair" data-testid={`code-repair-${repairRef.id}`}>
-      <div className="flex items-center gap-2">
-        <span className="flex-1 font-medium">Scraper fix · {repair?.fieldLabel ?? repairRef.field}</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="flex-1 font-medium">
+          {repair?.proactive ? "Proactive repair · " : "Scraper fix · "}{repair?.fieldLabel ?? repairRef.field}
+        </span>
+        {repair?.rungLabel && (
+          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] text-slate-700" data-testid={`code-repair-rung-${repairRef.id}`}>
+            {repair.rungLabel}
+          </span>
+        )}
         <span className="rounded-full bg-sky-100 px-2 py-0.5 font-mono text-[10.5px]" data-testid={`code-repair-status-${repairRef.id}`}>
           {repair ? STATUS_TEXT[repair.status] ?? repair.status : "Loading"}
         </span>
@@ -101,7 +137,30 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
       {repair?.phase && <p className="mt-1 text-slate-700">{repair.phase}</p>}
       {repair?.error && <p role="alert" className="mt-1 text-red-700">{repair.error}</p>}
       {error && <p role="alert" className="mt-1 text-red-700">{error}</p>}
+      {brief && (
+        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 p-2.5 text-[12px]" data-testid={`code-repair-brief-${repairRef.id}`}>
+          <p className="font-medium text-amber-950">Developer Brief</p>
+          <p className="mt-1"><span className="font-medium">Blocked By: </span>{brief.blockedBy}</p>
+          <p className="mt-1 whitespace-pre-line"><span className="font-medium">Details: </span>{brief.details}</p>
+          <div className="mt-1">
+            <span className="font-medium">Acceptance Criteria:</span>
+            <ul className="list-disc pl-5">{brief.acceptanceCriteria.map((c, i) => <li key={i}>{c}</li>)}</ul>
+          </div>
+        </div>
+      )}
       {repair?.diagnosis?.model?.diagnosis && <p className="mt-2"><span className="font-medium">Diagnosis: </span>{repair.diagnosis.model.diagnosis}</p>}
+      {repair?.summary?.risk && (
+        <p className="mt-1 text-[11.5px] text-slate-700">
+          <span className="font-medium">Risk: </span>{repair.summary.risk}
+          {repair.summary.riskReason ? ` — ${repair.summary.riskReason}` : ""}
+          {repair.summary.cost ? ` · Cost: $${repair.summary.cost.usd.toFixed(4)} (${repair.summary.cost.tokens.toLocaleString()} tokens, ${repair.summary.cost.elapsedSeconds}s)` : ""}
+        </p>
+      )}
+      {cross && (
+        <p className="mt-1 text-[11.5px] text-slate-700" data-testid={`code-repair-cross-${repairRef.id}`}>
+          Cross-university replay: {cross.universitiesChecked} universities · {cross.pagesReplayed} snapshots · {cross.newWrongValues} new wrong value(s) · {cross.droppedEligible} dropped eligible course(s)
+        </p>
+      )}
       {v?.rows?.length ? (
         <div className="mt-2 overflow-x-auto">
           <table className="w-full text-left text-[11.5px]" data-testid={`code-repair-diff-${repairRef.id}`}>
@@ -132,11 +191,17 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
       {repair?.reextraction && <p className="mt-2 text-green-800">
         Re-extracted {repair.reextraction.updated} of {repair.reextraction.rows.length} affected pending rows. Nothing was approved or published.
       </p>}
-      {repair?.status === "passed" && !repair.canRelease && <p className="mt-2 text-slate-700">The portal owner must release this fix before it affects scraping.</p>}
-      {repair?.canRelease && (
-        <Button size="sm" className="mt-2 h-8 text-[12px]" disabled={busy} onClick={() => setConfirming(true)}
-          data-testid={`button-release-code-repair-${repairRef.id}`}>Release to production</Button>
-      )}
+      {repair?.status === "passed" && !repair.canRelease && <p className="mt-2 text-slate-700">An admin or portal owner must release this fix before it affects scraping.</p>}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {repair?.canRelease && (
+          <Button size="sm" className="h-8 text-[12px]" disabled={busy} onClick={() => setConfirming(true)}
+            data-testid={`button-release-code-repair-${repairRef.id}`}>Approve release</Button>
+        )}
+        {repair?.canRollback && (
+          <Button size="sm" variant="outline" className="h-8 text-[12px]" disabled={busy} onClick={() => void rollback()}
+            data-testid={`button-rollback-code-repair-${repairRef.id}`}>Rollback</Button>
+        )}
+      </div>
       <AlertDialog open={confirming} onOpenChange={open => !busy && setConfirming(open)}>
         <AlertDialogContent>
           <AlertDialogHeader>

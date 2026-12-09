@@ -10,6 +10,11 @@ ENGLISH_FIELDS = frozenset({
     "cambridge_accepted", "pte_accepted", "toefl_accepted",
 })
 SCALARS = (EXTRA_FIELDS | {"sub_category"} | ENGLISH_FIELDS) - {"english_requirements"}
+_ENGLISH_COMPONENT_PARENT = {
+    f"{test}_{skill}": f"{test}_overall"
+    for test in ("ielts", "pte", "toefl")
+    for skill in ("listening", "reading", "writing", "speaking")
+}
 
 
 def missing_payload(payload, row, fields, expand):
@@ -67,9 +72,26 @@ def supported_payload(payload, targets, evidence, source_url):
         if field not in SCALARS:
             continue
         proof = evidence.get(field) or {}
+        parent_component_proved = False
+        if not proof and field in _ENGLISH_COMPONENT_PARENT:
+            parent = evidence.get(_ENGLISH_COMPONENT_PARENT[field]) or {}
+            parent_norm = parent.get("normalized")
+            if isinstance(parent_norm, dict) and field in parent_norm:
+                proof = parent
+            elif field.startswith("ielts_") and parent.get("decision_status") == "selected":
+                from app.services.scraper.requirement_status import _component_evidence_matches
+                if _component_evidence_matches(field, value, str(parent.get("snippet") or "")):
+                    proof = parent
+                    parent_component_proved = True
         method = str(proof.get("method") or "").casefold()
         normalized = proof.get("normalized")
-        expected = normalized.get(field) if isinstance(normalized, dict) and field in normalized else proof.get("value")
+        expected = (
+            value
+            if parent_component_proved
+            else normalized.get(field)
+            if isinstance(normalized, dict) and field in normalized
+            else proof.get("value")
+        )
         try:
             official_url(proof.get("source_url") or source_url, source_url)
             confidence = float(proof.get("confidence") or 0)

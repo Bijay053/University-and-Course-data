@@ -18,9 +18,12 @@ import type {
 
 import type {
   AcademicRequirement,
+  ApplicationRecheck,
+  ApplicationReview,
   ApprovedQualificationCohorts,
   BulkUploadBody,
   BulkUploadResult,
+  ConfirmApplicationParams,
   CountByLabel,
   Course,
   CourseDetail,
@@ -39,6 +42,7 @@ import type {
   Fee,
   HealthStatus,
   Intake,
+  ListApplicationReviewParams,
   ListCoursesParams,
   ListScrapingChangesParams,
   ListStagedCoursesParams,
@@ -48,11 +52,13 @@ import type {
   QualificationRefreshInput,
   QualificationRefreshPreview,
   QualificationRefreshResult,
+  RecheckApplicationParams,
   Scholarship,
   ScrapingChange,
   ScrapingJob,
   StagedCourseGuidanceResponse,
   University,
+  UniversityCourseCounts,
   UniversityListResponse,
   UniversitySourceAccessEntry,
   UniversitySourceAccessInput,
@@ -71,6 +77,296 @@ type AwaitedInput<T> = PromiseLike<T> | T;
 type Awaited<O> = O extends AwaitedInput<infer T> ? T : never;
 
 type SecondParameter<T extends (...args: never) => unknown> = Parameters<T>[1];
+
+export const getListApplicationReviewUrl = (
+  params: ListApplicationReviewParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : value.toString());
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/scrape/application-review?${stringifiedParams}`
+    : `/api/scrape/application-review`;
+};
+
+export const listApplicationReview = async (
+  params: ListApplicationReviewParams,
+  options?: RequestInit,
+): Promise<ApplicationReview> => {
+  return customFetch<ApplicationReview>(getListApplicationReviewUrl(params), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getListApplicationReviewQueryKey = (
+  params?: ListApplicationReviewParams,
+) => {
+  return [
+    `/api/scrape/application-review`,
+    ...(params ? [params] : []),
+  ] as const;
+};
+
+export const getListApplicationReviewQueryOptions = <
+  TData = Awaited<ReturnType<typeof listApplicationReview>>,
+  TError = ErrorType<unknown>,
+>(
+  params: ListApplicationReviewParams,
+  options?: {
+    query?: UseQueryOptions<
+      Awaited<ReturnType<typeof listApplicationReview>>,
+      TError,
+      TData
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
+
+  const queryKey =
+    queryOptions?.queryKey ?? getListApplicationReviewQueryKey(params);
+
+  const queryFn: QueryFunction<
+    Awaited<ReturnType<typeof listApplicationReview>>
+  > = ({ signal }) =>
+    listApplicationReview(params, { signal, ...requestOptions });
+
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof listApplicationReview>>,
+    TError,
+    TData
+  > & { queryKey: QueryKey };
+};
+
+export type ListApplicationReviewQueryResult = NonNullable<
+  Awaited<ReturnType<typeof listApplicationReview>>
+>;
+export type ListApplicationReviewQueryError = ErrorType<unknown>;
+
+export function useListApplicationReview<
+  TData = Awaited<ReturnType<typeof listApplicationReview>>,
+  TError = ErrorType<unknown>,
+>(
+  params: ListApplicationReviewParams,
+  options?: {
+    query?: UseQueryOptions<
+      Awaited<ReturnType<typeof listApplicationReview>>,
+      TError,
+      TData
+    >;
+    request?: SecondParameter<typeof customFetch>;
+  },
+): UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+  const queryOptions = getListApplicationReviewQueryOptions(params, options);
+
+  const query = useQuery(queryOptions) as UseQueryResult<TData, TError> & {
+    queryKey: QueryKey;
+  };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
+
+export const getRecheckApplicationUrl = (
+  rowId: number,
+  params: RecheckApplicationParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : value.toString());
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/scrape/application-review/${rowId}/recheck?${stringifiedParams}`
+    : `/api/scrape/application-review/${rowId}/recheck`;
+};
+
+export const recheckApplication = async (
+  rowId: number,
+  params: RecheckApplicationParams,
+  options?: RequestInit,
+): Promise<ApplicationRecheck> => {
+  return customFetch<ApplicationRecheck>(
+    getRecheckApplicationUrl(rowId, params),
+    {
+      ...options,
+      method: "POST",
+    },
+  );
+};
+
+export const getRecheckApplicationMutationOptions = <
+  TError = ErrorType<unknown>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof recheckApplication>>,
+    TError,
+    { rowId: number; params: RecheckApplicationParams },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof recheckApplication>>,
+  TError,
+  { rowId: number; params: RecheckApplicationParams },
+  TContext
+> => {
+  const mutationKey = ["recheckApplication"];
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation &&
+      "mutationKey" in options.mutation &&
+      options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
+
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof recheckApplication>>,
+    { rowId: number; params: RecheckApplicationParams }
+  > = (props) => {
+    const { rowId, params } = props ?? {};
+
+    return recheckApplication(rowId, params, requestOptions);
+  };
+
+  return { mutationFn, ...mutationOptions };
+};
+
+export type RecheckApplicationMutationResult = NonNullable<
+  Awaited<ReturnType<typeof recheckApplication>>
+>;
+
+export type RecheckApplicationMutationError = ErrorType<unknown>;
+
+export const useRecheckApplication = <
+  TError = ErrorType<unknown>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof recheckApplication>>,
+    TError,
+    { rowId: number; params: RecheckApplicationParams },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationResult<
+  Awaited<ReturnType<typeof recheckApplication>>,
+  TError,
+  { rowId: number; params: RecheckApplicationParams },
+  TContext
+> => {
+  return useMutation(getRecheckApplicationMutationOptions(options));
+};
+
+export const getConfirmApplicationUrl = (
+  rowId: number,
+  params: ConfirmApplicationParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : value.toString());
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/scrape/application-review/${rowId}/confirm?${stringifiedParams}`
+    : `/api/scrape/application-review/${rowId}/confirm`;
+};
+
+export const confirmApplication = async (
+  rowId: number,
+  params: ConfirmApplicationParams,
+  options?: RequestInit,
+): Promise<ApplicationRecheck> => {
+  return customFetch<ApplicationRecheck>(
+    getConfirmApplicationUrl(rowId, params),
+    {
+      ...options,
+      method: "POST",
+    },
+  );
+};
+
+export const getConfirmApplicationMutationOptions = <
+  TError = ErrorType<unknown>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof confirmApplication>>,
+    TError,
+    { rowId: number; params: ConfirmApplicationParams },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof confirmApplication>>,
+  TError,
+  { rowId: number; params: ConfirmApplicationParams },
+  TContext
+> => {
+  const mutationKey = ["confirmApplication"];
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation &&
+      "mutationKey" in options.mutation &&
+      options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
+
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof confirmApplication>>,
+    { rowId: number; params: ConfirmApplicationParams }
+  > = (props) => {
+    const { rowId, params } = props ?? {};
+
+    return confirmApplication(rowId, params, requestOptions);
+  };
+
+  return { mutationFn, ...mutationOptions };
+};
+
+export type ConfirmApplicationMutationResult = NonNullable<
+  Awaited<ReturnType<typeof confirmApplication>>
+>;
+
+export type ConfirmApplicationMutationError = ErrorType<unknown>;
+
+export const useConfirmApplication = <
+  TError = ErrorType<unknown>,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof confirmApplication>>,
+    TError,
+    { rowId: number; params: ConfirmApplicationParams },
+    TContext
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseMutationResult<
+  Awaited<ReturnType<typeof confirmApplication>>,
+  TError,
+  { rowId: number; params: ConfirmApplicationParams },
+  TContext
+> => {
+  return useMutation(getConfirmApplicationMutationOptions(options));
+};
 
 export const getListUniversitySourceAccessUrl = (universityId: number) => {
   return `/api/universities/${universityId}/source-access`;
@@ -1119,6 +1415,86 @@ export const useDeleteUniversity = <
 > => {
   return useMutation(getDeleteUniversityMutationOptions(options));
 };
+
+/**
+ * @summary Count active published courses per university in one query
+ */
+export const getGetCourseCountsByUniversityUrl = () => {
+  return `/api/courses/counts-by-university`;
+};
+
+export const getCourseCountsByUniversity = async (
+  options?: RequestInit,
+): Promise<UniversityCourseCounts> => {
+  return customFetch<UniversityCourseCounts>(
+    getGetCourseCountsByUniversityUrl(),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
+};
+
+export const getGetCourseCountsByUniversityQueryKey = () => {
+  return [`/api/courses/counts-by-university`] as const;
+};
+
+export const getGetCourseCountsByUniversityQueryOptions = <
+  TData = Awaited<ReturnType<typeof getCourseCountsByUniversity>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: UseQueryOptions<
+    Awaited<ReturnType<typeof getCourseCountsByUniversity>>,
+    TError,
+    TData
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}) => {
+  const { query: queryOptions, request: requestOptions } = options ?? {};
+
+  const queryKey =
+    queryOptions?.queryKey ?? getGetCourseCountsByUniversityQueryKey();
+
+  const queryFn: QueryFunction<
+    Awaited<ReturnType<typeof getCourseCountsByUniversity>>
+  > = ({ signal }) =>
+    getCourseCountsByUniversity({ signal, ...requestOptions });
+
+  return { queryKey, queryFn, ...queryOptions } as UseQueryOptions<
+    Awaited<ReturnType<typeof getCourseCountsByUniversity>>,
+    TError,
+    TData
+  > & { queryKey: QueryKey };
+};
+
+export type GetCourseCountsByUniversityQueryResult = NonNullable<
+  Awaited<ReturnType<typeof getCourseCountsByUniversity>>
+>;
+export type GetCourseCountsByUniversityQueryError = ErrorType<unknown>;
+
+/**
+ * @summary Count active published courses per university in one query
+ */
+
+export function useGetCourseCountsByUniversity<
+  TData = Awaited<ReturnType<typeof getCourseCountsByUniversity>>,
+  TError = ErrorType<unknown>,
+>(options?: {
+  query?: UseQueryOptions<
+    Awaited<ReturnType<typeof getCourseCountsByUniversity>>,
+    TError,
+    TData
+  >;
+  request?: SecondParameter<typeof customFetch>;
+}): UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+  const queryOptions = getGetCourseCountsByUniversityQueryOptions(options);
+
+  const query = useQuery(queryOptions) as UseQueryResult<TData, TError> & {
+    queryKey: QueryKey;
+  };
+
+  return { ...query, queryKey: queryOptions.queryKey };
+}
 
 /**
  * @summary List courses

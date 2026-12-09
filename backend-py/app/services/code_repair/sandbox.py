@@ -126,7 +126,8 @@ def _risky_uses(tree: ast.AST) -> dict[str, int]:
 
 
 def check_python(path: str, before: str, after: str) -> None:
-    """Syntax plus a conservative no-new-capabilities check for extractor code."""
+    """Syntax, no-new-capabilities, and no per-university quirks in shared code."""
+    import re
     try:
         old_tree, new_tree = ast.parse(before), ast.parse(after)
     except SyntaxError as exc:
@@ -138,6 +139,15 @@ def check_python(path: str, before: str, after: str) -> None:
     grown = sorted(k for k, v in new_risky.items() if v > old_risky.get(k, 0))
     if grown:
         raise EditRejected(f"{path}: drafted code adds operations extractors may not perform: {', '.join(grown)}")
+    # Guardrail: per-university quirks belong in YAML, never in shared global Python modules.
+    if path.startswith("app/"):
+        host_re = re.compile(r"\b[a-z0-9-]+\.(?:ac\.uk|edu\.au|ac\.nz|edu\.my|edu\.sg|edu)\b", re.I)
+        added_hosts = {m.lower() for m in host_re.findall(after)} - {m.lower() for m in host_re.findall(before)}
+        if added_hosts:
+            raise EditRejected(
+                f"{path}: per-university hostnames ({', '.join(sorted(added_hosts))}) "
+                "must go in the university YAML recipe, never in shared Python code"
+            )
 
 
 def check_yaml(path: str, after: str) -> None:
@@ -148,6 +158,34 @@ def check_yaml(path: str, after: str) -> None:
         raise EditRejected(f"{path}: drafted YAML does not parse ({exc})") from exc
     if not isinstance(data, dict):
         raise EditRejected(f"{path}: drafted YAML must remain a mapping")
+
+
+GENERATED_TEST_PATH = "tests/test_assistant_generated_regression.py"
+
+
+def write_generated_test(root: Path, code: str) -> str:
+    """Write a newly generated failing regression test into an isolated test file.
+
+    Never edits or weakens any existing test file.
+    """
+    if not isinstance(code, str) or not code.strip():
+        raise EditRejected("Generated regression test is empty")
+    if len(code) > MAX_EDIT_CHARS:
+        raise EditRejected("Generated regression test is too large")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        raise EditRejected(f"Generated regression test has a syntax error ({exc.msg}, line {exc.lineno})") from exc
+    has_test_fn = any(
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
+        for n in tree.body
+    )
+    if not has_test_fn:
+        raise EditRejected("Generated regression test must define at least one test_ function")
+    target = root / GENERATED_TEST_PATH
+    target.write_text(code, encoding="utf-8")
+    os.chmod(target, 0o644)
+    return GENERATED_TEST_PATH
 
 
 def apply_edits(root: Path, edits: list[dict], allowed: list[str]) -> dict[str, tuple[str, str]]:
@@ -161,6 +199,9 @@ def apply_edits(root: Path, edits: list[dict], allowed: list[str]) -> dict[str, 
     files: dict[str, tuple[str, str]] = {}
     for edit in edits:
         path = str(edit.get("path") or "")
+        # Guardrail: never edit existing tests just to make them pass.
+        if path.startswith("tests/"):
+            raise EditRejected(f"{path}: existing test files may never be modified by an automatic repair")
         if path not in allowed or ".." in Path(path).parts:
             raise EditRejected(f"{path or 'An edit'} is outside the files this repair may change")
         find, replace = edit.get("find"), edit.get("replace")

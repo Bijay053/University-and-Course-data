@@ -1479,7 +1479,8 @@ async def discover_course_links(
         # heuristic — if we fetched it and it looks like a course, it IS
         # a course candidate, regardless of its URL depth.
         if ptype == "detail" and url not in found and not _yaml_listing_override:
-            slug_name = url.rstrip("/").rsplit("/", 1)[-1].replace("-", " ").replace("_", " ").title()
+            from app.services.scraper.extractors.course_name import _smart_case
+            slug_name = _smart_case(url.rstrip("/").rsplit("/", 1)[-1].replace("-", " ").replace("_", " "))
             found[url] = slug_name
             log.info("[DISCOVER] added self as candidate %s", url)
             if emit:
@@ -1623,11 +1624,11 @@ async def discover_course_links(
                     cp.search(urlparse(full).path) or cp.search(full)
                     for _, cp in _force_candidate_compiled
                 ):
-                    _slug_name = (
+                    from app.services.scraper.extractors.course_name import _smart_case
+                    _slug_name = _smart_case(
                         full.rstrip("/").rsplit("/", 1)[-1]
                         .replace("-", " ")
                         .replace("_", " ")
-                        .title()
                     )
                     found[full] = _slug_name
                     if len(found) >= max_courses:
@@ -2280,3 +2281,70 @@ async def discover_course_links(
         found = await _repair_plymouth_course_routes(found)
     raw = [{"url": u, "name": n} for u, n in list(found.items())[:max_courses]]
     return _dedup_year_variants(raw)
+
+
+_ARCHIVED_YEAR_SLUG_RE = re.compile(r"^(?P<base>.+)-(?P<year>20\d{2})/?$")
+
+
+def filter_archived_year_slugs(
+    links: list[dict],
+    *,
+    current_year: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Prefer current canonical course pages over archived year-suffixed slugs.
+
+    A link whose final path segment ends in ``-20XX`` (for example
+    ``/courses/pgce-secondary-2023`` or ``/courses/mba-...-2021``) is excluded
+    with reason ``archived_year_slug`` when:
+      1. Its un-suffixed canonical path (or a newer year-suffixed version) is
+         already present in ``links``, OR
+    A year alone never proves a course is archived: current catalogues may
+    retain old CMS slugs. Unmatched year-suffixed links remain eligible.
+
+    Returns ``(kept_links, excluded_entries)`` where each excluded entry carries
+    ``url``, ``name``, and ``reason="archived_year_slug"``.
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    ref_year = current_year if current_year is not None else _dt.now(_tz.utc).year
+
+    canonical_paths: set[str] = set()
+    newest_year_by_base: dict[str, int] = {}
+
+    def _norm_path(url: str) -> str:
+        p = urlparse(url)
+        return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}".lower()
+
+    for link in links:
+        norm = _norm_path(str(link.get("url") or ""))
+        m = _ARCHIVED_YEAR_SLUG_RE.match(norm)
+        if m:
+            base = m.group("base")
+            yr = int(m.group("year"))
+            if yr > newest_year_by_base.get(base, 0):
+                newest_year_by_base[base] = yr
+        else:
+            canonical_paths.add(norm)
+
+    kept: list[dict] = []
+    excluded: list[dict] = []
+    for link in links:
+        url = str(link.get("url") or "")
+        norm = _norm_path(url)
+        m = _ARCHIVED_YEAR_SLUG_RE.match(norm)
+        if m:
+            base = m.group("base")
+            yr = int(m.group("year"))
+            has_canonical = base in canonical_paths
+            has_newer_year = newest_year_by_base.get(base, 0) > yr
+            if has_canonical or has_newer_year:
+                excluded.append({
+                    "url": url,
+                    "name": link.get("name") or "",
+                    "reason": "archived_year_slug",
+                    "archived_year": yr,
+                    "canonical_present": has_canonical,
+                })
+                continue
+        kept.append(link)
+    return kept, excluded

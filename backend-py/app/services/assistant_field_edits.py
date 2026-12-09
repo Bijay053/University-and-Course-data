@@ -241,7 +241,7 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
                 # repair stops the same bug recurring on future scrapes.
                 from app.services.code_repair import workflow as code_repair
                 try:
-                    code_ref = await code_repair.start(service, thread_id, ctx, outcome["found"])
+                    code_ref = await code_repair.start(service, thread_id, ctx, outcome["found"], report=prompt)
                 except Exception:
                     logging.getLogger(__name__).exception("could not queue assistant code repair")
                     code_ref = None

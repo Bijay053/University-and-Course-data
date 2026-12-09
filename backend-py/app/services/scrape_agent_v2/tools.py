@@ -39,6 +39,9 @@ class DataTools:
                     "missing_intake": {"type":"boolean"}, "after_id": {"type":"integer"}}),
         definition("read_row", "Read one row, including its stored values and status.",
                    {"row_id": {"type":"integer"}}, ["row_id"]),
+        definition("check_application_eligibility",
+                   "Recheck a requested row against its current official page. Unclear rows are held, ineligible rows excluded; never approve, publish or release a hold.",
+                   {"row_id": {"type": "integer"}}, ["row_id"]),
         definition("verify_cricos","Check an Australian row's stored CRICOS code against the official register. Missing codes are unverified, never auto-rejected.",
                    {"row_id":{"type":"integer"}},["row_id"]),
         definition("read_audit", "Read the audit history for one permitted row.",
@@ -81,7 +84,11 @@ class DataTools:
                 "feeBasis": row.fee_term, "currency": row.currency, "feeYear": row.fee_year,
                 "ielts": row.ielts_overall, "source": row.course_website,
                 "eligibility": row.eligibility_status, "reason": row.rejection_reason,
-                "reviewedAt": row.reviewed_at, "jobId": row.scrape_job_id}
+                "reviewedAt": row.reviewed_at, "jobId": row.scrape_job_id,
+                "applicationEligibility": {
+                    k: v for k, v in ((row.extraction_method or {}).get("application_eligibility") or {}).items()
+                    if k != "evidence"
+                }}
 
     async def execute(self, name, args, call_id):
         schema = next((s["function"] for s in self.schemas if s["function"]["name"] == name), None)
@@ -159,7 +166,9 @@ class DataTools:
                 return {"ok":True,"rules":(uni.scrape_config or {}).get("assistant_rules",{})}
             if name == "query_rows":
                 if args.get("status"):
-                    base = base.where(ScrapedCourse.status == args["status"])
+                    requested_status = {"held": "needs_confirmation", "on hold": "needs_confirmation"}.get(
+                        args["status"], args["status"])
+                    base = base.where(ScrapedCourse.status == requested_status)
                 if args.get("name"):
                     from app.services.assistant_course_names import name_predicate
                     base = base.where(name_predicate(ScrapedCourse.course_name, args["name"]))
@@ -179,6 +188,19 @@ class DataTools:
             row = (await db.execute(base.where(ScrapedCourse.id == args["row_id"]).with_for_update())).scalar_one_or_none()
             if not row:
                 raise ValueError("Row is outside this provider or no longer exists")
+            if name == "check_application_eligibility":
+                if (row.status not in {"pending", "review", "review_ready", "needs_confirmation", "excluded"}
+                        or not re.search(r"\b(?:recheck|check|verify|repair|re.extract)\b", self.prompt, re.I)
+                        or re.match(r"^\s*(?:why|show|list|count|how many)\b", self.prompt, re.I)):
+                    return {"ok": False, "changed": False,
+                            "reason": "A recheck request for an unpublished review record is required."}
+                uni = await db.get(University, self.ctx["university_id"])
+                from app.services.scraper.application_persistence import verify_row
+                decision = await verify_row(db, row, uni.scrape_url, actor=str(actor.id))
+                await db.commit()
+                self.ctx["versions"][str(row.id)] = self.service.row_version(row)
+                return {"ok": True, "changed": True, "published": False,
+                        "row": self.serialize(row), "decision": decision}
             if name == "read_row":
                 self.ctx["versions"].setdefault(str(row.id),self.service.row_version(row))
                 return {"ok":True,"row":self.serialize(row)}
@@ -193,7 +215,9 @@ class DataTools:
                 evidence=(await db.execute(select(ScrapedFieldEvidence).where(
                     ScrapedFieldEvidence.scraped_course_id==row.id).order_by(
                     ScrapedFieldEvidence.created_at.desc()).limit(100))).scalars().all()
-                return {"ok":True,"evidence":[{"id":e.id,"field":e.field_key,"value":e.normalized_value,
+                return {"ok":True,"applicationEvidence": (
+                    (row.extraction_method or {}).get("application_eligibility") or {}).get("evidence", {}),
+                    "evidence":[{"id":e.id,"field":e.field_key,"value":e.normalized_value,
                     "source":e.source_url,"snippet":e.snippet,"confidence":e.confidence,
                     "validation":e.validation_status,"checkedAt":e.created_at} for e in evidence]}
             if name == "read_audit":

@@ -638,6 +638,26 @@ def _recovery_accounting(
         "recovery_unresolved": safe_total - safe_recovered,
     }
 
+def format_fast_mode_cap_message(
+    selected_count: int,
+    total_available: int,
+    *,
+    fast_mode: bool,
+) -> str:
+    """Format a clear discovery status line that surfaces Fast mode capping."""
+    if fast_mode:
+        if total_available > selected_count:
+            return (
+                f"Fast mode: first {selected_count} of {total_available} "
+                f"candidate links (capped; run a full scrape for the entire catalogue)."
+            )
+        return (
+            f"Fast mode: capped at {selected_count} candidate links "
+            f"(run a full scrape for the entire catalogue)."
+        )
+    return f"Read {selected_count} candidate links from the official source."
+
+
 def _record_skip(
     summary: dict[str, Any],
     skip_reasons: dict[str, int],
@@ -2696,6 +2716,9 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
     # Terminal events ("complete"/"error"/"stopped") and full buffers trigger
     # an immediate flush so the final status row is always persisted.
     _emit_buf: list[dict] = []
+    _catalogue_inventory: list[dict] = []
+    _catalogue_outcomes: dict[str, dict] = {}
+    _application_coverage = None
     _emit_flush_lock = asyncio.Lock()
     _EMIT_FLUSH_INTERVAL: float = 0.8   # seconds between background flushes
     _EMIT_FLUSH_BATCH: int = 30         # also flush when buffer hits this size
@@ -2740,6 +2763,18 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
     _emit_flush_task = asyncio.create_task(_emit_flush_loop())
 
     async def emit(event: str, message: str, **kw):
+        _url = kw.get("url")
+        _kind = kw.get("kind") or event
+        if _url and _kind in {"staged", "skipped", "extract_error", "stage_error", "sweep_recovered"}:
+            _outcome = ("staged" if _kind in {"staged", "sweep_recovered"}
+                        else "skipped" if _kind == "skipped" else "error")
+            _catalogue_outcomes[str(_url).rstrip("/")] = {
+                "outcome": _outcome, "reason": kw.get("reason") or _outcome,
+                "reason_codes": kw.get("reason_codes", []),
+                "eligibility_verified": _outcome == "staged",
+            }
+            if kw.get("bucket") in {"held", "excluded"}:
+                _catalogue_outcomes[str(_url).rstrip("/")]["outcome"] = kw["bucket"]
         # Allocate the sequence number BEFORE awaiting — asyncio is cooperatively
         # scheduled so this read-then-increment is atomic between awaits.
         seq = _seq[0]
@@ -3806,11 +3841,16 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 replay, candidate_limit=max_courses,
             )
             links = [{"url": url, "name": ""} for url in catalogue["candidates"]]
+            _cat_total = int(catalogue.get("total_candidates") or len(links))
             await emit(
                 "status",
-                f"[CATALOGUE] Read {len(links)} candidate links from the official source. "
+                f"[CATALOGUE] {format_fast_mode_cap_message(len(links), _cat_total, fast_mode=bool(job.fast_mode))} "
                 "Course eligibility and field verification still follow.",
-                phase="discover", kind="official_catalogue_replay", count=len(links),
+                phase="discover",
+                kind="official_catalogue_replay",
+                count=len(links),
+                total_candidates=_cat_total,
+                fast_mode=bool(job.fast_mode),
             )
             _searchstax_cfg = None
             if not links:
@@ -4950,15 +4990,68 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 "unavailable; full discovery result remains usable"
             )
             _c1_links_for_cache = []
+        if not _targeted_retry and _uni_cfg.discovery.static_catalogue_urls:
+            from app.services.scraper.catalogue_inventory import read_static_catalogue
+            _inventory = await read_static_catalogue(
+                _uni_cfg.discovery.static_catalogue_urls, scrape_url,
+                _uni_cfg.discovery.allow_url_patterns, _uni_cfg.discovery.block_url_patterns,
+                max_courses=max_courses,
+                prefer_current_year_slug=_uni_cfg.discovery.prefer_current_year_slug,
+            )
+            links = _inventory["selected"]
+            _catalogue_inventory = _inventory["inventory"]
+            job.discovered_config = {
+                **(job.discovered_config or {}),
+                "catalogue_inventory": _catalogue_inventory,
+                "catalogue_total": _inventory["total"],
+            }
+            await emit("status", format_fast_mode_cap_message(
+                len(links), _inventory["total"], fast_mode=bool(job.fast_mode)),
+                phase="discover", kind="static_catalogue_inventory",
+                count=len(links), total_candidates=_inventory["total"])
+        if not _targeted_retry and links and _uni_cfg.discovery.prefer_current_year_slug:
+            from app.services.scraper.discovery import filter_archived_year_slugs as _filter_archived_slugs
+
+            links, _archived_excluded = _filter_archived_slugs(links)
+            for _arch in _archived_excluded:
+                _catalogue_outcomes[_arch["url"].rstrip("/")] = {
+                    "outcome": "excluded", "reason": "archived_year_slug",
+                }
+                # Discovery exclusions are not completed extraction skips.
+                _samples = skip_reason_samples.setdefault("archived_year_slug", [])
+                if len(_samples) < 25:
+                    _samples.append({
+                        "url": _arch["url"],
+                        "name": _arch.get("name") or "",
+                        "reason": "archived_year_slug",
+                    })
+                log.info(
+                    "[DISCOVER SKIP] archived_year_slug url=%s canonical_present=%s",
+                    _arch["url"],
+                    _arch.get("canonical_present"),
+                )
+            if _archived_excluded:
+                await emit(
+                    "status",
+                    f"[DISCOVER] Excluded {len(_archived_excluded)} archived year-suffixed course slug(s) in favour of current pages",
+                    phase="discover",
+                    count=len(_archived_excluded),
+                    reason="archived_year_slug",
+                )
         log.info(
             "Discovered %d raw candidate course link(s) for %s",
             len(links), uni_name,
         )
         await emit(
             "status",
-            f"Discovered {len(links)} raw candidate course link(s)",
+            (
+                format_fast_mode_cap_message(len(links), len(links), fast_mode=True)
+                if job.fast_mode
+                else f"Discovered {len(links)} raw candidate course link(s)"
+            ),
             phase="discover",
             count=len(links),
+            fast_mode=bool(job.fast_mode),
         )
         # Update progress counters so UI sees total_found (pre-filter for now;
         # overwritten after must_contain below with the post-filter count).
@@ -6639,6 +6732,8 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         _selected_retry_policy = (job.request_payload or {}).get("selectiveRetry") or {}
         from app.services.scrape_runtime_controls import RuntimeGate, generation
         sem = RuntimeGate(runtime_job_id, _effective_parallel, generation(job))
+        from app.services.scraper.application_source import verification_gate
+        _application_gate_token = verification_gate.set(sem)
 
         async def _runtime_control_pulse():
             while True:
@@ -8206,7 +8301,9 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                             url=r.get("url"),
                         )
                     else:
-                        _skip_key = _record_skip(summary, skip_reasons, res.reason)
+                        _application_codes = res.extra.get("reason_codes", [])
+                        _skip_key = _record_skip(summary, skip_reasons,
+                                                 _application_codes[0] if _application_codes else res.reason)
                         # Collect sample URLs for category_landing_page_* sub-reasons
                         # so operators can diagnose root causes without reading raw logs.
                         if res.reason and res.reason.startswith("category_landing_page_"):
@@ -8222,6 +8319,8 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                             phase="stage",
                             kind="skipped",
                             reason=res.reason,
+                            bucket=res.extra.get("bucket"),
+                            reason_codes=_application_codes,
                             url=r.get("url"),
                         )
                 except Exception as exc:  # noqa: BLE001
@@ -9311,9 +9410,19 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         # Emit the terminal row only after the database count is authoritative.
         # Otherwise an in-memory staged count can produce a false success event
         # immediately before reconciliation proves that zero rows exist.
+        if _catalogue_inventory:
+            from app.services.scraper.application_inventory import finalize_inventory
+            _application_coverage = await finalize_inventory(
+                db, uni_id, runtime_job_id, _catalogue_inventory, _catalogue_outcomes,
+            )
+            await db.commit()
+            counts = _application_coverage["buckets"]
+            _done_msg += (f" | Application buckets: staged {counts['staged']}, held {counts['held']}, "
+                          f"excluded {counts['excluded']}, unaccounted {_application_coverage['unaccounted']}")
         await emit(
             "done",
             _done_msg,
+            application_coverage=_application_coverage,
             phase="complete",
             totalFound=summary.get("discovered", 0),
             imported=_total_imported,
@@ -9509,6 +9618,19 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                     if samples
                 },
             }
+        if _catalogue_inventory:
+            coverage = _application_coverage
+            if (not coverage["complete"] or not coverage["verification_complete"]) and job.status == "completed":
+                job.status = "completed_with_warnings"
+            job.discovered_config = {**(job.discovered_config or {}), "catalogue_coverage": coverage}
+            job.gate_skip_counts = {**(job.gate_skip_counts or {}), "catalogue_coverage": coverage["counts"]}
+            for entry in coverage["urls"]:
+                await emit("status",
+                    f"Catalogue URL: {entry['outcome']} — {entry.get('reason') or entry['outcome']}"
+                    + ("; year-suffixed page still advertised by the official catalogue"
+                       if entry.get("warnings") else ""),
+                    kind="catalogue_url_outcome", url=entry["url"],
+                    outcome=entry["outcome"], reason=entry.get("reason"), warnings=entry.get("warnings", []))
         if _dq_summary:
             job.gate_skip_counts = dict(job.gate_skip_counts or {})
             job.gate_skip_counts["data_quality"] = _dq_summary
@@ -10025,6 +10147,28 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 runtime_job_id, _rec_exc,
             )
 
+        # ── Proactive Scrape Assistant self-check ───────────────────────────
+        # Non-fatal: opens repair proposals automatically if defects are found.
+        try:
+            from app.services.code_repair.proactive import run_post_scrape_self_check
+            _proactive_summary = await run_post_scrape_self_check(
+                db,
+                university_id=uni_id,
+                job_id=runtime_job_id,
+                total_found=int(summary.get("total_found") or 0),
+                catalogue_report=summary.get("catalogue_coverage"),
+            )
+            if _proactive_summary.get("proposals"):
+                log.info(
+                    "[PROACTIVE] opened %d repair proposal(s) for run %s: %s",
+                    len(_proactive_summary["proposals"]), runtime_job_id, _proactive_summary["proposals"],
+                )
+        except Exception as _pro_exc:  # noqa: BLE001
+            log.warning(
+                "[PROACTIVE] post-scrape self-check failed for run %s (non-fatal): %s",
+                runtime_job_id, _pro_exc,
+            )
+
         return {"ok": finished_cleanly, "status": job.status, **summary}
     except VerificationBudgetExceeded:
         # The bounded wrapper records failed_degraded AFTER our finally block
@@ -10075,6 +10219,8 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         )
         return {"ok": False, "reason": job.error_message, **summary}
     finally:
+        if "_application_gate_token" in locals():
+            verification_gate.reset(_application_gate_token)
         if "_batch_stream" in locals():
             await _batch_stream.aclose()
         if "runtime_control_task" in locals():

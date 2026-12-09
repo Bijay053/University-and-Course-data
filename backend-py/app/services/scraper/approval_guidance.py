@@ -95,6 +95,11 @@ async def synchronize_updated_guidance(db, result):
     from sqlalchemy import inspect
     from sqlalchemy.orm.attributes import set_committed_value
     ids = list(result.scalars())
+    # Raw-SQL repair paths bypass mapper events. Fence exactly the IDs this
+    # UPDATE changed, using their post-update values and retaining audit proof.
+    if ids:
+        from app.services.scraper.application_bulk import enforce_updated_rows
+        await enforce_updated_rows(db, ids)
     loaded = {}
     for row in db.identity_map.values():
         if isinstance(row, ScrapedCourse):
