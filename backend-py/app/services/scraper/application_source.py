@@ -219,7 +219,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         excluded.append("domestic_only")
     elif (
         values.get("international_eligible") is False
-        and re.search(r"\b(?:home|uk(?:\s*/\s*eu)?)\s+(?:students?|fee)\b", page_text, re.I)
+        and re.search(r"\b(?:domestic|australian|home|uk(?:\s*/\s*eu)?)\s+(?:students?|fee|fees|citizens?|applicants?)\b", page_text, re.I)
         and not re.search(r"\binternational\s+(?:tuition\s+)?fees?\b", page_text, re.I)
     ):
         excluded.append("domestic_only")
