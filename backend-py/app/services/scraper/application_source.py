@@ -8,6 +8,12 @@ from datetime import datetime, timezone
 
 from bs4 import BeautifulSoup
 
+from .application_central import (
+    extract_table_fee_evidence,
+    has_international_fee_table,
+    verify_central_english,
+    verify_central_fee,
+)
 from .application_policy import VERSION, archived_url, dated_source, offering_metadata, sign_proof, values_of
 from .url_identity import canonical_course_url_key
 
@@ -188,7 +194,7 @@ def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = 
     return False
 
 
-def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = ""):
+def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = "", central_sources=None, home: str = ""):
     page_text = _norm_ws(root.get_text(" ", strip=True))
     page_text_lc = page_text.casefold()
     raw_text_lc = raw_text.casefold() if raw_text else ""
@@ -313,9 +319,17 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # ── 6. International tuition fee ─────────────────────────────────────────
     fee = text("international_fee")
     amount = values.get("international_fee")
-    if not fee and amount:
-        # Bounded page-text verification when extractor didn't emit a snippet:
-        # look for the exact amount near international/tuition fee context.
+    # Check structured multi-row scholarship/fee tables on the course page first
+    # (preferred over broad prose matching so discounted/wrong-row/ambiguous figures are never used).
+    has_intl_tbl = has_international_fee_table(root) if amount else False
+    tbl_ev = extract_table_fee_evidence(root, url, values, is_central=False) if has_intl_tbl else None
+    if tbl_ev is not None:
+        fee = tbl_ev["value"]
+        evidence["international_fee"] = [tbl_ev]
+        promoted.add("international_fee")
+    elif not fee and amount and not has_intl_tbl:
+        # Bounded page-text verification when extractor didn't emit a snippet AND
+        # the course page does not have an unresolvable/ambiguous multi-row fee table.
         amt_int = f"{int(float(amount)):,}" if float(amount).is_integer() else f"{float(amount):,.2f}"
         amt_raw = f"{float(amount):g}"
         m_fee = re.search(
@@ -326,6 +340,16 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             fee = m_fee.group(0).strip()
             evidence["international_fee"] = [{"value": fee, "snippet": fee, "source_url": url, "promoted": True}]
             promoted.add("international_fee")
+    if not fee and amount and central_sources:
+        c_fee_ev = verify_central_fee(central_sources, home or url, values, page_text)
+        if c_fee_ev is not None:
+            fee = c_fee_ev["value"]
+            evidence["international_fee"] = [c_fee_ev]
+            promoted.add("international_fee")
+            # An official central international fee confirms international eligibility when
+            # the course page itself did not mark the course domestic-only.
+            if "eligibility_unconfirmed" in reasons and "domestic_only" not in excluded:
+                reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
     numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
     amounts = {float(x.replace(",", "")) for x in re.findall(
         r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
@@ -385,13 +409,15 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         rf"(?<![\d.])(?:{re.escape(f'{float(ov_val):g}')}|{re.escape(f'{float(ov_val):.1f}')})(?![\d.])"
         if ov_val else r"(?!)"
     )
+    central_eng_text = ""
     if not english and ov_val:
+        _sc = r"(?:[^.\n]|\.(?=\d))"
         for _src_txt in (page_text, raw_text):
             if not _src_txt:
                 continue
             m_eng = re.search(
-                rf"(?:[^.\n]{{0,80}}\bielts\b[^.\n]{{0,240}}{ov_pat}[^.\n]{{0,120}}"
-                rf"|[^.\n]{{0,80}}{ov_pat}[^.\n]{{0,120}}\bielts\b[^.\n]{{0,80}})",
+                rf"(?:{_sc}{{0,80}}\bielts\b{_sc}{{0,240}}{ov_pat}{_sc}{{0,120}}"
+                rf"|{_sc}{{0,80}}{ov_pat}{_sc}{{0,120}}\bielts\b{_sc}{{0,80}})",
                 _src_txt, re.I,
             )
             if m_eng:
@@ -399,6 +425,12 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
                 evidence["ielts_overall"] = [{"value": english, "snippet": english, "source_url": url, "promoted": True}]
                 promoted.add("ielts_overall")
                 break
+    if not english and ov_val and central_sources:
+        c_eng_ev, central_eng_text = verify_central_english(central_sources, home or url, values, page_text)
+        if c_eng_ev is not None:
+            english = c_eng_ev["value"]
+            evidence["ielts_overall"] = [c_eng_ev]
+            promoted.add("ielts_overall")
     if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
     else:
@@ -421,8 +453,9 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         elif any(b is not None for b in bands):
             reasons.append("english_unconfirmed")
 
-    # Only reject secondary English tests if the structured IELTS snippet contradicts them
-    # (never unconditionally reject courses solely for also publishing PTE/TOEFL/Cambridge/Duolingo).
+    # Only reject secondary English tests if neither the course page nor a verified
+    # official central English page confirms them.
+    extra_eng_haystack = page_text + (" " + central_eng_text if central_eng_text else "")
     for extra_key, extra_kw in (
         ("pte_overall", r"\bpte\b|\bpearson\b"),
         ("toefl_overall", r"\btoefl\b"),
@@ -432,18 +465,19 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         extra_val = values.get(extra_key)
         if extra_val is not None:
             num_pat = rf"(?<![\d.]){re.escape(f'{float(extra_val):g}')}(?![\d.])"
-            if not (re.search(extra_kw, page_text, re.I) and re.search(num_pat, page_text)):
+            if not (re.search(extra_kw, extra_eng_haystack, re.I) and re.search(num_pat, extra_eng_haystack)):
                 reasons.append("english_unconfirmed")
 
-    # Preserve every confirmed/promoted source candidate.
-    flat = {k: {"source_url": url, "snippet": "\n".join(x["snippet"] for x in v),
+    # Preserve every confirmed/promoted source candidate (including official central page URLs).
+    flat = {k: {"source_url": (v[0].get("source_url") if v else None) or url,
+                "snippet": "\n".join(x["snippet"] for x in v),
                 "candidates": v} for k, v in evidence.items()}
     codes = list(dict.fromkeys(excluded or reasons))
     return {"bucket": "excluded" if excluded else "held" if reasons else "staged",
             "reason_codes": codes, "evidence": flat}
 
 
-def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None):
+def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None, central_sources=None):
     from app.services.scrape_assistant_tools import official_url
     values = values_of(payload)
     base = {"version": VERSION, "university_id": university_id, "source_url": url,
@@ -473,7 +507,14 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
     names = list(dict.fromkeys(x.get_text(" ", strip=True) for x in root.select("h1")))
     name = names[0] if len(names) == 1 else ""
     options = root.select("[data-course-option], [data-offering]") or [root]
-    results = [_evaluate(option, name, url, values, candidate_evidence=candidate_evidence, title_name=title_name, raw_text=raw_text) for option in options]
+    results = [
+        _evaluate(
+            option, name, url, values,
+            candidate_evidence=candidate_evidence, title_name=title_name,
+            raw_text=raw_text, central_sources=central_sources, home=home,
+        )
+        for option in options
+    ]
     eligible = [r for r in results if r["bucket"] == "staged"]
     if len(eligible) == 1:
         result = eligible[0]
@@ -494,7 +535,7 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 
-async def verify_current_source(row, home, *, candidate_evidence=None):
+async def verify_current_source(row, home, *, candidate_evidence=None, central_sources=None):
     """Read again over the access-checked live transport, without source caches."""
     from app.services.scrape_assistant_tools import public_request
     from app.services.official_source_redirects import read_official_source
@@ -511,4 +552,5 @@ async def verify_current_source(row, home, *, candidate_evidence=None):
         **values_of(row), "extraction_method": row.extraction_method,
     },
                        university_id=row.university_id,
-                       candidate_evidence=candidate_evidence)
+                       candidate_evidence=candidate_evidence,
+                       central_sources=central_sources)
