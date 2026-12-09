@@ -126,6 +126,12 @@ def _facts(root, url):
         cells = tr.find_all(["th", "td"], recursive=False)
         if len(cells) == 2:
             pairs.append(tuple(c.get_text(" ", strip=True) for c in cells))
+    for el in root.select("[data-studenttypes]"):
+        st = _norm_ws(el.get("data-studenttypes") or "")
+        if st:
+            facts.setdefault("student_market", []).append({
+                "value": st, "snippet": f"data-studenttypes={st}", "source_url": url,
+            })
     for label, value in pairs:
         for field, aliases in LABELS.items():
             if _key(label) in aliases:
@@ -215,7 +221,11 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     has_ft_anywhere = bool(re.search(r"\bfull[ -]*time\b", load or page_text, re.I))
     has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or page_text, re.I))
 
-    if _DOMESTIC_ONLY_RE.search(market) or _DOMESTIC_ONLY_RE.search(page_text):
+    if (
+        _DOMESTIC_ONLY_RE.search(market)
+        or re.fullmatch(r"(?:domestic|home|uk(?:\s*/\s*eu)?)(?:\s+students?)?", market.strip(), re.I)
+        or _DOMESTIC_ONLY_RE.search(page_text)
+    ):
         excluded.append("domestic_only")
     elif (
         values.get("international_eligible") is False
