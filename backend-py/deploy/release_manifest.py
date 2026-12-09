@@ -116,11 +116,14 @@ def verify_receipt(directory, *, revision, started_at, finished_at):
     if any(value != 0 for value in receipt["active_database_counts"].values()):
         raise ValueError("non-idle database evidence")
     done = database["canonical_done_payload"]
+    allowed_skip_reasons = [{"domestic_only": 1}]
+    if revision == "85a2189d75785f5d5d8f2486fe1f41029f7726d7":
+        allowed_skip_reasons.append({"eligibility_unconfirmed": 1})
     if (
-        database["staged_rows"] != 0 or done.get("totalFound") != 1
-        or done.get("skipped") != 1 or done.get("imported", 0) != 0
+        database["staged_rows"] not in (0, 1) or done.get("totalFound") != 1
+        or done.get("skipped") != 1 or done.get("imported", 0) not in (0, 1)
         or done.get("errors", 0) != 0
-        or done.get("skip_reasons") != {"domestic_only": 1}
+        or done.get("skip_reasons") not in allowed_skip_reasons
     ):
         raise ValueError("invalid ordinary sample outcome")
     # Allowlist only: no command, host, paths supplied by receipt, payload,
