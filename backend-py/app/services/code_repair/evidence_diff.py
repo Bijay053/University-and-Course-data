@@ -23,11 +23,17 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
+from app.services.code_repair.rule_library import detect_cms, suggest_cms_templates
 from app.services.scraper.extractors.declarative_yaml import (
     _ISO_DATE_RE,
     _date_passes_filter,
     _norm_ws,
     _walk_json_path,
+)
+from app.services.scraper.extractors.global_locale import (
+    detect_country_eligibility_signals,
+    detect_country_from_url,
+    detect_page_language,
 )
 
 HOLD_REASON_TO_FIELD: dict[str, str] = {
@@ -82,7 +88,7 @@ def _locate_fee_table(soup: BeautifulSoup, target_amount: float | None = None) -
                 "field": "international_fee",
                 "type": "table_row",
                 "row_label_regex": r"international|overseas",
-                "value_regex": r"[£€$]\s*[\d,]+(?:\.\d{2})?(?:\s*(?:per\s+year|/\s*year|annual))?",
+                "value_regex": r"(?:A\$|AU\$|CA\$|C\$|NZ\$|US\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|[£€$])\s*[\d.,\u00a0 ]+(?:\s*(?:per\s+year|/\s*year|annual|full\s+course))?",
                 "override": True,
             }
             if col_hdr and re.search(r"full[- ]?time", col_hdr, re.I):
@@ -266,8 +272,8 @@ def diagnose_held_fields(
             if not loc:
                 loc = next((r for s in soups if (r := _locate_key_value_field(
                     s, "international_fee",
-                    r"international\s+(?:tuition\s+)?fees?|fees?\s*(?:per\s+year)?",
-                    r"[£€$]\s*[\d,]+(?:\.\d{2})?",
+                    r"international\s+(?:student\s+)?(?:tuition\s+)?fees?|fees?\s*(?:per\s+year)?|indicative\s+annual\s+fee|studiengebühren|frais\s+de\s+scolarité|matrícula|yuran",
+                    r"(?:A\$|AU\$|NZ\$|CA\$|C\$|US\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|[£€$])?\s*[\d.,\u00a0 ]{3,}",
                 ))), None)
             if loc:
                 is_ai_no_snip = (
@@ -290,9 +296,9 @@ def diagnose_held_fields(
         elif fld == "duration":
             loc = next((r for s in soups if (r := _locate_key_value_field(
                 s, "duration",
-                r"^duration\b|\bcourse\s+length\b",
-                r"\b\d+(?:\.\d+)?\s*(?:years?|yrs?|months?)\b",
-                prefer_span=r"\b\d+(?:\.\d+)?\s*years?\s*full[- ]?time\b|\b\d+(?:\.\d+)?\s*years?\b",
+                r"^duration\b|\bcourse\s+length\b|regelstudienzeit|dauer|durée|duración|tempoh",
+                r"\b\d+(?:[.,]\d+)?\s*(?:years?|yrs?|months?|semesters?|jahre?n?|ans?|années?|años?|tahun)\b",
+                prefer_span=r"\b\d+(?:[.,]\d+)?\s*(?:years?|jahre?n?|ans?|años?|tahun)\s*(?:full[- ]?time)?\b|\b\d+(?:[.,]\d+)?\s*(?:years?|semesters?)\b",
                 reject_span=r"\b(?:placement|weeks?|wks?)\b",
             ))), None)
             if loc:
@@ -324,10 +330,11 @@ def diagnose_held_fields(
             else:
                 loc = next((r for s in soups if (r := _locate_key_value_field(
                     s, "intake_months",
-                    r"start\s+dates?|intakes?",
-                    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+20\d{2})?",
+                    r"start\s+dates?|intakes?|commencement|studienbeginn|rentrée|inicio|pengambilan",
+                    r"(?:jan(?:uary|uar|vier|uari)?|feb(?:ruary|ruar|rier|ruari)?|mar(?:ch|s|zo)?|märz|mac|apr(?:il)?|avril|may|mai|mayo|mei|jun(?:e|i|io)?|juin|jul(?:y|i|io)?|juillet|aug(?:ust)?|août|ogos|sep(?:t(?:ember|embre|iembre)?)?|oct(?:ober|obre|ubre)?|oktober|nov(?:ember|embre|iembre)?|dec(?:ember)?|dezember|décembre|diciembre|disember|semester\s+[12]|trimester\s+[123]|fall|winter)(?:\s+20\d{2})?",
                 ))), None)
                 if loc:
+                    loc["suggestedRule"].pop("value_regex", None)
                     loc["suggestedRule"]["filter"] = "date>=today"
                     findings.append({
                         "field": fld,
@@ -373,9 +380,51 @@ def diagnose_held_fields(
         if recommended_rung == "config_repair"
         else "No declarative YAML gap matched; keeping default rung."
     )
+    first_html = sample_htmls[0]
+    first_url = str(first_page.get("url") or "")
+    cms = detect_cms(first_html, first_url)
+    page_lang = detect_page_language(first_html)
+    country_code = detect_country_from_url(first_url)
+    eligibility_signals = detect_country_eligibility_signals(first_html, country_code=country_code)
+    cms_templates = suggest_cms_templates(cms, [f for f, _ in fields_to_check])
+
     return {
         "recommendedRung": recommended_rung,
         "reason": reason,
+        "cms": cms,
+        "pageLanguage": page_lang,
+        "countryCode": country_code,
+        "eligibilitySignals": eligibility_signals,
+        "cmsSuggestedTemplates": cms_templates,
         "fields": findings,
         "suggestedYamlRules": suggested_rules,
+    }
+
+
+def reconcile_discovery_sources(sources: dict[str, list[str]]) -> dict[str, Any]:
+    """Reconcile course URL coverage across >=2 discovery sources (sitemap, A-Z, API, JS).
+
+    Returns union count, per-source counts, overlap, and URLs missing from each source
+    so the assistant can recommend YAML discovery additions when one source drops courses.
+    """
+    norm_sets: dict[str, set[str]] = {}
+    for name, urls in (sources or {}).items():
+        norm_sets[name] = {str(u).strip().rstrip("/").lower() for u in (urls or []) if str(u).strip()}
+    union: set[str] = set().union(*norm_sets.values()) if norm_sets else set()
+    per_source = {
+        name: {
+            "count": len(s),
+            "coveragePct": round((len(s) / len(union)) * 100.0, 1) if union else 100.0,
+            "missingCount": len(union - s),
+            "sampleMissing": sorted(union - s)[:5],
+        }
+        for name, s in norm_sets.items()
+    }
+    weak_sources = [n for n, stats in per_source.items() if len(union) >= 5 and stats["coveragePct"] < 80.0]
+    return {
+        "sourceCount": len(norm_sets),
+        "reconciled": len(norm_sets) >= 2,
+        "unionCount": len(union),
+        "perSource": per_source,
+        "weakSources": weak_sources,
     }

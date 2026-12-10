@@ -25,6 +25,17 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
+from app.services.scraper.extractors.global_locale import (
+    detect_country_from_url,
+    detect_currency,
+    detect_fee_term,
+    detect_page_language,
+    extract_multilingual_months,
+    normalize_digits,
+    parse_locale_number,
+    parse_multilingual_duration,
+)
+
 _MONTH_NAMES = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
@@ -134,62 +145,25 @@ def _extract_span(text: str, *, value_regex: str | None = None,
     return chosen
 
 
-def _parse_fee(span: str, full_snippet: str) -> tuple[float | None, str | None, str | None]:
-    m = re.search(r"(A\$|AU\$|NZ\$|CA\$|£|€|\$)?\s*(\d{1,3}(?:,\d{3})+|\d{4,6})(?:\.(\d{1,2}))?", span)
-    if not m:
+def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None) -> tuple[float | None, str | None, str | None]:
+    amount = parse_locale_number(span)
+    if amount is None or amount <= 0 or amount > 500_000:
         return None, None, None
-    sym = m.group(1) or ""
-    num_str = m.group(2).replace(",", "") + (f".{m.group(3)}" if m.group(3) else "")
-    try:
-        amount = float(num_str)
-    except ValueError:
-        return None, None, None
-    if amount <= 0 or amount > 250_000:
-        return None, None, None
-    currency = _CURRENCY_SYMBOLS.get(sym)
-    if not currency:
-        low = full_snippet.lower()
-        if "£" in full_snippet or "gbp" in low:
-            currency = "GBP"
-        elif "a$" in low or "aud" in low:
-            currency = "AUD"
-        elif "€" in full_snippet or "eur" in low:
-            currency = "EUR"
-        elif "$" in full_snippet:
-            currency = "USD"
-    low = full_snippet.lower()
-    fee_term = None
-    if re.search(r"\b(?:per\s+year|/\s*year|/\s*yr|annual(?:ly)?|p\.?a\.?)\b", low):
-        fee_term = "Annual"
-    elif re.search(r"\b(?:full\s+course|total\s+(?:tuition|fee|programme)|per\s+course)\b", low):
-        fee_term = "Full Course"
-    elif re.search(r"\b(?:per\s+semester|/\s*semester)\b", low):
-        fee_term = "Per Semester"
+    currency = detect_currency(span, country_code=country_code) or detect_currency(full_snippet, country_code=country_code)
+    fee_term = detect_fee_term(span) or detect_fee_term(full_snippet)
     return amount, currency, fee_term
 
 
 def _parse_duration(span: str) -> tuple[str | None, str | None]:
-    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(years?|yrs?|months?|mos?|weeks?|wks?|semesters?)\b", span, re.I)
-    if not m:
-        return None, None
-    val = m.group(1)
-    unit_raw = m.group(2).lower()
-    if unit_raw.startswith("y"):
-        return val, "Years"
-    if unit_raw.startswith("m"):
-        return val, "Months"
-    if unit_raw.startswith("w"):
-        return val, "Weeks"
-    if unit_raw.startswith("s"):
-        return val, "Semesters"
-    return val, None
+    return parse_multilingual_duration(span)
 
 
-def _parse_intakes(items: list[str], *, date_filter: str | None = None, today: date | None = None) -> list[str]:
+def _parse_intakes(items: list[str], *, date_filter: str | None = None,
+                   today: date | None = None, country_code: str | None = None) -> list[str]:
     ref = today or datetime.now(timezone.utc).date()
     months: list[str] = []
     for raw in items:
-        s = _norm_ws(raw)
+        s = normalize_digits(_norm_ws(raw))
         if not s:
             continue
         iso_matches = list(_ISO_DATE_RE.finditer(s))
@@ -216,6 +190,9 @@ def _parse_intakes(items: list[str], *, date_filter: str | None = None, today: d
                     continue
             if name not in months:
                 months.append(name)
+        for name in extract_multilingual_months(s, country_code=country_code):
+            if name not in months:
+                months.append(name)
     return months
 
 
@@ -229,7 +206,9 @@ def _parse_ielts(span: str) -> float | None:
 
 def _walk_json_path(obj: Any, parts: list[str]) -> list[Any]:
     if not parts:
-        return [obj] if obj is not None else []
+        if obj is None:
+            return []
+        return list(obj) if isinstance(obj, list) else [obj]
     head, *tail = parts
     out: list[Any] = []
     if isinstance(obj, list):
@@ -398,6 +377,110 @@ def _eval_json_ld(soup: BeautifulSoup, rule: dict, *, today: date | None = None)
     return matched, snippet[:300], f"json_ld:{path}"
 
 
+def _eval_accordion_tab(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | None, str | None]:
+    """Extract from <details>/<summary>, ARIA tabs/panels, or accordion containers."""
+    label_re = _safe_regex(rule.get("label_regex"))
+    if not label_re:
+        return None, None, None
+    roots = soup.select(rule["scope_selector"]) if rule.get("scope_selector") else [soup]
+    for root in roots:
+        # 1. <details><summary>
+        for det in root.find_all("details"):
+            summary = det.find("summary")
+            if not summary:
+                continue
+            lbl = _norm_ws(summary.get_text(" ", strip=True))
+            if not label_re.search(lbl):
+                continue
+            body = _norm_ws(det.get_text(" ", strip=True).replace(lbl, "", 1))
+            span = _extract_span(body, value_regex=rule.get("value_regex"),
+                                 prefer_span=rule.get("prefer_span"), reject_span=rule.get("reject_span"))
+            if span:
+                return span, _norm_ws(f"{lbl}: {body}")[:300], "details>summary"
+        # 2. ARIA button[aria-controls] / [role=tab] -> linked panel
+        for btn in root.find_all(["button", "a"], attrs={"aria-controls": True}):
+            lbl = _norm_ws(btn.get_text(" ", strip=True))
+            if not label_re.search(lbl):
+                continue
+            panel = soup.find(id=btn.get("aria-controls"))
+            if not panel:
+                continue
+            body = _norm_ws(panel.get_text(" ", strip=True))
+            span = _extract_span(body, value_regex=rule.get("value_regex"),
+                                 prefer_span=rule.get("prefer_span"), reject_span=rule.get("reject_span"))
+            if span:
+                return span, _norm_ws(f"{lbl}: {body}")[:300], f"#{btn.get('aria-controls')}"
+    return None, None, None
+
+
+def _eval_embedded_json(soup: BeautifulSoup, rule: dict, *, today: date | None = None) -> tuple[list[str], str | None, str | None]:
+    """Extract from embedded JSON scripts (__NEXT_DATA__, drupalSettings, application/json)."""
+    path = str(rule.get("path") or "").strip()
+    if not path:
+        return [], None, None
+    parts = [p for p in path.split(".") if p]
+    date_filter = rule.get("filter")
+    matched: list[str] = []
+    raw_kept: list[str] = []
+    for script in soup.find_all("script"):
+        stype = str(script.get("type") or "").lower()
+        sid = str(script.get("id") or "")
+        if "json" not in stype and sid != "__NEXT_DATA__":
+            continue
+        raw_txt = script.string or script.get_text() or ""
+        if not raw_txt.strip().startswith(("{", "[")):
+            continue
+        try:
+            doc = json.loads(raw_txt)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        for v in _walk_json_path(doc, parts):
+            s = _norm_ws(str(v))
+            if not s:
+                continue
+            if date_filter and not _date_passes_filter(s, date_filter, today=today):
+                continue
+            span = _extract_span(s, value_regex=rule.get("value_regex"),
+                                 prefer_span=rule.get("prefer_span"), reject_span=rule.get("reject_span"))
+            if span:
+                matched.append(span)
+                raw_kept.append(s)
+    if not matched:
+        return [], None, None
+    snippet = f'"{parts[-1]}": ' + ", ".join(f'"{x}"' for x in raw_kept[:8])
+    return matched, snippet[:300], f"embedded_json:{path}"
+
+
+def _eval_interaction_select(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | None, str | None]:
+    """Extract from rendered country/audience selector options or result containers."""
+    opt_re = _safe_regex(rule.get("option_label_regex") or rule.get("label_regex"))
+    trig_sel = rule.get("trigger_selector")
+    scope_sel = rule.get("scope_selector")
+    # 1. Check <select> options carrying data-fee/data-value or sibling text
+    selects = soup.select(trig_sel) if trig_sel else soup.find_all("select")
+    for sel in selects:
+        for opt in sel.find_all("option"):
+            txt = _norm_ws(opt.get_text(" ", strip=True))
+            if opt_re and not opt_re.search(txt):
+                continue
+            cand = " ".join(filter(None, [txt, str(opt.get("data-fee") or ""), str(opt.get("data-value") or "")]))
+            span = _extract_span(cand, value_regex=rule.get("value_regex"),
+                                 prefer_span=rule.get("prefer_span"), reject_span=rule.get("reject_span"))
+            if span:
+                return span, _norm_ws(cand)[:300], f"{trig_sel or 'select'} option"
+    # 2. Check rendered result container scoped by scope_selector
+    if scope_sel:
+        for el in soup.select(scope_sel):
+            body = _norm_ws(el.get_text(" ", strip=True))
+            if opt_re and not opt_re.search(body):
+                continue
+            span = _extract_span(body, value_regex=rule.get("value_regex"),
+                                 prefer_span=rule.get("prefer_span"), reject_span=rule.get("reject_span"))
+            if span:
+                return span, body[:300], scope_sel
+    return None, None, None
+
+
 def apply_declarative_rules(
     html: str,
     url: str,
@@ -414,6 +497,8 @@ def apply_declarative_rules(
     if not html or not rules:
         return []
     soup = BeautifulSoup(html, "html.parser")
+    page_lang = detect_page_language(html)
+    url_country = detect_country_from_url(url)
     updated: list[str] = []
 
     for raw_rule in rules:
@@ -421,7 +506,11 @@ def apply_declarative_rules(
         field = str(rule.get("field") or "").strip()
         rtype = str(rule.get("type") or "").strip()
         override = bool(rule.get("override", True))
-        if not field or rtype not in ("table_row", "key_value", "json_ld"):
+        country_code = rule.get("country_code") or url_country
+        if not field or rtype not in (
+            "table_row", "key_value", "json_ld", "accordion_tab",
+            "embedded_json", "interaction_select",
+        ):
             continue
         if not override and payload.get(field) not in (None, "", []):
             continue
@@ -433,6 +522,15 @@ def apply_declarative_rules(
         elif rtype == "key_value":
             span, snippet, selector = _eval_key_value(soup, rule)
             raw_list = [span] if span else []
+        elif rtype == "accordion_tab":
+            span, snippet, selector = _eval_accordion_tab(soup, rule)
+            raw_list = [span] if span else []
+        elif rtype == "interaction_select":
+            span, snippet, selector = _eval_interaction_select(soup, rule)
+            raw_list = [span] if span else []
+        elif rtype == "embedded_json":
+            raw_list, snippet, selector = _eval_embedded_json(soup, rule, today=today)
+            span = raw_list[0] if raw_list else None
         else:
             raw_list, snippet, selector = _eval_json_ld(soup, rule, today=today)
             span = raw_list[0] if raw_list else None
@@ -441,7 +539,7 @@ def apply_declarative_rules(
             continue
 
         if field == "international_fee":
-            amount, currency, fee_term = _parse_fee(span or "", snippet)
+            amount, currency, fee_term = _parse_fee(span or "", snippet, country_code=country_code)
             if amount is None:
                 continue
             payload["international_fee"] = amount
@@ -460,7 +558,7 @@ def apply_declarative_rules(
                 payload["duration_term"] = term
             ev_val = f"{val} {term}" if term else val
         elif field == "intake_months":
-            months = _parse_intakes(raw_list, date_filter=rule.get("filter"), today=today)
+            months = _parse_intakes(raw_list, date_filter=rule.get("filter"), today=today, country_code=country_code)
             if not months:
                 continue
             payload["intake_months"] = months
@@ -476,15 +574,14 @@ def apply_declarative_rules(
             if not clean_val:
                 continue
             payload[field] = clean_val
-            if field == "study_mode" and re.search(r"\b(?:on[- ]?campus|full[- ]?time|sandwich|in[- ]?person)\b", clean_val, re.I):
+            if field == "study_mode" and re.search(r"\b(?:on[- ]?campus|full[- ]?time|sandwich|in[- ]?person|vollzeit|temps\s+plein|presencial)\b", clean_val, re.I):
                 payload["on_campus_available"] = True
             ev_val = clean_val
         else:
             payload[field] = span
             ev_val = span
 
-        # Record high-confidence grounded evidence with exact verbatim snippet + selector
-        evidence.append({
+        ev_entry: dict[str, Any] = {
             "field_key": field,
             "value": ev_val,
             "confidence": 0.96,
@@ -492,7 +589,11 @@ def apply_declarative_rules(
             "source_url": url,
             "snippet": snippet,
             "selector": selector or "",
-        })
+            "source_language": page_lang,
+        }
+        if page_lang != "en":
+            ev_entry["snippet_translation"] = f"[{page_lang}->en normalized: {field}={ev_val}]"
+        evidence.append(ev_entry)
         if field not in updated:
             updated.append(field)
 

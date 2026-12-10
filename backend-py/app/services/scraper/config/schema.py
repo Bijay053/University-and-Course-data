@@ -3832,13 +3832,26 @@ class DeclarativeFieldRule(BaseModel):
         "study_load",
         "course_name",
     ]
-    type: Literal["table_row", "key_value", "json_ld"]
+    type: Literal[
+        "table_row",
+        "key_value",
+        "json_ld",
+        "accordion_tab",
+        "embedded_json",
+        "interaction_select",
+        "central_page",
+        "pdf_table",
+    ]
     row_label_regex: Optional[str] = None
     column_header_regex: Optional[str] = None
     label_regex: Optional[str] = None
     value_regex: Optional[str] = None
     scope_selector: Optional[str] = None
     path: Optional[str] = None
+    trigger_selector: Optional[str] = None
+    option_label_regex: Optional[str] = None
+    central_url: Optional[str] = None
+    country_code: Optional[str] = None
     filter: Optional[Literal["date>=today", "current_academic_year"]] = None
     prefer_span: Optional[str] = None
     reject_span: Optional[str] = None

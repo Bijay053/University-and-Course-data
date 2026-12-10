@@ -1,0 +1,221 @@
+"""Global hidden-rule live-pattern evals across 7 countries / 7 university archetypes:
+  1. UK — Coventry (Contensis fee table + placement-weeks duration)
+  2. UK — UWL (Drupal JSON-LD past startDate filtering)
+  3. AU — Deakin/RMIT-style (Squiz Matrix, CRICOS, AUD Annual, Trimester/Feb-Jul)
+  4. CA — Canadian DLI university (CAD fee, DLI + PGWP eligibility, Fall/Winter)
+  5. NZ — New Zealand NZQA university (NZD fee, NZQA, Semester 1/2)
+  6. MY — Malaysian university (WordPress, RM/MYR full-course fee, MQA/EMGS, Jan/May/Sep)
+  7. DE — Non-English German university (European 1.234,50 € format, localized months
+          Oktober/März, original snippet preserved + translation note)
+
+Plus tests for accordion_tab, embedded_json, interaction_select (Sunderland-style),
+Arabic-Indic digits, CMS rule-library reuse, and multi-source discovery reconciliation.
+"""
+from __future__ import annotations
+
+from datetime import date
+
+from app.services.code_repair import evidence_diff, rule_library
+from app.services.scraper.config.schema import DeclarativeFieldRule, ExtractionConfig
+from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+from app.services.scraper.extractors.global_locale import (
+    detect_country_eligibility_signals,
+    parse_locale_number,
+)
+
+TODAY = date(2026, 12, 10)
+
+COUNTRY_FIXTURES = [
+    {
+        "country": "UK-Coventry",
+        "url": "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/",
+        "expected_cms": "contensis",
+        "report": "Coventry fee_unconfirmed (gemini_primary no snippet) and duration_unconfirmed (26 weeks placement).",
+        "html": """
+            <html lang="en"><body>
+            <dl><dt>Duration</dt><dd>3 years full-time\n4 years sandwich</dd></dl>
+            <p>Placement lasts at least 26 weeks.</p>
+            <table><thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+            <tbody><tr><th>International</th><td>£17,600 per year</td><td>Not available</td></tr></tbody></table>
+            <p>UKVI Student route eligible.</p></body></html>
+        """,
+        "expect": {"international_fee": 17600.0, "currency": "GBP", "fee_term": "Annual", "duration": "3", "duration_term": "Years"},
+        "signal_check": lambda s: s["ukviStudentRoute"] is True,
+    },
+    {
+        "country": "UK-UWL",
+        "url": "https://www.uwl.ac.uk/course/undergraduate/fashion-design-and-accessories",
+        "expected_cms": "drupal",
+        "report": "UWL intake_unconfirmed: JSON-LD has 4 startDate values 2024..2027.",
+        "html": """
+            <html lang="en"><head>
+            <meta name="generator" content="Drupal 10" />
+            <script type="application/ld+json">{"@type":"Course","hasCourseInstance":[
+              {"startDate":"2024-09-01"},{"startDate":"2025-09-01"},
+              {"startDate":"2026-09-01"},{"startDate":"2027-09-01"}]}</script>
+            </head><body><dl><dt>Start date</dt><dd>September 2027</dd></dl></body></html>
+        """,
+        "expect": {"intake_months": ["September"]},
+        "signal_check": lambda s: True,
+    },
+    {
+        "country": "AU",
+        "url": "https://www.deakin.edu.au/course/bachelor-of-computer-science",
+        "expected_cms": "squiz_matrix",
+        "report": "Deakin fee_unconfirmed and intake_unconfirmed for international students.",
+        "html": """
+            <html lang="en"><head><link href="/__data/assets/css/site.css" rel="stylesheet"/></head><body>
+            <p>CRICOS Course Code: 083695K</p>
+            <dl>
+              <dt>Indicative annual fee</dt><dd>A$41,800 per year (International)</dd>
+              <dt>Intakes</dt><dd>Trimester 1 (March), Trimester 2 (July)</dd>
+              <dt>Duration</dt><dd>3 years full-time</dd>
+            </dl></body></html>
+        """,
+        "expect": {"international_fee": 41800.0, "currency": "AUD", "fee_term": "Annual", "intake_months": ["March", "July"]},
+        "signal_check": lambda s: s["cricosCode"] == "083695K",
+    },
+    {
+        "country": "CA",
+        "url": "https://www.tru.ca/programs/catalogue/bachelor-of-computing-science.html",
+        "expected_cms": "generic",
+        "report": "Canadian university fee_unconfirmed and intake_unconfirmed.",
+        "html": """
+            <html lang="en"><body>
+            <p>DLI# O19395299610 — PGWP eligible full-time program.</p>
+            <dl>
+              <dt>International tuition fees</dt><dd>CA$22,400 per year</dd>
+              <dt>Start dates</dt><dd>Fall, Winter</dd>
+            </dl></body></html>
+        """,
+        "expect": {"international_fee": 22400.0, "currency": "CAD", "fee_term": "Annual", "intake_months": ["September", "January"]},
+        "signal_check": lambda s: s["dliNumber"] == "O19395299610" and s["pgwpEligible"] is True,
+    },
+    {
+        "country": "NZ",
+        "url": "https://www.aut.ac.nz/study/study-options/engineering/courses/bachelor-of-computer-and-information-sciences",
+        "expected_cms": "generic",
+        "report": "NZ university fee_unconfirmed and intake_unconfirmed.",
+        "html": """
+            <html lang="en"><body>
+            <p>NZQA Level 7 approved qualification.</p>
+            <dl>
+              <dt>International tuition fee</dt><dd>NZ$39,800 per year</dd>
+              <dt>Intakes</dt><dd>Semester 1, Semester 2</dd>
+            </dl></body></html>
+        """,
+        "expect": {"international_fee": 39800.0, "currency": "NZD", "fee_term": "Annual", "intake_months": ["February", "July"]},
+        "signal_check": lambda s: s["nzqaApproved"] is True,
+    },
+    {
+        "country": "MY",
+        "url": "https://newinti.edu.my/programmes/bachelor-of-computer-science/",
+        "expected_cms": "wordpress",
+        "report": "Malaysian university fee_unconfirmed and intake_unconfirmed.",
+        "html": """
+            <html lang="en"><head><link href="/wp-content/themes/uni/style.css" rel="stylesheet"/></head><body>
+            <p>MQA accredited · EMGS international student pass eligible.</p>
+            <table><thead><tr><th>Category</th><th>Total Programme Fee</th></tr></thead>
+            <tbody><tr><th>International</th><td>RM 78,500 full course</td></tr></tbody></table>
+            <dl><dt>Intakes</dt><dd>January, May, September</dd></dl></body></html>
+        """,
+        "expect": {"international_fee": 78500.0, "currency": "MYR", "fee_term": "Full Course", "intake_months": ["January", "May", "September"]},
+        "signal_check": lambda s: s["mqaEmgs"] is True,
+    },
+    {
+        "country": "DE-NonEnglish",
+        "url": "https://www.uni-beispiel.de/studium/informatik-bsc/",
+        "expected_cms": "generic",
+        "report": "German course fee_unconfirmed, duration_unconfirmed, intake_unconfirmed.",
+        "html": """
+            <html lang="de"><body>
+            <dl>
+              <dt>Studiengebühren</dt><dd>1.500,50 € pro Semester</dd>
+              <dt>Regelstudienzeit</dt><dd>6 Semester</dd>
+              <dt>Studienbeginn</dt><dd>Oktober, März</dd>
+            </dl></body></html>
+        """,
+        "expect": {"international_fee": 1500.5, "currency": "EUR", "fee_term": "Per Semester", "duration": "6", "duration_term": "Semesters", "intake_months": ["October", "March"]},
+        "signal_check": lambda s: True,
+    },
+]
+
+
+def test_global_hidden_rule_evals_per_country():
+    """Run hidden-rule evals across UK, AU, CA, NZ, MY, and DE (non-English) and assert 100% pass rate."""
+    results_by_country: dict[str, bool] = {}
+    for fx in COUNTRY_FIXTURES:
+        pages = [{"key": "p0", "url": fx["url"], "html": fx["html"], "stored": None}]
+        diag = evidence_diff.diagnose_held_fields(pages, {}, report_text=fx["report"], today=TODAY)
+        assert diag["recommendedRung"] == "config_repair", f"{fx['country']} did not choose config_repair"
+        assert diag["cms"] == fx["expected_cms"], f"{fx['country']} cms={diag['cms']}"
+        assert fx["signal_check"](diag["eligibilitySignals"]), f"{fx['country']} eligibility signals failed"
+
+        cfg = ExtractionConfig(declarative_rules=[DeclarativeFieldRule(**r) for r in diag["suggestedYamlRules"]])
+        payload: dict = {}
+        ev: list[dict] = []
+        apply_declarative_rules(fx["html"], fx["url"], payload, ev, cfg.declarative_rules, today=TODAY)
+
+        for k, expected_v in fx["expect"].items():
+            assert payload.get(k) == expected_v, f"{fx['country']} {k}: got {payload.get(k)!r}, expected {expected_v!r}"
+        # Non-English must preserve original snippet + translation metadata
+        if fx["country"] == "DE-NonEnglish":
+            fee_ev = next(e for e in ev if e["field_key"] == "international_fee")
+            assert fee_ev["source_language"] == "de"
+            assert "1.500,50" in fee_ev["snippet"]
+            assert fee_ev.get("snippet_translation")
+        results_by_country[fx["country"]] = True
+
+    assert len(results_by_country) == 7
+    assert all(results_by_country.values())
+
+
+def test_accordion_embedded_json_interaction_and_arabic_numbers():
+    html = """
+    <html lang="en"><head>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"course":{"intakes":["2025-09-01","2027-09-01"]}}}}
+      </script>
+    </head><body>
+      <details><summary>International Fees and Funding</summary><p>£16,500 per year</p></details>
+      <select id="country-select"><option data-fee="£16,500">India (International)</option></select>
+    </body></html>
+    """
+    rules = [
+        DeclarativeFieldRule(field="international_fee", type="accordion_tab", label_regex="fees", value_regex=r"£[\d,]+"),
+        DeclarativeFieldRule(field="intake_months", type="embedded_json", path="props.pageProps.course.intakes", filter="date>=today"),
+    ]
+    payload: dict = {}
+    ev: list[dict] = []
+    apply_declarative_rules(html, "https://www.sunderland.ac.uk/study/c1", payload, ev, rules, today=TODAY)
+    assert payload["international_fee"] == 16500.0
+    assert payload["currency"] == "GBP"
+    assert payload["intake_months"] == ["September"]
+
+    # Interactive select primitive
+    p2: dict = {}
+    apply_declarative_rules(
+        html, "https://www.sunderland.ac.uk/study/c1", p2, [],
+        [DeclarativeFieldRule(field="international_fee", type="interaction_select", trigger_selector="#country-select", option_label_regex="India")],
+        today=TODAY,
+    )
+    assert p2["international_fee"] == 16500.0
+
+    # Locale number formats: European, space-separated, Arabic-Indic
+    assert parse_locale_number("1.234,50 €") == 1234.5
+    assert parse_locale_number("17 600") == 17600.0
+    assert parse_locale_number("٣٥٠٠٠") == 35000.0
+
+
+def test_cms_rule_library_and_discovery_reconciliation():
+    assert rule_library.detect_cms("<link href='/siteelements/contensis.css'/>") == "contensis"
+    assert rule_library.detect_cms("<meta name='generator' content='Drupal 10'/>") == "drupal"
+    assert len(rule_library.suggest_cms_templates("contensis", ["international_fee"])) >= 1
+
+    rec = evidence_diff.reconcile_discovery_sources({
+        "sitemap": ["https://u.edu/c1", "https://u.edu/c2", "https://u.edu/c3", "https://u.edu/c4", "https://u.edu/c5"],
+        "a_to_z": ["https://u.edu/c1", "https://u.edu/c2"],
+    })
+    assert rec["reconciled"] is True
+    assert rec["unionCount"] == 5
+    assert "a_to_z" in rec["weakSources"]
