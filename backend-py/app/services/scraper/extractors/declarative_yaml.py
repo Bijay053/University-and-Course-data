@@ -556,7 +556,7 @@ def apply_declarative_rules(
             payload["duration"] = val
             if term:
                 payload["duration_term"] = term
-            ev_val = f"{val} {term}" if term else val
+            ev_val = val
         elif field == "intake_months":
             months = _parse_intakes(raw_list, date_filter=rule.get("filter"), today=today, country_code=country_code)
             if not months:
@@ -581,6 +581,13 @@ def apply_declarative_rules(
             payload[field] = span
             ev_val = span
 
+        # Supersede prior ungrounded/lower-authority evidence for this field so
+        # _finalize_evidence_selection and application_source select this exact snippet.
+        for prev in evidence:
+            if isinstance(prev, dict) and prev.get("field_key") == field:
+                prev["decision_status"] = "superseded"
+                prev["selected"] = False
+
         ev_entry: dict[str, Any] = {
             "field_key": field,
             "value": ev_val,
@@ -590,6 +597,8 @@ def apply_declarative_rules(
             "snippet": snippet,
             "selector": selector or "",
             "source_language": page_lang,
+            "decision_status": "selected",
+            "selected": True,
         }
         if page_lang != "en":
             ev_entry["snippet_translation"] = f"[{page_lang}->en normalized: {field}={ev_val}]"

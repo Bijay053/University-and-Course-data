@@ -221,7 +221,7 @@ async def fetch_official_page(
         from app.services.scraper.http_fetcher import fetch_html
         html = await asyncio.wait_for(fetch_html(url), timeout=timeout)
         if html and len(html) > 500:
-            return {"ok": True, "url": url, "method": "http", "bytes": len(html), "html": html[:120_000]}
+            return {"ok": True, "url": url, "method": "http", "bytes": len(html), "html": html[:500_000]}
     except Exception as exc:
         last_err = str(exc)
     else:
@@ -231,7 +231,7 @@ async def fetch_official_page(
             from app.services.scraper.browser_fetcher import fetch_rendered_html
             html = await asyncio.wait_for(fetch_rendered_html(url), timeout=timeout + 15.0)
             if html and len(html) > 500:
-                return {"ok": True, "url": url, "method": "browser", "bytes": len(html), "html": html[:120_000]}
+                return {"ok": True, "url": url, "method": "browser", "bytes": len(html), "html": html[:500_000]}
         except Exception as exc:
             last_err = f"{last_err}; browser: {exc}"
     return {"ok": False, "url": url, "error": last_err[:300]}
