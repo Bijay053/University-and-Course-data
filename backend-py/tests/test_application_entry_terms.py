@@ -214,3 +214,29 @@ async def test_committed_snapshot_replay_holds_mixed_terms_without_replacing_val
     db.commit.assert_awaited_once()
     assert row.intake_months == ["September", "November", "January"] and row.fee_year is None
     assert row.extraction_method["application_verification"]["reason_codes"] == ["fee_intake_term_conflict"]
+
+
+def test_legacy_string_duration_proof_matches_float_row_but_rejects_real_edits():
+    from app.services.scraper.application_policy import assess, sign_proof
+    from datetime import datetime, timezone
+
+    # Simulate an already-signed production proof where duration was stored as '3' (str)
+    # while PostgreSQL reloads row.duration as 3.0 (float).
+    row = candidate({**VALUES, "duration": 3.0, "fee_year": 2027})
+    legacy_proof = sign_proof({
+        "version": 1,
+        "university_id": 113,
+        "source_url": URL,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "values": {**VALUES, "duration": "3", "fee_year": 2027},
+        "offering_metadata": {},
+        "bucket": "staged",
+        "reason_codes": [],
+        "evidence": {},
+    })
+    row.extraction_method = {"application_verification": legacy_proof}
+    assert assess(row)["bucket"] == "staged"
+
+    # A real edit (3.0 -> 4.0) must still fail strictly.
+    row.duration = 4.0
+    assert assess(row)["reason_codes"] == ["offering_changed_since_verification"]

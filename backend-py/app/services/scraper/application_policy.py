@@ -20,16 +20,31 @@ PROTECTED = (
     "study_mode", "study_load", "international_eligible", "on_campus_available",
     "pte_overall", "toefl_overall", "cambridge_overall", "duolingo_overall",
 )
+_NUMERIC_PROTECTED = frozenset({
+    "international_fee", "fee_year", "duration", "ielts_overall",
+    "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
+    "pte_overall", "toefl_overall", "cambridge_overall", "duolingo_overall",
+})
 
 
 def values_of(row):
-    def clean(value):
+    def clean(value, *, numeric: bool = False):
         if isinstance(value, (list, tuple)):
             return [clean(x) for x in value]
-        if value is None or isinstance(value, (str, bool)):
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            if numeric:
+                stripped = value.strip()
+                if stripped:
+                    try:
+                        return float(stripped)
+                    except ValueError:
+                        return value
             return value
         return float(value)
-    return {key: clean(row.get(key) if isinstance(row, dict) else getattr(row, key, None))
+    return {key: clean(row.get(key) if isinstance(row, dict) else getattr(row, key, None),
+                       numeric=key in _NUMERIC_PROTECTED)
             for key in PROTECTED}
 
 
@@ -86,7 +101,7 @@ def assess(row):
         same_source = proof["source_url"].rstrip("/") == (result["source_url"] or "").rstrip("/")
         checked = datetime.fromisoformat(proof["checked_at"])
         age = (datetime.now(timezone.utc) - checked).total_seconds()
-        same_values = (proof["values"] == values_of(row)
+        same_values = (values_of(proof["values"]) == values_of(row)
                        and proof.get("offering_metadata", {}) == offering_metadata(row))
         if not (valid and same_source and proof["university_id"] == row.university_id
                 and proof["version"] == VERSION and -60 <= age <= 86400):

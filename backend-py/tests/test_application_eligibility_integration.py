@@ -146,6 +146,98 @@ async def test_staff_confirmation_rechecks_source_then_only_releases_into_review
 
 
 @pytest.mark.asyncio
+async def test_recheck_confirm_approve_publishes_across_db_reloads_with_declarative_rules(store, monkeypatch):
+    """Recheck -> confirm -> approve must publish cleanly across real DB reloads
+    even when declarative YAML populates duration as a string ('3') and term rules
+    bind fee_year=2027, while a real value change still blocks publication."""
+    from datetime import date
+    from app.routers.application_review import _recheck
+    from app.services import official_source_redirects
+    from app.services.scraper import application_persistence, application_terms as terms
+    from app.services.scraper.approve_course import ApprovalValidationError, approve_scraped_course
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+
+    await provider(store)
+    orig_next = terms.next_intake
+    monkeypatch.setattr(terms, "next_intake", lambda v, e=(), **kw: orig_next(v, e, today=date(2026, 12, 10)))
+
+    def _term_html(term, starts, fee):
+        radios = "".join(
+            f'<input name="year-of-entry" type="radio" value="{URL}?term={t}"'
+            f'{" checked" if t == term else ""}><label>{t}</label>'
+            for t in ("2026-27", "2027-28")
+        )
+        return (
+            page(**{"Intakes": starts, "International tuition fee": "", "Duration": ""})
+            + radios
+            + '<div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>'
+            + f"<table><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr>"
+              f"<tr><td>International</td><td>£{fee} per year</td><td>Not available</td></tr></table>"
+        )
+
+    reader = AsyncMock(side_effect=lambda url, *_: (
+        (_term_html("2027-28", "September 2027 November 2027 January 2028", "18,045")
+         if "2027-28" in url else _term_html("2026-27", "January 2027 March 2027", "17,600")).encode(),
+        url,
+        "text/html",
+    ))
+    monkeypatch.setattr(official_source_redirects, "read_official_source", reader)
+    rules = SimpleNamespace(extraction=SimpleNamespace(declarative_rules=[
+        DeclarativeFieldRule(field="international_fee", type="table_row",
+                             row_label_regex="^International$", column_header_regex="Full-time", override=True),
+        DeclarativeFieldRule(field="duration", type="heading_sibling",
+                             label_regex="^duration\\b", value_regex="\\b\\d+\\s*years?\\b",
+                             prefer_span="\\b\\d+\\s*years?\\s*full[- ]?time\\b", override=True),
+    ]))
+    monkeypatch.setattr(application_persistence, "_load_live_uni_config", lambda *a, **kw: rules)
+
+    async with store() as db:
+        row = ScrapedCourse(
+            **{**VALUES, "intake_months": ["September", "November", "January"],
+               "international_fee": None, "fee_year": None, "duration": None, "duration_term": None},
+            university_id=113, scrape_job_id="application-test",
+            course_website=URL, status="needs_confirmation",
+            extraction_method={"application_candidate_evidence": [{
+                "field_key": "intake_months", "source_url": URL,
+                "snippet": "September 2027 November 2027 January 2028",
+                "selected": True, "method": "regex",
+            }]},
+        )
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+
+    # 1. Recheck (persists fee=18045, fee_year=2027, duration=3)
+    async with store() as db:
+        r1 = await _recheck(row_id, 113, db, {"id": 1}, confirm=False)
+        assert r1["status"] == "needs_confirmation"
+        assert r1["reasonCodes"] == ["staff_confirmation_required"]
+
+    # 2. Confirm in a fresh DB session (row.duration reloaded from Postgres as float 3.0)
+    async with store() as db:
+        r2 = await _recheck(row_id, 113, db, {"id": 1}, confirm=True)
+        assert r2["status"] == "pending" and r2["bucket"] == "staged"
+
+    # 3. Approve in a fresh DB session -> publishes cleanly
+    async with store() as db:
+        row = await db.get(ScrapedCourse, row_id)
+        assert row.duration == 3.0 and row.international_fee == 18045.0 and row.fee_year == 2027
+        assert assess(row)["bucket"] == "staged"
+        published = await approve_scraped_course(db, row, actor="owner")
+        await db.commit()
+        assert published is not None
+        assert await db.scalar(select(func.count()).select_from(Course).where(Course.university_id == 113)) == 1
+
+    # 4. Real change after verification still blocks strictly
+    async with store() as db:
+        row2 = await db.get(ScrapedCourse, row_id)
+        row2.status = "pending"
+        row2.duration = 4.0
+        with pytest.raises(ApprovalValidationError, match="offering_changed_since_verification"):
+            await approve_scraped_course(db, row2, actor="owner")
+
+
+@pytest.mark.asyncio
 async def test_assistant_explains_actual_exclusions_and_holds_without_research(store):
     from app.services.assistant_application_review import handle
     await provider(store)
