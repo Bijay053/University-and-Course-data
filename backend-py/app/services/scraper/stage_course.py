@@ -447,14 +447,25 @@ async def stage_course(
     ).limit(1))).scalar_one_or_none()
     if application_decision["bucket"] != "staged" or existing_hold is not None:
         row, application_decision = await persist_quarantine(db, candidate, scrape_job_id, evidence)
+        if application_decision["bucket"] == "staged" and row.status == "pending":
+            return StageResult(True, "promoted_from_hold", scraped_course_id=row.id, extra={
+                "bucket": "staged",
+                "reason_codes": [],
+                "promoted_from_hold": True,
+            })
         return StageResult(False, application_decision["bucket"], scraped_course_id=row.id, extra={
             "bucket": application_decision["bucket"],
             "reason_codes": application_decision["reason_codes"],
             "quarantined": True,
         })
-    payload = {**payload, "extraction_method": {
-        **(payload.get("extraction_method") or {}), **candidate.extraction_method,
-    }}
+    from app.services.scraper.application_policy import values_of as _app_values_of
+    payload = {
+        **payload,
+        **{k: v for k, v in _app_values_of(candidate).items() if k != "course_name" and v is not None},
+        "extraction_method": {
+            **(payload.get("extraction_method") or {}), **candidate.extraction_method,
+        },
+    }
 
     # Diff item G (MIGRATION_AUDIT.md §6): reject staging when course_name
     # is just a catalogue header ("Business", "Master's Degrees", "Single

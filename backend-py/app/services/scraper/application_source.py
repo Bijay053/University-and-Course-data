@@ -593,8 +593,22 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 
-async def verify_current_source(row, home, *, candidate_evidence=None, central_sources=None):
-    """Read again over the access-checked live transport, without source caches."""
+async def verify_current_source(
+    row,
+    home,
+    *,
+    candidate_evidence=None,
+    central_sources=None,
+    uni_config=None,
+    declarative_out: dict | None = None,
+):
+    """Read again over the access-checked live transport, without source caches.
+
+    When *uni_config* declares ``extraction.declarative_rules``, those rules are
+    applied to the freshly fetched live HTML so auto-applied per-university YAML
+    configs take effect immediately on recheck and live staging without a worker
+    restart.
+    """
     from app.services.scrape_assistant_tools import public_request
     from app.services.official_source_redirects import read_official_source
     async def read():
@@ -606,9 +620,32 @@ async def verify_current_source(row, home, *, candidate_evidence=None, central_s
             raw, url, _ = await read()
     else:
         raw, url, _ = await read()
-    return verify_html(raw.decode("utf-8", errors="replace"), url, home, {
-        **values_of(row), "extraction_method": row.extraction_method,
-    },
-                       university_id=row.university_id,
-                       candidate_evidence=candidate_evidence,
-                       central_sources=central_sources)
+    html = raw.decode("utf-8", errors="replace")
+    payload = {**values_of(row), "extraction_method": row.extraction_method}
+    merged_evidence = list(candidate_evidence or [])
+
+    decl_rules = getattr(getattr(uni_config, "extraction", None), "declarative_rules", None) if uni_config is not None else None
+    if decl_rules:
+        from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+        decl_payload: dict = {}
+        decl_evidence: list[dict] = []
+        updated_fields = apply_declarative_rules(html, url, decl_payload, decl_evidence, decl_rules)
+        if updated_fields:
+            payload.update(decl_payload)
+            # Prepend selected declarative evidence ahead of any older candidate evidence.
+            merged_evidence = decl_evidence + merged_evidence
+            if declarative_out is not None:
+                declarative_out["updated_fields"] = list(updated_fields)
+                declarative_out["payload"] = dict(decl_payload)
+                declarative_out["evidence"] = list(decl_evidence)
+                declarative_out["url"] = url
+
+    return verify_html(
+        html,
+        url,
+        home,
+        payload,
+        university_id=row.university_id,
+        candidate_evidence=merged_evidence,
+        central_sources=central_sources,
+    )

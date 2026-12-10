@@ -678,13 +678,14 @@ async def _replay_job_inner(
                     return
 
                 with replay_mode_scope():
+                    html = ""
                     if snap.snapshot_type == "json":
                         # API JSON snapshot — deserialise and re-apply guards
-                        new_data = _replay_from_json(raw_bytes, snap.course_url)
+                        new_raw = _replay_from_json(raw_bytes, snap.course_url)
                     else:
                         # HTML snapshot — re-run full extractor (no Gemini)
                         html = raw_bytes.decode("utf-8", errors="replace")
-                        new_data = await extract_course(
+                        new_raw = await extract_course(
                             snap.course_url,
                             html=html,
                             use_ai_fallback=False,
@@ -695,6 +696,8 @@ async def _replay_job_inner(
                             seed_url=scrape_url or snap.course_url,
                         )
 
+            new_evidence = list(new_raw.get("evidence") or []) if isinstance(new_raw, dict) and isinstance(new_raw.get("evidence"), list) else []
+            new_data = new_raw.get("payload") if isinstance(new_raw, dict) and isinstance(new_raw.get("payload"), dict) else new_raw
             new_data = redact_approval_diagnostics(new_data)
             replayed += 1
             if emit:
@@ -761,6 +764,28 @@ async def _replay_job_inner(
                     for field, value in values.items():
                         setattr(row, field, value)
                     row.updated_at = datetime.now(timezone.utc)
+                    # Re-verify held rows against the replayed HTML + declarative evidence
+                    # so eligible courses transition out of hold without weakening application_policy.
+                    if row.status == "needs_confirmation" and html and scrape_url:
+                        try:
+                            from app.services.scraper.application_policy import apply_policy, values_of
+                            from app.services.scraper.application_source import verify_html
+                            proof = verify_html(
+                                html,
+                                snap.course_url,
+                                scrape_url,
+                                {**values_of(row), "extraction_method": row.extraction_method},
+                                university_id=university_id,
+                                candidate_evidence=new_evidence,
+                            )
+                            row.extraction_method = {
+                                **(row.extraction_method or {}),
+                                "application_verification": proof,
+                                "application_candidate_evidence": new_evidence,
+                            }
+                            apply_policy(row)
+                        except Exception as _vexc:
+                            log.warning("[REPLAY] application verify skipped for row %s: %s", row.id, _vexc)
                     applied_rows.add(row.id)
 
         except Exception as exc:

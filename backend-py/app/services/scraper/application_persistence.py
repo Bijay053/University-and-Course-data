@@ -9,6 +9,28 @@ from sqlalchemy import select
 from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
 
 
+def _load_live_uni_config(uni, home: str = ""):
+    """Load the university's current YAML config fresh from disk (uncached)."""
+    if not uni:
+        return None
+    from urllib.parse import urlparse
+    from .config import get_config_for_host
+    scrape_url = (home or getattr(uni, "scrape_url", None) or getattr(uni, "website", None) or "").strip()
+    if not scrape_url:
+        return None
+    try:
+        return get_config_for_host(
+            hostname=(urlparse(scrape_url).netloc or "").lower(),
+            name=getattr(uni, "name", "") or "",
+            scrape_url=scrape_url,
+            university_id=getattr(uni, "id", None),
+            db_scrape_config=getattr(uni, "scrape_config", None),
+            create_missing_stub=False,
+        )
+    except Exception:
+        return None
+
+
 async def check_candidate(db, university_id, name, payload, source_url, *, evidence=None):
     from app.models import University
     from .application_source import verify_current_source
@@ -21,12 +43,26 @@ async def check_candidate(db, university_id, name, payload, source_url, *, evide
         "extraction_method": methods, "scrape_warnings": [],
     })
     uni = await db.get(University, university_id)
+    uni_cfg = _load_live_uni_config(uni)
+    decl_out: dict = {}
     try:
         if not uni or not source_url:
             raise ValueError("Current official source missing")
         proof = await asyncio.wait_for(
-            verify_current_source(candidate, uni.scrape_url, candidate_evidence=evidence), 20,
+            verify_current_source(
+                candidate,
+                uni.scrape_url,
+                candidate_evidence=evidence,
+                uni_config=uni_cfg,
+                declarative_out=decl_out,
+            ),
+            20,
         )
+        # Sync any values extracted by freshly loaded declarative YAML rules on live HTML
+        # so candidate values match proof["values"] and never trigger offering_changed_since_verification.
+        for k, v in (decl_out.get("payload") or {}).items():
+            if hasattr(candidate, k):
+                setattr(candidate, k, v)
         candidate.extraction_method = {**methods, "application_verification": proof}
     except Exception as exc:
         logging.getLogger(__name__).warning("Application source verification held: %s", type(exc).__name__)
@@ -81,20 +117,82 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
 
 
 async def verify_row(db, row, home, *, actor):
-    """Recheck in place; preserve values, conflicts and records without publishing."""
-    from app.models import CourseAuditLog, ScrapedFieldEvidence
+    """Recheck in place; preserve values, conflicts and records without publishing.
+
+    Loads the university's current YAML config fresh from disk so newly auto-applied
+    declarative rules take effect immediately without a worker restart, updates
+    non-approved row fields extracted by those rules, supersedes stale field evidence,
+    and runs ``apply_policy(row)``.
+    """
+    from sqlalchemy import update
+    from app.models import CourseAuditLog, ScrapedFieldEvidence, University
     from .application_source import verify_current_source
     old_status = row.status
     methods = dict(row.extraction_method or {})
+    uni = await db.get(University, row.university_id) if getattr(row, "university_id", None) else None
+    uni_cfg = _load_live_uni_config(uni, home=home)
+    stored_candidate_ev = list(methods.get("application_candidate_evidence") or [])
+    decl_out: dict = {}
     try:
-        proof = await asyncio.wait_for(verify_current_source(row, home), 20)
+        proof = await asyncio.wait_for(
+            verify_current_source(
+                row,
+                home,
+                candidate_evidence=stored_candidate_ev,
+                uni_config=uni_cfg,
+                declarative_out=decl_out,
+            ),
+            20,
+        )
+        # Apply declarative rule values to non-approved rows so row matches the fresh proof.
+        decl_payload = decl_out.get("payload") or {}
+        decl_evidence = decl_out.get("evidence") or []
+        if decl_payload and row.status not in {"approved", "published"}:
+            for k, v in decl_payload.items():
+                if k == "course_name" and not v:
+                    continue
+                if hasattr(row, k):
+                    setattr(row, k, v)
         methods["application_verification"] = proof
+        if decl_evidence:
+            methods["application_candidate_evidence"] = decl_evidence + stored_candidate_ev
+            updated_fks = sorted({str(e.get("field_key") or "") for e in decl_evidence if e.get("field_key")})
+            if updated_fks and getattr(row, "id", None) is not None:
+                await db.execute(
+                    update(ScrapedFieldEvidence)
+                    .where(
+                        ScrapedFieldEvidence.scraped_course_id == row.id,
+                        ScrapedFieldEvidence.field_key.in_(updated_fks),
+                    )
+                    .values(selected=False, decision_status="superseded")
+                )
+            for item in decl_evidence:
+                fk = str(item.get("field_key") or "").strip()
+                snip = str(item.get("snippet") or "").strip()
+                if not fk or not snip:
+                    continue
+                db.add(ScrapedFieldEvidence(
+                    scraped_course_id=row.id,
+                    field_key=fk,
+                    source_url=item.get("source_url") or decl_out.get("url") or row.course_website,
+                    snippet=snip,
+                    raw_text=snip,
+                    extraction_method=item.get("method") or "yaml_declarative",
+                    selected=True,
+                    decision_status="selected",
+                    validation_status="verified" if proof["bucket"] == "staged" else "needs_confirmation",
+                ))
+        decl_fks = {str(e.get("field_key") or "") for e in decl_evidence if e.get("field_key")}
         for key, item in proof.get("evidence", {}).items():
+            if key in decl_fks:
+                continue
             if not isinstance(item, dict) or not item.get("snippet"):
                 continue
+            cands = item.get("candidates") or []
+            cand_method = (cands[0].get("method") if cands and isinstance(cands[0], dict) else None) or "application.current_offering"
             db.add(ScrapedFieldEvidence(scraped_course_id=row.id, field_key=key,
                 source_url=item["source_url"], snippet=item["snippet"], raw_text=item["snippet"],
-                extraction_method="application.current_offering", selected=proof["bucket"] == "staged",
+                extraction_method=cand_method, selected=proof["bucket"] == "staged",
                 decision_status="selected" if proof["bucket"] == "staged" else "needs_review",
                 validation_status="verified" if proof["bucket"] == "staged" else "needs_confirmation"))
     except Exception as exc:

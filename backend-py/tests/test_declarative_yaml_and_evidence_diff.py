@@ -623,4 +623,148 @@ def test_application_source_honors_selected_declarative_iso_future_intake_only()
     assert "intake_unconfirmed" in res_ungrounded["reason_codes"], res_ungrounded["reason_codes"]
 
 
+def test_apply_config_then_verify_row_recheck_populates_declarative_evidence(tmp_path, monkeypatch):
+    """End-to-end: apply declarative YAML config (no restart), then call verify_row()
+    on a held row -> row updates fee/duration, transitions to staged (pending), and
+    persists selected yaml_declarative ScrapedFieldEvidence rows."""
+    import asyncio
+    from types import SimpleNamespace
+    from app.services.code_repair import config_versions
+    from app.services.scraper import application_persistence
+    from app.services.scraper.config import loader
+    from app.services import official_source_redirects
+
+    unis_dir = tmp_path / "unis"
+    unis_dir.mkdir(parents=True)
+    uni_yaml = unis_dir / "example.yaml"
+    uni_yaml.write_text("# Example Uni\n# Hostname: www.example.ac.uk\nextraction: {}\n", encoding="utf-8")
+    monkeypatch.setattr(loader, "_UNIS_DIR", unis_dir)
+    monkeypatch.setattr(loader, "_RUNTIME_UNIS_DIR", tmp_path / "runtime_unis")
+    monkeypatch.setattr(loader, "_CONFIGS_ROOT", tmp_path)
+
+    course_url = "https://www.example.ac.uk/courses/accountancy-bsc-hons/"
+    home_url = "https://www.example.ac.uk/courses"
+    html = """
+    <html><body>
+      <h1>BSc (Hons) Accountancy</h1>
+      <dl>
+        <dt>Location</dt><dd>Coventry</dd>
+        <dt>Start date</dt><dd>September 2027</dd>
+      </dl>
+      <div class="feature-box">
+        <h3>Duration</h3>
+        <p>3 years full-time<br>4 years sandwich</p>
+      </div>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime">£18,045 per year</td><td>Not available</td></tr>
+        </tbody>
+      </table>
+      <p>International students welcome. Full-time on-campus study. IELTS 6.0 overall with no component lower than 5.5.</p>
+    </body></html>
+    """
+
+    async def fake_read_official_source(url, home, req_fn):
+        return html.encode("utf-8"), course_url, "text/html"
+
+    monkeypatch.setattr(official_source_redirects, "read_official_source", fake_read_official_source)
+
+    uni = SimpleNamespace(id=77, name="Example University", scrape_url=home_url, website=home_url, scrape_config={})
+    row = SimpleNamespace(
+        id=44899,
+        university_id=77,
+        course_id=None,
+        course_name="BSc (Hons) Accountancy",
+        course_website=course_url,
+        status="needs_confirmation",
+        study_mode="On Campus",
+        study_load="Full Time",
+        international_eligible=True,
+        on_campus_available=True,
+        course_location="Coventry",
+        intake_months=["September"],
+        international_fee=None,
+        currency=None,
+        fee_term=None,
+        fee_year=None,
+        duration=None,
+        duration_term=None,
+        ielts_overall="6.0",
+        ielts_reading=None,
+        ielts_writing=None,
+        ielts_speaking=None,
+        ielts_listening=None,
+        pte_overall=None,
+        toefl_overall=None,
+        cambridge_overall=None,
+        duolingo_overall=None,
+        extraction_method={},
+        scrape_warnings=[],
+    )
+
+    class FakeDB:
+        def __init__(self):
+            self.added = []
+            self.executed = []
+        async def get(self, model, pk):
+            return uni if pk == 77 else None
+        async def execute(self, stmt):
+            self.executed.append(stmt)
+        def add(self, obj):
+            self.added.append(obj)
+
+    db = FakeDB()
+    # 1. Before applying YAML rules: recheck holds on fee_unconfirmed & duration_unconfirmed
+    dec_before = asyncio.run(application_persistence.verify_row(db, row, home_url, actor="staff"))
+    assert dec_before["bucket"] == "held"
+    assert "fee_unconfirmed" in dec_before["reason_codes"]
+    assert "duration_unconfirmed" in dec_before["reason_codes"]
+
+    # 2. Apply declarative YAML config directly to disk (no worker restart!)
+    config_versions._atomic_write(
+        uni_yaml,
+        "# Example Uni\n"
+        "# Hostname: www.example.ac.uk\n"
+        "extraction:\n"
+        "  declarative_rules:\n"
+        "    - field: international_fee\n"
+        "      type: table_row\n"
+        "      row_label_regex: '^International$'\n"
+        "      column_header_regex: 'Full\\-time'\n"
+        "      override: true\n"
+        "    - field: duration\n"
+        "      type: heading_sibling\n"
+        "      label_regex: '^duration\\b'\n"
+        "      value_regex: '\\b\\d+\\s*years?\\b'\n"
+        "      prefer_span: '\\b\\d+\\s*years?\\s*full[- ]?time\\b'\n"
+        "      override: true\n",
+    )
+
+    # 3. Immediately recheck the row -> proof must be staged with zero field holds,
+    # fee=18045, duration=3 Years, and yaml_declarative evidence persisted (held only
+    # for explicit staff_confirmation_required per application_policy).
+    db.added.clear()
+    dec_after = asyncio.run(application_persistence.verify_row(db, row, home_url, actor="staff"))
+    proof = row.extraction_method["application_verification"]
+    assert proof["bucket"] == "staged", proof
+    assert proof["reason_codes"] == []
+    assert dec_after["reason_codes"] == ["staff_confirmation_required"], dec_after
+    assert row.international_fee == 18045.0
+    assert row.currency == "GBP"
+    assert row.duration == "3"
+    assert row.duration_term == "Years"
+
+    from app.models import ScrapedFieldEvidence
+    ev_rows = [o for o in db.added if isinstance(o, ScrapedFieldEvidence)]
+    fee_ev = [e for e in ev_rows if e.field_key == "international_fee"]
+    dur_ev = [e for e in ev_rows if e.field_key == "duration"]
+    assert fee_ev and fee_ev[0].extraction_method == "yaml_declarative:table_row"
+    assert "18,045" in fee_ev[0].snippet and fee_ev[0].selected is True
+    assert dur_ev and dur_ev[0].extraction_method == "yaml_declarative:heading_sibling"
+    assert "3 years full-time" in dur_ev[0].snippet and dur_ev[0].selected is True
+
+
+
 
