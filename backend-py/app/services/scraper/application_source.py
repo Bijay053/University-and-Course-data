@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from bs4 import BeautifulSoup
 
@@ -141,6 +141,35 @@ def _facts(root, url):
     return facts
 
 
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_MONTH_NUM_TO_NAME = {
+    1: "january", 2: "february", 3: "march", 4: "april",
+    5: "may", 6: "june", 7: "july", 8: "august",
+    9: "september", 10: "october", 11: "november", 12: "december",
+}
+
+
+def _extract_intake_months_from_text(text: str, *, today: date | None = None) -> set[str]:
+    """Return confirmed lowercase month names from *text*.
+
+    Recognises both English month names/abbreviations and grounded future ISO
+    ``YYYY-MM-DD`` dates (``>= today``). Past ISO dates are ignored so stale
+    historical JSON-LD dates never confirm an intake.
+    """
+    if not text:
+        return set()
+    months = {m for m, pat in _MONTH_ABBR.items() if re.search(r"\b" + pat + r"\b", text, re.I)}
+    ref = today or datetime.now(timezone.utc).date()
+    for match in _ISO_DATE_RE.finditer(text):
+        try:
+            d = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            continue
+        if d >= ref:
+            months.add(_MONTH_NUM_TO_NAME[d.month])
+    return months
+
+
 def _promote_candidate_evidence(
     evidence: dict,
     candidate_evidence: list | None,
@@ -149,13 +178,31 @@ def _promote_candidate_evidence(
     *,
     raw_text_lc: str = "",
 ) -> set[str]:
-    """Promote same-page candidate evidence when grounded in the current official HTML."""
+    """Promote same-page candidate evidence when grounded in the current official HTML.
+
+    Skips superseded items and prioritises selected ``yaml_declarative:*`` evidence
+    so grounded declarative rules win over lower-authority ``_facts()`` or superseded rows.
+    """
     promoted_fields: set[str] = set()
     if not candidate_evidence:
         return promoted_fields
     page_key = canonical_course_url_key(url)
-    for item in candidate_evidence:
+
+    def _priority(item: object) -> tuple[int, int]:
         if not isinstance(item, dict):
+            return (0, 0)
+        method = str(item.get("extraction_method") or item.get("method") or "").lower()
+        selected = bool(item.get("selected")) or str(item.get("decision_status") or "").lower() == "selected"
+        is_decl = method.startswith("yaml_declarative")
+        return (1 if (is_decl and selected) else 0, 1 if is_decl else (1 if selected else 0))
+
+    ordered = sorted(
+        (it for it in candidate_evidence if isinstance(it, dict)),
+        key=_priority,
+        reverse=True,
+    )
+    for item in ordered:
+        if str(item.get("decision_status") or "").strip().lower() == "superseded":
             continue
         fk = str(item.get("field_key") or item.get("fieldKey") or "").strip()
         if not fk:
@@ -169,15 +216,18 @@ def _promote_candidate_evidence(
             continue
         if not _snippet_grounded_in_page(snippet, page_text_lc, raw_text_lc=raw_text_lc):
             continue
+        method = str(item.get("extraction_method") or item.get("method") or "candidate_promoted")
+        is_decl = method.lower().startswith("yaml_declarative")
+        is_selected = bool(item.get("selected")) or str(item.get("decision_status") or "").lower() == "selected"
         # Map IELTS band keys into ielts_overall bucket if needed.
         target_key = "ielts_overall" if fk.startswith("ielts_") else fk
-        if not evidence.get(target_key):
+        if (is_decl and is_selected) or not evidence.get(target_key):
             evidence[target_key] = [{
                 "value": snippet,
                 "snippet": snippet,
                 "source_url": url,
                 "promoted": True,
-                "method": item.get("extraction_method") or item.get("method") or "candidate_promoted",
+                "method": method,
             }]
             promoted_fields.add(target_key)
     return promoted_fields
@@ -312,15 +362,13 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     if not expected_months:
         reasons.append("intake_unconfirmed")
     elif intake_text and "intake_months" not in promoted:
-        source_months = {m for m, pat in _MONTH_ABBR.items() if re.search(r"\b" + pat + r"\b", intake_text, re.I)}
+        source_months = _extract_intake_months_from_text(intake_text)
         if source_months != {_key(m) for m in expected_months}:
             reasons.append("intake_unconfirmed")
     else:
         search_intake = intake_text or page_text
-        all_found = all(
-            bool(re.search(r"\b" + _MONTH_ABBR.get(_key(m), re.escape(str(m))) + r"\b", search_intake, re.I))
-            for m in expected_months
-        )
+        found_months = _extract_intake_months_from_text(search_intake)
+        all_found = all(_key(m) in found_months for m in expected_months)
         if not all_found:
             reasons.append("intake_unconfirmed")
         elif not evidence.get("intake_months"):

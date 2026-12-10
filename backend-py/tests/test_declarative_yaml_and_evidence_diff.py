@@ -532,3 +532,95 @@ def test_sandbox_verify_generated_test_both_loaders_and_selfcheck():
         patched_box.cleanup()
 
 
+def test_application_source_honors_selected_declarative_iso_future_intake_only():
+    """Selected grounded yaml_declarative:json_ld evidence must beat superseded items
+    and raw _facts() rows, and recognise grounded future ISO YYYY-MM-DD dates as
+    intake months while still rejecting past or ungrounded ISO dates."""
+    from datetime import date, timedelta
+    from bs4 import BeautifulSoup
+    from app.services.scraper.application_source import _evaluate, _extract_intake_months_from_text
+
+    future_sept = f"{date.today().year + 1}-09-01"
+    past_sept = "2024-09-01"
+    assert _extract_intake_months_from_text(future_sept) == {"september"}
+    assert _extract_intake_months_from_text(past_sept) == set()
+
+    url = "https://www.example.ac.uk/courses/msc-data-science"
+    html = f"""
+    <html><head>
+      <script type="application/ld+json">
+        {{"@type": "Course", "hasCourseInstance": [{{"startDate": "{future_sept}"}}]}}
+      </script>
+    </head><body>
+      <h1>MSc Data Science</h1>
+      <dl>
+        <dt>Start date</dt><dd>January 2024</dd>
+        <dt>Location</dt><dd>Ealing</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+      </dl>
+      <p>International students welcome. Full-time on-campus study. International tuition fee £17,250. IELTS 6.5 overall.</p>
+    </body></html>
+    """
+    root = BeautifulSoup(html, "html.parser")
+    values = {
+        "course_name": "MSc Data Science",
+        "study_mode": "On Campus",
+        "study_load": "Full Time",
+        "international_eligible": True,
+        "on_campus_available": True,
+        "course_location": "Ealing",
+        "intake_months": ["September"],
+        "international_fee": 17250.0,
+        "duration": "1",
+        "ielts_overall": "6.5",
+    }
+    # 1. Superseded item + selected yaml_declarative:json_ld future ISO date -> intake confirmed
+    candidate_ev = [
+        {
+            "field_key": "intake_months",
+            "method": "regex_intake",
+            "snippet": "January 2024",
+            "source_url": url,
+            "decision_status": "superseded",
+            "selected": False,
+        },
+        {
+            "field_key": "intake_months",
+            "method": "yaml_declarative:json_ld",
+            "snippet": future_sept,
+            "source_url": url,
+            "decision_status": "selected",
+            "selected": True,
+        },
+    ]
+    res_ok = _evaluate(root, "MSc Data Science", url, values, candidate_evidence=candidate_ev, raw_text=html)
+    assert "intake_unconfirmed" not in res_ok["reason_codes"], res_ok["reason_codes"]
+
+    # 2. Past ISO date only -> intake_unconfirmed MUST still hold
+    past_html = html.replace(future_sept, past_sept)
+    past_root = BeautifulSoup(past_html, "html.parser")
+    past_ev = [{
+        "field_key": "intake_months",
+        "method": "yaml_declarative:json_ld",
+        "snippet": past_sept,
+        "source_url": url,
+        "decision_status": "selected",
+        "selected": True,
+    }]
+    res_past = _evaluate(past_root, "MSc Data Science", url, values, candidate_evidence=past_ev, raw_text=past_html)
+    assert "intake_unconfirmed" in res_past["reason_codes"], res_past["reason_codes"]
+
+    # 3. Ungrounded future ISO date (not in page HTML) -> intake_unconfirmed MUST still hold
+    ungrounded_ev = [{
+        "field_key": "intake_months",
+        "method": "yaml_declarative:json_ld",
+        "snippet": f"{date.today().year + 2}-09-01",
+        "source_url": url,
+        "decision_status": "selected",
+        "selected": True,
+    }]
+    res_ungrounded = _evaluate(past_root, "MSc Data Science", url, values, candidate_evidence=ungrounded_ev, raw_text=past_html)
+    assert "intake_unconfirmed" in res_ungrounded["reason_codes"], res_ungrounded["reason_codes"]
+
+
+
