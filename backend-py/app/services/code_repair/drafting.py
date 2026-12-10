@@ -38,6 +38,15 @@ Rules:
   datetime, collections, typing); never use eval/exec/open/os/sys/subprocess/network.
 - Respect the mandatory eligibility rule: only full-time, on-campus, international options may
   be staged; unclear/ambiguous/conflicting facts go to the hold state; never auto-publish.
+- NEVER weaken application_policy.py when courses are held because evidence lacks a source snippet
+  or has conflicting multi-year dates. Fix extraction via per-university YAML rules instead!
+- When editing a university YAML recipe (config_repair), you can use generic declarative primitives
+  under `extraction.declarative_rules`:
+    - table_row: {field, type: table_row, row_label_regex, column_header_regex?, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
+    - key_value: {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
+    - json_ld:   {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, override: true}
+  Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
+  Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
 
@@ -129,6 +138,7 @@ def build_prompt(
     db_evidence: dict | None = None,
     server_tracebacks: str = "",
     previous_edits: list[dict] | None = None,
+    evidence_diff: dict | None = None,
 ) -> str:
     parts = [
         f"Repair rung: {rung}",
@@ -137,6 +147,10 @@ def build_prompt(
     if report:
         parts.append(f"Staff report: {report}")
     parts.append("")
+    if evidence_diff and (evidence_diff.get("fields") or evidence_diff.get("suggestedYamlRules")):
+        parts.append("Evidence-diff diagnosis (live/retained DOM inspection — use these exact structures/rules):")
+        parts.append(json.dumps(evidence_diff, default=str)[:5000])
+        parts.append("")
     if db_evidence:
         parts.append("Job / DB / log evidence (read-only):")
         parts.append(json.dumps(db_evidence, default=str)[:4000])
@@ -195,6 +209,7 @@ async def draft(
     token_cap: int | None = None,
     usd_cap: float | None = None,
     previous_edits: list[dict] | None = None,
+    evidence_diff: dict | None = None,
 ) -> dict:
     """Return {"diagnosis", "explanation", "risk", "risk_reason", "regression_test", "edits", "usage"}."""
     from app.config import settings
@@ -234,6 +249,7 @@ async def draft(
         git_history=hist, db_evidence=db_evidence,
         server_tracebacks=server_tracebacks,
         previous_edits=previous_edits,
+        evidence_diff=evidence_diff,
     )
     client = _client()
     if client is None:

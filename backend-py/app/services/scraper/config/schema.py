@@ -3806,6 +3806,43 @@ class ExtractionConfig(BaseModel):
             "      - 'Short course and CPD'"
         ),
     )
+    declarative_rules: list["DeclarativeFieldRule"] = Field(
+        default_factory=list,
+        description=(
+            "Generic declarative YAML extractor primitives (table_row, key_value, json_ld) "
+            "with prefer_span / reject_span filters. Every match produces verbatim snippet + "
+            "selector evidence so application_source / application_policy confirms the field "
+            "deterministically without custom Python code."
+        ),
+    )
+
+
+class DeclarativeFieldRule(BaseModel):
+    """Generic declarative YAML extractor rule producing verbatim snippet + selector evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: Literal[
+        "international_fee",
+        "duration",
+        "intake_months",
+        "ielts_overall",
+        "course_location",
+        "study_mode",
+        "study_load",
+        "course_name",
+    ]
+    type: Literal["table_row", "key_value", "json_ld"]
+    row_label_regex: Optional[str] = None
+    column_header_regex: Optional[str] = None
+    label_regex: Optional[str] = None
+    value_regex: Optional[str] = None
+    scope_selector: Optional[str] = None
+    path: Optional[str] = None
+    filter: Optional[Literal["date>=today", "current_academic_year"]] = None
+    prefer_span: Optional[str] = None
+    reject_span: Optional[str] = None
+    override: bool = True
 
 
 # ── Merged UniConfig ─────────────────────────────────────────────────────────

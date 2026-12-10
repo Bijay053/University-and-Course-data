@@ -93,11 +93,36 @@ async def _replay(spec: dict) -> dict:
                     extract_course(page["url"], html=html, use_ai_fallback=False),
                     timeout=float(spec.get("page_timeout", 60)))
             payload = course_payload(data)
+            raw_ev = data.get("evidence") if isinstance(data, dict) and isinstance(data.get("evidence"), list) else []
+            ev_by_field: dict[str, dict] = {}
+            for ev in raw_ev:
+                if not isinstance(ev, dict):
+                    continue
+                fk = str(ev.get("field_key") or "")
+                if not fk:
+                    continue
+                # Prefer yaml_declarative or higher-confidence entries with a non-empty verbatim snippet
+                prev = ev_by_field.get(fk)
+                snip = str(ev.get("snippet") or "").strip()
+                method = str(ev.get("method") or "")
+                score = (2 if method.startswith("yaml_declarative") else 1 if snip else 0, float(ev.get("confidence") or 0.0))
+                if prev is None or score >= prev["_score"]:
+                    ev_by_field[fk] = {
+                        "value": _jsonable(ev.get("value")),
+                        "method": method,
+                        "snippet": snip[:300],
+                        "selector": str(ev.get("selector") or ""),
+                        "grounded": bool(snip and not method.lower().startswith("gemini")),
+                        "_score": score,
+                    }
+            for fk in list(ev_by_field):
+                ev_by_field[fk].pop("_score", None)
             if not payload.get("course_name"):
                 # An empty extraction is not a clean value: never let it count as a fix.
                 item["error"] = "extraction produced no course data"
             else:
                 item["values"] = {field: _jsonable(payload.get(field)) for field in spec["fields"]}
+                item["evidence"] = ev_by_field
                 # Track whether the extracted offering looks eligible (full-time, on-campus, international)
                 # so cross-university replay detects dropped eligible courses.
                 mode = str(payload.get("study_mode") or "").lower()

@@ -45,14 +45,17 @@ _ESCALATE_RULES: list[tuple[str, re.Pattern]] = [
         r"server\s+disk|deploy\s+pipeline|github\s+actions)\b", re.I)),
 ]
 
-# Rung 2 (YAML config) signals: per-university discovery/transport/selector/hint issues.
+# Rung 2 (YAML config) signals: per-university discovery/transport/selector/hint issues,
+# plus held *_unconfirmed fields whose values sit in page tables / key-info / JSON-LD.
 _CONFIG_PATTERNS = re.compile(
     r"\b(?:a-?z\s+(?:catalogue|list|page|index|of\s+courses)|seed\s+url|catalogue\s+url|"
     r"discovery\s+collapse|missing\s+courses?\s+(?:from|on)\s+(?:the\s+)?(?:catalogue|site|a-?z)|"
     r"only\s+found\s+\d+\s+(?:of|out\s+of)|blocked\s+site|cloudflare|403|scrape\.do|proxy\s+tier|"
     r"browser\s+render|waitfor|selector|url\s+(?:include|exclude|filter|pattern)|"
     r"wayback|yaml|recipe|fee\s+page\s+hint|english\s+page\s+hint|central\s+(?:fee|english)\s+url|"
-    r"default\s+currency\s+in\s+(?:yaml|config))\b",
+    r"default\s+currency\s+in\s+(?:yaml|config)|"
+    r"(?:fee|duration|intake|campus|english)_unconfirmed|no\s+source\s+snippet|"
+    r"declarative_rules|table_row|key_value|json[-_ ]?ld\s+.*startDate)\b",
     re.I,
 )
 

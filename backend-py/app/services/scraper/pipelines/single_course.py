@@ -11956,6 +11956,15 @@ async def extract_course(
             log.warning("ARU linked English verification failed for %s (%s)",
                         url, type(_aru_english_error).__name__)
 
+    # ── Generic declarative YAML extractor primitives ──────────────────────
+    # Runs per-university table_row / key_value / json_ld rules configured in
+    # extraction.declarative_rules so fields extracted from structured HTML or
+    # JSON-LD carry verbatim snippet + selector evidence for gate confirmation.
+    _decl_rules = getattr(getattr(_uni_cfg, "extraction", None), "declarative_rules", None)
+    if _decl_rules:
+        from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules as _apply_decl_yaml
+        _apply_decl_yaml(html or "", url, payload, evidence, _decl_rules)
+
     # ── Evidence selection finalisation ────────────────────────────────────
     # Mark the winning evidence row for each field as decision_status="selected"
     # so that scraped_field_evidence.selected mirrors the actual column values

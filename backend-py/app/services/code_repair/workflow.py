@@ -128,6 +128,7 @@ def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
         "developerBrief": diagnosis.get("developerBrief"),
         "cost": cost,
         "checkpoint": diagnosis.get("checkpoint"),
+        "evidenceDiff": diagnosis.get("evidenceDiff"),
         "sharedGateScope": diagnosis.get("sharedGateScope"),
         "crossUniversity": validation.get("crossUniversity"),
         "patch": repair.patch,
@@ -484,15 +485,28 @@ def run_suites(box, suites: list[str], label: str) -> dict:
             "isolation": result["isolation"]}
 
 
+_COMPANION_FIELDS = {
+    "international_fee": {"currency", "fee_term", "fee_year", "international_eligible"},
+    "duration": {"duration_term"},
+    "study_mode": {"on_campus_available", "study_load"},
+}
+
+
 def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
              base_tests: dict, new_tests: dict,
              *, cross_university: dict | None = None,
-             generated_test: dict | None = None) -> dict:
+             generated_test: dict | None = None,
+             target_fields: list[str] | None = None) -> dict:
     """Decide whether a draft passes. Pure: unit-tested without a sandbox."""
     before = {p["key"]: p for p in baseline["pages"]}
     after = {p["key"]: p for p in patched["pages"]}
     reasons, rows = [], []
     fixed = still_broken = 0
+    allowed_changed = {field}
+    for tf in (target_fields or []):
+        allowed_changed.add(tf)
+        allowed_changed.update(_COMPANION_FIELDS.get(tf, set()))
+    allowed_changed.update(_COMPANION_FIELDS.get(field, set()))
     for page in pages:
         b, a = before.get(page["key"], {}), after.get(page["key"], {})
         if a.get("error") and not b.get("error"):
@@ -501,23 +515,51 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         if b.get("error"):
             continue
         bv, av = b["values"], a["values"]
-        other = sorted(f for f in bv if f != field and bv.get(f) != av.get(f))
+        bev, aev = b.get("evidence") or {}, a.get("evidence") or {}
+        other = sorted(f for f in bv if f not in allowed_changed and bv.get(f) != av.get(f))
         if other:
             reasons.append(f"{page['name']}: the draft also changes {', '.join(other)}")
         old, new = bv.get(field), av.get(field)
         if page["role"] == "affected":
-            bad_before, bad_after = problem(field, old), problem(field, new)
-            status = ("fixed" if bad_before and not bad_after else
-                      "still_malformed" if bad_after else "not_reproduced")
-            if status == "fixed":
-                fixed += 1
-            elif status == "still_malformed":
-                still_broken += 1
-                reasons.append(f"{page['name']}: still produces {bad_after}")
-            rows.append({"rowId": page["rowId"], "name": page["name"], "url": page["url"],
-                         "stored": page["stored"], "currentExtractor": old, "draftedExtractor": new,
-                         "snapshotId": page["snapshotId"], "status": status})
-        elif old != new:
+            if target_fields:
+                # Multi-field evidence-diff validation (e.g. declarative YAML fixing
+                # fee_unconfirmed + duration_unconfirmed or intake_unconfirmed).
+                gained = []
+                for tf in target_fields:
+                    b_val, a_val = bv.get(tf), av.get(tf)
+                    b_gr = bool((bev.get(tf) or {}).get("grounded"))
+                    a_gr = bool((aev.get(tf) or {}).get("grounded"))
+                    a_method = str((aev.get(tf) or {}).get("method") or "")
+                    if a_val not in (None, "", []) and (
+                        (a_gr and not b_gr)
+                        or (a_method.startswith("yaml_declarative") and a_gr)
+                        or (b_val in (None, "", []) and a_val not in (None, "", []))
+                        or (problem(tf, b_val) and not problem(tf, a_val))
+                    ):
+                        gained.append(tf)
+                status = "fixed" if gained else "not_reproduced"
+                if status == "fixed":
+                    fixed += 1
+                rows.append({
+                    "rowId": page["rowId"], "name": page["name"], "url": page["url"],
+                    "stored": page["stored"],
+                    "currentExtractor": {tf: bv.get(tf) for tf in target_fields},
+                    "draftedExtractor": {tf: av.get(tf) for tf in target_fields},
+                    "snapshotId": page["snapshotId"], "status": status,
+                })
+            else:
+                bad_before, bad_after = problem(field, old), problem(field, new)
+                status = ("fixed" if bad_before and not bad_after else
+                          "still_malformed" if bad_after else "not_reproduced")
+                if status == "fixed":
+                    fixed += 1
+                elif status == "still_malformed":
+                    still_broken += 1
+                    reasons.append(f"{page['name']}: still produces {bad_after}")
+                rows.append({"rowId": page["rowId"], "name": page["name"], "url": page["url"],
+                             "stored": page["stored"], "currentExtractor": old, "draftedExtractor": new,
+                             "snapshotId": page["snapshotId"], "status": status})
+        elif old != new and not target_fields:
             if problem(field, old) and not problem(field, new) and new not in (None, "", []):
                 fixed += 1  # the same bug also affected this course: an extra fix, not a regression
             else:
@@ -760,6 +802,28 @@ async def run(repair_id: str) -> None:
                 await reextract(repair.id, allow_current=True)
                 return
 
+            # Evidence-diff diagnosis (Capabilities A, C, D): inspect held fields
+            # in the live/retained DOM before choosing a rung. If declarative YAML
+            # primitives (table_row / key_value / json_ld) cover the gap, prefer
+            # Rung 2 (config_repair / YAML) instead of weakening application_policy.py.
+            from app.services.code_repair import evidence_diff as ev_diff_mod
+            ev_diff = ev_diff_mod.diagnose_held_fields(
+                reproduced or pages, db_evidence, report_text=report_text,
+            )
+            diagnosis["evidenceDiff"] = ev_diff
+            target_fields: list[str] | None = None
+            if (
+                ev_diff.get("recommendedRung") == "config_repair"
+                and yaml_path
+                and not re.search(r"\bapplication_policy\.py\s+bug\b", report_text, re.I)
+            ):
+                rung = "config_repair"
+                allowed = [yaml_path]
+                target_fields = [f["field"] for f in ev_diff.get("fields") or [] if f.get("field")]
+                diagnosis["rung"] = "config_repair"
+                diagnosis["rungLabel"] = ladder.RUNG_LABELS["config_repair"]
+                diagnosis["editableFiles"] = allowed
+
             # Detect shared-gate scope (e.g. application_policy.py affecting multiple
             # universities with *_unconfirmed holds) so one cross-university repair
             # tests and protects all co-affected institutions.
@@ -848,6 +912,7 @@ async def run(repair_id: str) -> None:
                         server_tracebacks=server_tracebacks,
                         token_cap=token_cap, usd_cap=usd_cap,
                         previous_edits=previous_edits,
+                        evidence_diff=ev_diff,
                     )
                 except RepairBudgetExceeded as exc:
                     stop_reason = "cost_cap" if "cost cap" in str(exc).lower() else "token_cap"
@@ -902,6 +967,7 @@ async def run(repair_id: str) -> None:
                 outcome = evaluate(
                     repair.field, pages, baseline, patched, base_tests, new_tests,
                     cross_university=cross_eval, generated_test=gen_result,
+                    target_fields=target_fields,
                 )
                 outcome["attempt"] = attempt
                 outcome["isolation"] = patched.get("isolation")
