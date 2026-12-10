@@ -140,7 +140,7 @@ FIELD_TARGETS: dict[str, dict] = {
 # Output keys of extract_course() compared during replay.
 REPLAY_FIELDS = [
     "course_name", "course_location", "intake_months", "study_mode",
-    "international_fee", "currency", "fee_term", "ielts_overall",
+    "international_fee", "currency", "fee_term", "fee_year", "ielts_overall",
     "duration", "duration_term", "degree_level",
 ]
 MAX_SUITES = 24

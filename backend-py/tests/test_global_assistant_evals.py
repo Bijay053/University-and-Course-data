@@ -476,3 +476,50 @@ def test_hidden_eval_coventry_accountancy_18045_and_acting_21300_rejects_9790_an
     res_uwl = workflow.evaluate("config_yaml", uwl_pages, uwl_base, uwl_patch, ok_tests, ok_tests, target_fields=["intake_months", "international_fee"])
     assert res_uwl["passed"] is False
     assert any("regressed from 17250" in r for r in res_uwl["reasons"])
+
+
+def test_fee_year_extracted_from_term_and_allowed_in_cross_year_validation():
+    """Verify fee_year comes from ?term= / page heading (never assumed) and evaluate()
+    allows 2026-27 (£17,600) vs 2027-28 (£18,045) when fee years differ."""
+    from app.services.code_repair import workflow
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+
+    html_2627 = """
+    <html><body>
+      <h2>Fees and funding 2026-27</h2>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody><tr><td>International</td><td class="Fees-International-FullTime">£17,600 per year</td><td>Not available</td></tr></tbody>
+      </table>
+    </body></html>
+    """
+    html_no_year = """
+    <html><body>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th></tr></thead>
+        <tbody><tr><td>International</td><td>£18,045 per year</td></tr></tbody>
+      </table>
+    </body></html>
+    """
+    rule = DeclarativeFieldRule(field="international_fee", type="table_row", row_label_regex=r"^international$", column_header_regex=r"full[- ]?time")
+    p1, e1 = {}, []
+    apply_declarative_rules(html_2627, "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/?term=2026-27", p1, e1, [rule])
+    assert p1["international_fee"] == 17600.0
+    assert p1["fee_year"] == "2026-27"
+
+    p2, e2 = {}, []
+    apply_declarative_rules(html_no_year, "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/", p2, e2, [rule])
+    assert p2["international_fee"] == 18045.0
+    assert "fee_year" not in p2
+
+    # Cross-year validation: 17600 (2026-27) vs AI 18045 (2027-28) passes cleanly
+    pages = [{"key": "p0", "rowId": 1, "name": "Accountancy BSc", "url": "https://cov/acct", "role": "affected",
+              "stored": None, "snapshotId": 1, "aiCandidates": {"international_fee": {"value": 18045.0, "method": "gemini_primary"}}}]
+    base = {"pages": [{"key": "p0", "values": {"international_fee": None, "fee_year": "2027-28"}, "evidence": {}}]}
+    patch = {"pages": [{"key": "p0", "values": {"international_fee": 17600.0, "fee_year": "2026-27"},
+                        "evidence": {"international_fee": {"grounded": True, "method": "yaml_declarative:table_row", "snippet": "International £17,600 per year"}}}]}
+    ok_tests = {"parsed": True, "timedOut": False, "failed": [], "total": 10}
+    res = workflow.evaluate("config_yaml", pages, base, patch, ok_tests, ok_tests, target_fields=["international_fee"])
+    assert res["passed"] is True
+    assert res["fixed"] == 1

@@ -155,6 +155,36 @@ _DOMESTIC_FEE_ROW_RE = re.compile(
 )
 
 
+_ACADEMIC_YEAR_RE = re.compile(r"\b(20\d{2})\s*[-/]\s*(?:20)?(\d{2})\b")
+
+
+def _detect_fee_year(soup: BeautifulSoup, url: str, snippet: str) -> str | None:
+    """Detect academic fee year (e.g. '2026-27' or '2027-28') from URL ?term= or page heading.
+
+    Never assumes a year when none is explicitly stated on the page or URL.
+    """
+    # 1. Explicit ?term=2026-27 / ?year=2027-28 in URL
+    m_url = re.search(r"[?&](?:term|year|entry|session)=?(20\d{2})[-/](?:20)?(\d{2})\b", url or "", re.I)
+    if m_url:
+        return f"{m_url.group(1)}-{m_url.group(2)}"
+    # 2. Explicit academic year inside the fee snippet itself
+    m_snip = _ACADEMIC_YEAR_RE.search(snippet or "")
+    if m_snip:
+        return f"{m_snip.group(1)}-{m_snip.group(2)}"
+    # 3. Nearest fee heading or selected term option on the page
+    for sel_opt in soup.find_all("option", selected=True):
+        m = _ACADEMIC_YEAR_RE.search(sel_opt.get_text(" ", strip=True))
+        if m:
+            return f"{m.group(1)}-{m.group(2)}"
+    for hdr in soup.find_all(["h1", "h2", "h3", "h4", "caption"]):
+        txt = _norm_ws(hdr.get_text(" ", strip=True))
+        if re.search(r"fee|tuition|entry|start|term", txt, re.I):
+            m = _ACADEMIC_YEAR_RE.search(txt)
+            if m:
+                return f"{m.group(1)}-{m.group(2)}"
+    return None
+
+
 def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None) -> tuple[float | None, str | None, str | None]:
     # Require explicit currency marker so UCAS points ("120") / credit counts ("80") never parse as tuition.
     if not _EXPLICIT_CURRENCY_RE.search(span) and not _EXPLICIT_CURRENCY_RE.search(full_snippet):
@@ -632,6 +662,9 @@ def apply_declarative_rules(
                 payload["currency"] = currency
             if fee_term:
                 payload["fee_term"] = fee_term
+            detected_fy = _detect_fee_year(soup, url, snippet)
+            if detected_fy:
+                payload["fee_year"] = detected_fy
             payload["international_eligible"] = True
             ev_val: Any = amount
         elif field == "duration":

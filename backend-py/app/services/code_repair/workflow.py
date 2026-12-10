@@ -665,7 +665,12 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
                                     )
                                     continue
                             # (3) Independent cross-check against AI candidate reading
-                            if aif is not None and aif >= 1000 and abs(af - aif) / aif > 0.15:
+                            # Allow a wider tolerance (25%) when snapshot fee_year differs from live/current fee_year
+                            # (e.g. 2026-27 £17,600 vs 2027-28 £18,045) while still rejecting UK home fees (9790).
+                            b_fy = str(bv.get("fee_year") or "").strip()
+                            a_fy = str(av.get("fee_year") or "").strip()
+                            max_rel_diff = 0.25 if (a_fy and b_fy != a_fy) else 0.15
+                            if aif is not None and aif >= 1000 and abs(af - aif) / aif > max_rel_diff:
                                 row_errors.append(
                                     f"{page['name']}: drafted international_fee {af:.0f} disagrees with independent AI reading {aif:.0f}"
                                 )
@@ -814,13 +819,16 @@ def _precheck_and_normalize_generated_test(code: str, root: Path) -> tuple[str, 
     return normalized, None
 
 
-def _verify_generated_test(base_box, patched_box, code: str) -> dict:
+def _verify_generated_test(base_box, patched_box, code: str, *, fixture_html: str | None = None) -> dict:
     """Confirm a generated regression test FAILS on baseline and PASSES on patched."""
     if not code or not code.strip():
         return {"present": False, "passed": True, "reason": "No standalone generated test provided"}
     code, pre_err = _precheck_and_normalize_generated_test(code, patched_box.root)
     if pre_err:
         return {"present": True, "passed": False, "precheckFailed": True, "reason": pre_err}
+    if fixture_html:
+        for box_root in (base_box.root, patched_box.root):
+            (box_root / "tests" / "_assistant_replay_fixture.html").write_text(fixture_html, encoding="utf-8")
     try:
         rel_path = sandbox_mod.write_generated_test(base_box.root, code)
         sandbox_mod.write_generated_test(patched_box.root, code)
@@ -1173,8 +1181,10 @@ async def run(repair_id: str) -> None:
                 if draft_result.get("regression_test"):
                     gen_base_box = await asyncio.to_thread(sandbox_mod.create)
                     boxes.append(gen_base_box)
+                    first_fixture_html = (reproduced[0].get("html") if reproduced else None)
                     gen_result = await asyncio.to_thread(
                         _verify_generated_test, gen_base_box, box, draft_result["regression_test"],
+                        fixture_html=first_fixture_html,
                     )
 
                 cross_eval = None

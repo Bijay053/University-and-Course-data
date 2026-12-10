@@ -50,8 +50,12 @@ Rules:
   Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
 - For config_repair generated_test, test behavior by loading the university YAML and calling
-  apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules) on realistic
-  HTML (NEVER assert brittle raw-string regex substrings against the YAML file text).
+  apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules).
+  PREFER loading the real stored snapshot HTML fixture placed in the sandbox at:
+    from pathlib import Path
+    sample_html = (Path(__file__).resolve().parent / "_assistant_replay_fixture.html").read_text(encoding="utf-8")
+  Do NOT invent a minimal synthetic HTML table missing the real <thead> Full-time / Part-time headers!
+  NEVER assert brittle raw-string regex substrings against the YAML file text.
   USE THESE EXACT IMPORTS AND SIGNATURES ONLY (do NOT invent app.services.scraper_config; NEVER call load_uni_config() with no args):
     from app.services.scraper.config.loader import load_uni_config, load_uni_config_for
     from app.services.scraper.config.schema import DeclarativeFieldRule, ExtractionConfig
