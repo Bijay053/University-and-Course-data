@@ -543,6 +543,12 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
             "offering_metadata": offering_metadata(payload),
             "source_sha256": hashlib.sha256(html.encode()).hexdigest()}
     official_url(url, home)
+    from .application_terms import TermConflict, validate_term
+    try:
+        validate_term(html, url, values, candidate_evidence)
+    except TermConflict as exc:
+        return sign_proof({**base, "bucket": "held",
+                           "reason_codes": [str(exc)], "evidence": {}})
     if archived_url(url):
         return sign_proof({**base, "bucket": "excluded", "reason_codes": ["archived_page"], "evidence": {}})
     if dated_source(url):
@@ -593,7 +599,7 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 
-async def verify_current_source(
+async def _verify_current_source(
     row,
     home,
     *,
@@ -611,36 +617,77 @@ async def verify_current_source(
     """
     from app.services.scrape_assistant_tools import public_request
     from app.services.official_source_redirects import read_official_source
-    async def read():
-        return await read_official_source(row.course_website, home, public_request)
-    gate = verification_gate.get()
-    if gate is not None and not gate.owns_current_task():
-        # Verification is source work, not permission for a second network pool.
-        async with gate:
-            raw, url, _ = await read()
-    else:
-        raw, url, _ = await read()
+    from .application_terms import TermConflict, academic_term, select_term_source, validate_term
+
+    async def read(target):
+        gate = verification_gate.get()
+        if gate is not None and not gate.owns_current_task():
+            # Term probes share admission with all other verification reads.
+            async with gate:
+                return await read_official_source(target, home, public_request)
+        return await read_official_source(target, home, public_request)
+
+    raw, url, _ = await read(row.course_website)
     html = raw.decode("utf-8", errors="replace")
     payload = {**values_of(row), "extraction_method": row.extraction_method}
     merged_evidence = list(candidate_evidence or [])
+    # Resolve the staged intake BEFORE rules can overwrite it from a default term.
+    # An unresolvable conflict raises before any declarative values are returned.
+    html, url, term = await select_term_source(html, url, payload, merged_evidence, read)
 
     decl_rules = getattr(getattr(uni_config, "extraction", None), "declarative_rules", None) if uni_config is not None else None
+    decl_payload: dict = {}
+    decl_evidence: list[dict] = []
+    updated_fields: list[str] = []
     if decl_rules:
         from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
-        decl_payload: dict = {}
-        decl_evidence: list[dict] = []
-        updated_fields = apply_declarative_rules(html, url, decl_payload, decl_evidence, decl_rules)
+        updated_fields = list(apply_declarative_rules(html, url, decl_payload, decl_evidence, decl_rules) or [])
         if updated_fields:
-            payload.update(decl_payload)
-            # Prepend selected declarative evidence ahead of any older candidate evidence.
-            merged_evidence = decl_evidence + merged_evidence
-            if declarative_out is not None:
-                declarative_out["updated_fields"] = list(updated_fields)
-                declarative_out["payload"] = dict(decl_payload)
-                declarative_out["evidence"] = list(decl_evidence)
-                declarative_out["url"] = url
+            if term["has_terms"]:
+                if ("intake_months" in decl_payload
+                        and set(decl_payload["intake_months"]) != set(payload["intake_months"] or [])):
+                    raise TermConflict("fee_intake_term_conflict")
+                if "international_fee" in decl_payload:
+                    if not term["selected"]:
+                        raise TermConflict("selected_entry_term_unconfirmed")
+                    # PostgreSQL fee_year is the starting integer year, not '2027-28'.
+                    decl_payload["fee_year"] = int(term["selected"][:4])
+                    decl_evidence.append({
+                        "field_key": "fee_year", "value": decl_payload["fee_year"],
+                        "snippet": term["selected"], "source_url": url,
+                        "method": "application.entry_term", "selected": True,
+                        "decision_status": "selected",
+                    })
+            elif "fee_year" in decl_payload:
+                year = academic_term(decl_payload["fee_year"])
+                if year:
+                    decl_payload["fee_year"] = int(year[:4])
 
-    return verify_html(
+    # Always record fee_year from the selected term page when the page offers term variants
+    # and fee_year was not yet populated (e.g. non-declarative pages or already-populated fee).
+    if term["has_terms"] and term["selected"] and "fee_year" not in decl_payload and payload.get("fee_year") is None:
+        decl_payload["fee_year"] = int(term["selected"][:4])
+        if "fee_year" not in updated_fields:
+            updated_fields.append("fee_year")
+        decl_evidence.append({
+            "field_key": "fee_year", "value": decl_payload["fee_year"],
+            "snippet": term["selected"], "source_url": url,
+            "method": "application.entry_term", "selected": True,
+            "decision_status": "selected",
+        })
+
+    if decl_payload:
+        payload.update(decl_payload)
+        # Prepend selected declarative evidence ahead of any older candidate evidence.
+        merged_evidence = decl_evidence + merged_evidence
+        # Do not expose partially extracted writes if term validation fails.
+        validate_term(html, url, payload, merged_evidence)
+        if declarative_out is not None:
+            declarative_out.update(updated_fields=list(updated_fields),
+                                   payload=dict(decl_payload),
+                                   evidence=list(decl_evidence), url=url)
+
+    proof = verify_html(
         html,
         url,
         home,
@@ -649,3 +696,30 @@ async def verify_current_source(
         candidate_evidence=merged_evidence,
         central_sources=central_sources,
     )
+    if url != row.course_website:
+        # Bind the receipt to the reviewed record's stable URL for policy checks,
+        # while retaining the actual fetched term URL on every source citation.
+        proof = sign_proof({**proof, "source_url": row.course_website,
+                            "verified_source_url": url})
+    return proof
+
+
+async def verify_current_source(row, home, *, candidate_evidence=None,
+                                central_sources=None, uni_config=None, declarative_out=None):
+    """Return an explicit signed hold for entry-term conflicts, without field writes."""
+    from .application_terms import TermConflict
+    try:
+        return await _verify_current_source(
+            row, home, candidate_evidence=candidate_evidence, central_sources=central_sources,
+            uni_config=uni_config, declarative_out=declarative_out,
+        )
+    except TermConflict as exc:
+        if declarative_out is not None:
+            declarative_out.clear()
+        return sign_proof({
+            "version": VERSION, "university_id": row.university_id,
+            "source_url": row.course_website,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "values": values_of(row), "offering_metadata": offering_metadata(row),
+            "bucket": "held", "reason_codes": [str(exc)], "evidence": {},
+        })

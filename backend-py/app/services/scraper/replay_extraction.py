@@ -761,6 +761,42 @@ async def _replay_job_inner(
                 for row, values in updates:
                     if not values:
                         continue
+                    # Offline replay cannot replace a staged intake with the
+                    # default term's starts to make a cheaper fee appear valid.
+                    if html and scrape_url:
+                        from app.services.scraper.application_terms import (
+                            TermConflict, academic_term, term_context, validate_term,
+                        )
+                        from app.services.scraper.application_policy import (
+                            VERSION, apply_policy, offering_metadata, sign_proof, values_of,
+                        )
+                        try:
+                            context = term_context(html, snap.course_url)
+                            if context["has_terms"]:
+                                year = academic_term(values.get("fee_year"))
+                                if year:
+                                    values["fee_year"] = int(year[:4])
+                                elif (context["selected"] and "international_fee" in values
+                                      and any(e.get("field_key") == "international_fee" for e in new_evidence)):
+                                    values["fee_year"] = int(context["selected"][:4])
+                                validate_term(
+                                    html, snap.course_url,
+                                    {**values_of(row), **values, "intake_months": row.intake_months},
+                                    (row.extraction_method or {}).get("application_candidate_evidence") or [],
+                                )
+                        except TermConflict as exc:
+                            proof = sign_proof({
+                                "version": VERSION, "university_id": university_id,
+                                "source_url": row.course_website,
+                                "checked_at": datetime.now(timezone.utc).isoformat(),
+                                "values": values_of(row), "offering_metadata": offering_metadata(row),
+                                "bucket": "held", "reason_codes": [str(exc)], "evidence": {},
+                            })
+                            row.extraction_method = {**(row.extraction_method or {}),
+                                                     "application_verification": proof}
+                            apply_policy(row)
+                            applied_rows.add(row.id)
+                            continue
                     for field, value in values.items():
                         setattr(row, field, value)
                     row.updated_at = datetime.now(timezone.utc)

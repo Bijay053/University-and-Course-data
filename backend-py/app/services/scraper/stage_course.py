@@ -136,8 +136,9 @@ def _clean_model_value(field_name: str, value: Any) -> Any:
             return int(value) if value.is_integer() and 1900 <= value <= 2200 else None
         if isinstance(value, str):
             stripped = value.strip()
-            if re.fullmatch(r"\d{4}", stripped):
-                year = int(stripped)
+            m_year = re.fullmatch(r"(\d{4})(?:\s*[-/]\s*(?:20)?\d{2})?", stripped)
+            if m_year:
+                year = int(m_year.group(1))
                 return year if 1900 <= year <= 2200 else None
             return None
 
