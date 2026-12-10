@@ -47,6 +47,9 @@ Rules:
     - json_ld:   {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, override: true}
   Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
+- For config_repair generated_test, test behavior by loading the university YAML with load_uni_config/ExtractionConfig
+  and calling apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules) on realistic
+  HTML (NEVER assert brittle raw-string regex substrings against the YAML file text).
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
 

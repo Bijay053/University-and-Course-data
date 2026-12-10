@@ -224,11 +224,27 @@ def diagnose_held_fields(
     + recommended rung (``config_repair`` whenever YAML primitives cover the gap).
     """
     held_reasons: set[str] = set()
-    # Extract held reason codes from db_evidence and report_text
+    # Extract held reason codes from db_evidence, per-page heldReasons, and report_text
+    for p in pages:
+        for hr in (p.get("heldReasons") or []):
+            if str(hr).lower().endswith("_unconfirmed"):
+                held_reasons.add(str(hr).lower())
     for m in re.findall(r"\b([a-z_]+_unconfirmed)\b", f"{report_text} {json.dumps(db_evidence or {}, default=str)}", re.I):
         held_reasons.add(m.lower())
 
-    sample_htmls = [p["html"] for p in pages if p.get("html")]
+    from pathlib import Path
+    sample_htmls: list[str] = []
+    hydrated_pages: list[dict] = []
+    for p in pages:
+        h = p.get("html")
+        if not h and p.get("html_path"):
+            try:
+                h = Path(p["html_path"]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                h = None
+        if h:
+            sample_htmls.append(h)
+            hydrated_pages.append({**p, "html": h})
     if not sample_htmls:
         return {
             "recommendedRung": None,
@@ -239,7 +255,7 @@ def diagnose_held_fields(
 
     # Inspect the first affected page (or up to 2 pages)
     soups = [BeautifulSoup(h, "html.parser") for h in sample_htmls[:2]]
-    first_page = next((p for p in pages if p.get("html")), {})
+    first_page = hydrated_pages[0]
     stored_val = first_page.get("stored")
     stored_method = str(first_page.get("storedMethod") or first_page.get("method") or "").lower()
 

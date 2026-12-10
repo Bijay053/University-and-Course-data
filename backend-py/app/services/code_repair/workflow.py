@@ -385,9 +385,17 @@ async def collect_pages(
         path.write_text(html, encoding="utf-8")
         stored = getattr(record, repair.field, None)
         name = getattr(record, "course_name", None) or getattr(record, "name", None) or url
+        em = getattr(record, "extraction_method", None) or {}
+        ae = (em.get("application_eligibility") or {}) if isinstance(em, dict) else {}
+        held_reasons = list(ae.get("reason_codes") or ae.get("reasons") or [])
+        stored_method = ""
+        if isinstance(em, dict):
+            stored_method = str(em.get(repair.field) or em.get("international_fee") or em.get("duration") or em.get("intake_months") or "")
         pages.append({"key": key, "url": url, "html_path": str(path), "role": role,
                       "rowId": record.id, "name": name, "snapshotId": snap_id,
-                      "stored": stored, "reason": problem(repair.field, stored)})
+                      "stored": stored, "storedMethod": stored_method,
+                      "heldReasons": held_reasons,
+                      "reason": problem(repair.field, stored) or (", ".join(held_reasons) if held_reasons else None)})
         return True
 
     affected = 0
@@ -395,6 +403,37 @@ async def collect_pages(
         record = records.get(row.get("id")) or published_records.get(row.get("id"))
         if record and affected < MAX_AFFECTED_PAGES and await add(record, "affected"):
             affected += 1
+
+    # When req_rows was empty (e.g. plain-English report about held/unconfirmed
+    # courses), pull real held (needs_confirmation) course pages for this university
+    # BEFORE falling back to generic error/homepage URLs.
+    if affected == 0:
+        from sqlalchemy import case
+        held_rows = (await db.execute(select(ScrapedCourse).where(
+            ScrapedCourse.university_id == repair.university_id,
+            ScrapedCourse.status == "needs_confirmation",
+            ScrapedCourse.course_website.is_not(None),
+        ).order_by(
+            case((ScrapedCourse.scrape_job_id == (repair.job_id or ""), 0), else_=1),
+            ScrapedCourse.id.desc(),
+        ).limit(40))).scalars().all()
+        if held_rows and report_text:
+            # Prefer courses explicitly mentioned in the staff report (e.g. "Accountancy")
+            report_lc = report_text.lower()
+            held_rows = sorted(
+                held_rows,
+                key=lambda r: (
+                    0 if (r.course_name and any(
+                        w in report_lc for w in re.findall(r"[a-z]{5,}", r.course_name.lower())
+                        if w not in {"course", "courses", "degree", "degrees", "honours", "university", "international", "studies"}
+                    )) else 1
+                ),
+            )
+        for record in held_rows:
+            if affected >= min(MAX_AFFECTED_PAGES, 4):
+                break
+            if await add(record, "affected"):
+                affected += 1
 
     # Fallback: fetch live official URLs named in the report or error logs (e.g. failed_degraded / 0-staged runs)
     if affected == 0:
