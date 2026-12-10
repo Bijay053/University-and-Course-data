@@ -3835,6 +3835,7 @@ class DeclarativeFieldRule(BaseModel):
     type: Literal[
         "table_row",
         "key_value",
+        "heading_sibling",
         "json_ld",
         "accordion_tab",
         "embedded_json",

@@ -395,6 +395,52 @@ def _eval_json_ld(soup: BeautifulSoup, rule: dict, *, today: date | None = None)
     return matched, snippet[:300], f"json_ld:{path}"
 
 
+def _eval_heading_sibling(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | None, str | None]:
+    """Match a heading/label element followed by its sibling value element.
+
+    Covers structured key-facts boxes such as:
+      <div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>
+    Preserves <br> line breaks so prefer_span / reject_span select the right clause
+    (e.g. "3 years full-time" over placement/sandwich spans) and emits a verbatim
+    contiguous snippet + container>heading+sibling selector.
+    """
+    label_re = _safe_regex(rule.get("label_regex"))
+    if not label_re:
+        return None, None, None
+    roots = soup.select(rule["scope_selector"]) if rule.get("scope_selector") else [soup]
+    eff_prefer = rule.get("prefer_span")
+    if not eff_prefer and rule.get("field") == "duration":
+        eff_prefer = r"\b\d+(?:[.,]\d+)?\s*(?:years?|yrs?|months?|semesters?)\s*full[- ]?time\b|\b\d+(?:[.,]\d+)?\s*(?:years?|yrs?)\b"
+    eff_reject = rule.get("reject_span")
+    if not eff_reject and rule.get("field") == "duration":
+        eff_reject = r"\b(?:placement|weeks?|wks?)\b"
+
+    for root in roots:
+        for hdr in root.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "dt", "strong"]):
+            lbl = _norm_ws(hdr.get_text(" ", strip=True))
+            if not lbl or len(lbl) > 60 or not label_re.search(lbl):
+                continue
+            sib = hdr.find_next_sibling(["p", "div", "ul", "ol", "dd", "span"])
+            if not sib:
+                continue
+            raw_val = sib.get_text("\n", strip=True)
+            span = _extract_span(
+                raw_val,
+                value_regex=rule.get("value_regex"),
+                prefer_span=eff_prefer,
+                reject_span=eff_reject,
+            )
+            if span:
+                flat_val = _norm_ws(sib.get_text(" ", strip=True))
+                snippet = _norm_ws(f"{lbl} {flat_val}")[:300]
+                par = hdr.parent
+                par_cls = ".".join((par.get("class") or [])[:2]) if par else ""
+                par_sel = f"{par.name}.{par_cls} > " if (par and par.name not in ("body", "html") and par_cls) else ""
+                selector = f"{rule.get('scope_selector') or ''} {par_sel}{hdr.name}+{sib.name}".strip()
+                return span, snippet, selector
+    return None, None, None
+
+
 def _eval_accordion_tab(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | None, str | None]:
     """Extract from <details>/<summary>, ARIA tabs/panels, or accordion containers."""
     label_re = _safe_regex(rule.get("label_regex"))
@@ -526,7 +572,7 @@ def apply_declarative_rules(
         override = bool(rule.get("override", True))
         country_code = rule.get("country_code") or url_country
         if not field or rtype not in (
-            "table_row", "key_value", "json_ld", "accordion_tab",
+            "table_row", "key_value", "heading_sibling", "json_ld", "accordion_tab",
             "embedded_json", "interaction_select",
         ):
             continue
@@ -536,6 +582,9 @@ def apply_declarative_rules(
         method = f"yaml_declarative:{rtype}"
         if rtype == "table_row":
             span, snippet, selector = _eval_table_row(soup, rule)
+            raw_list = [span] if span else []
+        elif rtype == "heading_sibling":
+            span, snippet, selector = _eval_heading_sibling(soup, rule)
             raw_list = [span] if span else []
         elif rtype == "key_value":
             span, snippet, selector = _eval_key_value(soup, rule)

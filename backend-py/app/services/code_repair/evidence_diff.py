@@ -149,9 +149,10 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
             if len(ptxt) <= 350:
                 cand = re.sub(re.escape(lbl), "", ptxt, count=1).strip(" :-–—")
         if cand and val_re.search(cand):
+            is_heading_sib = bool(sib and tag.name in ("h1", "h2", "h3", "h4", "h5", "h6"))
             rule = {
                 "field": field,
-                "type": "key_value",
+                "type": "heading_sibling" if is_heading_sib else "key_value",
                 "label_regex": label_pat,
                 "value_regex": value_pat,
                 "override": True,
@@ -162,9 +163,9 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
                 rule["reject_span"] = reject_span
             cls = ".".join((tag.get("class") or [])[:2])
             return {
-                "structure": "key_value",
-                "snippet": _norm_ws(f"{lbl}: {cand}")[:280],
-                "selector": f"{tag.name}.{cls}" if cls else tag.name,
+                "structure": "heading_sibling" if is_heading_sib else "key_value",
+                "snippet": _norm_ws(f"{lbl} {cand}")[:280],
+                "selector": f"{tag.name}+{sib.name}" if is_heading_sib else (f"{tag.name}.{cls}" if cls else tag.name),
                 "suggestedRule": rule,
             }
     return None

@@ -231,3 +231,38 @@ def test_table_row_plain_td_no_th_records_cell_selector_and_grounded_snippet():
     assert "International £18,045 per year" in ev["snippet"]
     page_text_lc = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split()).casefold()
     assert _snippet_grounded_in_page(ev["snippet"], page_text_lc) is True
+
+
+def test_heading_sibling_feature_box_beats_prose_and_covers_duration_mode_intake():
+    from bs4 import BeautifulSoup
+    from app.services.scraper.application_source import _snippet_grounded_in_page
+
+    html = """
+    <html><body>
+      <div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>
+      <div class="feature-box"><h3>Study mode</h3><p>Full-time<br>Sandwich</p></div>
+      <div class="feature-box"><h3>Start date</h3><p>January 2027<br>March 2027</p></div>
+      <p>Placement year lasts at least 26 weeks in industry.</p>
+    </body></html>
+    """
+    rules = [
+        DeclarativeFieldRule(field="duration", type="heading_sibling", label_regex=r"^duration$"),
+        DeclarativeFieldRule(field="study_mode", type="heading_sibling", label_regex=r"^study\s+mode$", prefer_span=r"full[- ]?time"),
+        DeclarativeFieldRule(field="intake_months", type="heading_sibling", label_regex=r"^start\s+date$"),
+    ]
+    # Simulate duration.structural having grabbed placement prose then cleared duration
+    payload: dict = {"duration": None, "duration_term": None}
+    evidence: list[dict] = [{"field_key": "duration", "value": 26.0, "method": "duration.structural", "snippet": "at least 26 weeks", "selected": True}]
+    updated = apply_declarative_rules(html, "https://www.coventry.ac.uk/course-structure/ug/example/", payload, evidence, rules)
+    assert set(updated) == {"duration", "study_mode", "intake_months"}
+    assert payload["duration"] == "3"
+    assert payload["duration_term"] == "Years"
+    assert payload["study_mode"] == "Full-time"
+    assert payload["on_campus_available"] is True
+    assert payload["intake_months"] == ["January", "March"]
+    # Prior prose evidence was superseded
+    assert evidence[0]["decision_status"] == "superseded"
+    dur_ev = next(e for e in evidence if e["field_key"] == "duration" and e.get("selected"))
+    assert dur_ev["selector"] == "div.feature-box > h3+p"
+    page_text_lc = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split()).casefold()
+    assert _snippet_grounded_in_page(dur_ev["snippet"], page_text_lc) is True

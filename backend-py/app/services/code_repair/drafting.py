@@ -42,9 +42,11 @@ Rules:
   or has conflicting multi-year dates. Fix extraction via per-university YAML rules instead!
 - When editing a university YAML recipe (config_repair), you can use generic declarative primitives
   under `extraction.declarative_rules`:
-    - table_row: {field, type: table_row, row_label_regex, column_header_regex?, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
-    - key_value: {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
-    - json_ld:   {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, override: true}
+    - table_row:       {field, type: table_row, row_label_regex, column_header_regex?, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
+    - heading_sibling: {field, type: heading_sibling, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
+    - key_value:       {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
+    - json_ld:         {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, override: true}
+    - accordion_tab / embedded_json / interaction_select also supported.
   Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
 - For config_repair generated_test, test behavior by loading the university YAML with load_uni_config/ExtractionConfig
