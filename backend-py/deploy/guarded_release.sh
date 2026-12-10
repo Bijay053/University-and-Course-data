@@ -434,7 +434,31 @@ if [ "$release_test_mode" != 1 ]; then
   systemctl reload nginx.service
 fi
 
+ensure_repair_test_venv() {
+  # Provision the dedicated isolated test venv (.venv-repair-test) used ONLY by
+  # the Scrape Assistant's code_repair harness, keeping test deps out of .venv.
+  local req_file="$backend_root/requirements-test.txt"
+  local test_venv="$backend_root/.venv-repair-test"
+  if [ ! -f "$req_file" ]; then
+    echo "Release refused: missing $req_file for repair sandbox test venv." >&2
+    return 1
+  fi
+  if [ ! -x "$test_venv/bin/python" ]; then
+    run_release_user "$python_bin" -m venv "$test_venv"
+  fi
+  # Share read-only runtime site-packages from .venv without duplicating heavy runtime deps.
+  local runtime_sp test_sp
+  runtime_sp="$("$python_bin" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  test_sp="$("$test_venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  printf '%s\n' "$runtime_sp" | run_release_user tee "$test_sp/runtime_venv.pth" >/dev/null
+  run_release_user "$test_venv/bin/pip" install --quiet --disable-pip-version-check -r "$req_file"
+  # Release preflight assertion: repair harness MUST be able to import pytest and pytest_asyncio.
+  run_release_user env PYTHONPATH="$backend_root" "$test_venv/bin/python" -B -c \
+    "import pytest, pytest_asyncio; from app.services.code_repair import harness; print('REPAIR_HARNESS_PYTEST_OK=' + pytest.__version__)"
+}
+
 release_env="$(mktemp backend-py/.release.env.XXXXXX)"
+ensure_repair_test_venv
 sudo -u ubuntu /opt/university-portal/backend-py/.venv/bin/python -B "$reconciler" verify-tracked \
   --manifest "$tracked_recipe_manifest"
 printf 'RELEASE_REVISION=%s\n' "$target" > "$release_env"

@@ -127,6 +127,7 @@ def build_prompt(
     reference_context: str = "",
     git_history: str = "",
     db_evidence: dict | None = None,
+    server_tracebacks: str = "",
 ) -> str:
     parts = [
         f"Repair rung: {rung}",
@@ -138,6 +139,10 @@ def build_prompt(
     if db_evidence:
         parts.append("Job / DB / log evidence (read-only):")
         parts.append(json.dumps(db_evidence, default=str)[:4000])
+        parts.append("")
+    if server_tracebacks:
+        parts.append("Server API tracebacks (read-only):")
+        parts.append(server_tracebacks[:4000])
         parts.append("")
     if git_history:
         parts.append("Recent git history for relevant files (read-only):")
@@ -181,6 +186,7 @@ async def draft(
     cost_state: dict | None = None,
     git_history: str = "",
     db_evidence: dict | None = None,
+    server_tracebacks: str = "",
 ) -> dict:
     """Return {"diagnosis", "explanation", "risk", "risk_reason", "regression_test", "edits", "usage"}."""
     from app.config import settings
@@ -208,6 +214,7 @@ async def draft(
         field, examples, files, feedback,
         report=report, rung=rung, reference_context=ref_ctx,
         git_history=hist, db_evidence=db_evidence,
+        server_tracebacks=server_tracebacks,
     )
     client = _client()
     if client is None:

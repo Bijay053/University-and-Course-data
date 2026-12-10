@@ -258,17 +258,37 @@ def _within(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip("/") + "/")
 
 
+REPAIR_TEST_VENV_NAME = ".venv-repair-test"
+
+
+def harness_python(backend_root: Path = BACKEND_ROOT) -> str:
+    """Return the isolated test-venv Python for the repair harness when present, else sys.executable."""
+    override = (os.environ.get("ASSISTANT_REPAIR_PYTHON") or "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+    candidate = backend_root / REPAIR_TEST_VENV_NAME / "bin" / "python"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return sys.executable
+
+
 def readonly_paths(backend_root: Path = BACKEND_ROOT) -> list[str]:
     """Interpreter and library paths visible (read-only) inside the jail.
 
     The live source tree, its ancestors, ``/etc`` and other host state are
-    never included; only a virtualenv inside the backend directory is.
+    never included; only virtualenvs inside the backend directory (.venv and
+    .venv-repair-test) are.
     """
     backend = str(backend_root.resolve())
-    venv = backend + "/.venv"
+    allowed_venvs = (backend + "/.venv", backend + "/" + REPAIR_TEST_VENV_NAME)
     candidates = list(SYSTEM_READONLY)
     for value in (sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(os.path.dirname(sys.executable))):
         candidates.append(value)
+    hpy = harness_python(backend_root)
+    if hpy != sys.executable:
+        candidates.append(os.path.dirname(os.path.dirname(hpy)))
+    if os.path.isdir(backend + "/" + REPAIR_TEST_VENV_NAME):
+        candidates.append(backend + "/" + REPAIR_TEST_VENV_NAME)
     candidates.extend(p for p in sys.path if p and os.path.isabs(p))
     chosen: list[str] = []
     for raw in candidates:
@@ -277,7 +297,7 @@ def readonly_paths(backend_root: Path = BACKEND_ROOT) -> list[str]:
             continue
         if _within(backend, path):  # an ancestor of (or equal to) the live source tree
             continue
-        if _within(path, backend) and not _within(path, venv):
+        if _within(path, backend) and not any(_within(path, v) for v in allowed_venvs):
             continue
         if any(_within(path, c) for c in chosen):
             continue
@@ -400,8 +420,9 @@ def jail_available() -> tuple[bool, str]:
 
 
 def _environment(root: Path, home: Path) -> dict[str, str]:
+    py = harness_python()
     return {
-        "PATH": os.path.dirname(sys.executable) + ":/usr/bin:/bin",
+        "PATH": os.path.dirname(py) + ":/usr/bin:/bin",
         "USER": "sandbox", "LOGNAME": "sandbox",
         "HOME": str(home),
         "TMPDIR": str(home),
@@ -448,7 +469,8 @@ def run(sandbox: Sandbox, args: list[str], *, timeout: int = 600, outputs: tuple
     scratch = _fresh_scratch(sandbox.base)
     jail_root = Path(tempfile.mkdtemp(prefix="code-repair-jail-"))
     try:
-        argv = [sys.executable, "-B", "-m", "app.services.code_repair.harness",
+        py = harness_python()
+        argv = [py, "-B", "-m", "app.services.code_repair.harness",
                 *(a.replace("{scratch}", str(scratch)) for a in args)]
         command = _jail_command(sandbox.base, scratch, jail_root, sandbox.root, argv,
                                 _environment(sandbox.root, scratch / "home"))

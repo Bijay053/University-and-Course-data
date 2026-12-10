@@ -649,6 +649,9 @@ async def run(repair_id: str) -> None:
                               error=f"No editable {'YAML recipe' if rung == 'config_repair' else 'source file'} found for this university.")
                 return
             git_history = agent_tools.read_git_history(targets.BACKEND_ROOT, allowed, limit=10)
+            server_tracebacks = ""
+            if re.search(r"\b(?:500|traceback|internal\s+server\s+error|/api/|confirm|recheck)\b", report_text, re.I):
+                server_tracebacks = agent_tools.read_server_tracebacks(report_text)
             spec = {"university": {"id": university.id, "name": university.name, "scrape_url": scrape_url,
                                    "scrape_config": university.scrape_config},
                     "pages": [{k: p[k] for k in ("key", "url", "html_path")} for p in pages],
@@ -729,6 +732,7 @@ async def run(repair_id: str) -> None:
                         repair.thread_id, repair.field, reproduced, base_box.root,
                         allowed, feedback, report=report_text, rung=rung, cost_state=cost_state,
                         git_history=git_history, db_evidence=db_evidence,
+                        server_tracebacks=server_tracebacks,
                     )
                 except RepairBudgetExceeded as exc:
                     outcome = {"passed": False, "reasons": [str(exc)]}

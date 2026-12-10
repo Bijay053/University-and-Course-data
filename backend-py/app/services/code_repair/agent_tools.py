@@ -302,3 +302,65 @@ async def discover_central_fee_and_english_pages(
         if re.search(r"\b(?:international|tuition|fee|£|\$|ielts|english)\b", text, re.I):
             results.append({"url": url, "label": label, "excerpt": text[:1500]})
     return results
+
+
+_SECRET_SCRUB_RE = re.compile(
+    r"(?i)(?:(?:postgresql|postgres|mysql|redis|amqp|https?)://[^:\s]+:)[^@\s]+(@)"
+    r"|((?:api[_-]?key|token|secret|password|authorization)\s*[=:]\s*)([^\s,;\"']+)"
+)
+
+
+def _scrub_secrets(text: str) -> str:
+    def _repl(m: re.Match) -> str:
+        if m.group(1) and m.group(2):
+            return f"{m.group(1)}***{m.group(2)}"
+        return f"{m.group(3)}***"
+    return _SECRET_SCRUB_RE.sub(_repl, text)
+
+
+def read_server_tracebacks(
+    query: str = "",
+    *,
+    service: str = "uni-api-py.service",
+    max_lines: int = 120,
+) -> str:
+    """Bounded read-only extraction of recent API tracebacks/500 errors from systemd journal."""
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-u", service, "-n", "400", "--no-pager"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    lines = proc.stdout.splitlines()
+    tokens = {
+        t.lower() for t in re.findall(r"(?:/api/[a-z0-9_/-]+|\b\d{4,7}\b|\b(?:confirm|recheck|application-review|500)\b)", query or "", re.I)
+    }
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        is_tb = "Traceback (most recent call last):" in line
+        is_err = bool(re.search(r"\b(?:ERROR|CRITICAL|500 Internal Server Error|Exception in ASGI)\b", line))
+        if is_tb or is_err:
+            start = max(0, i - 1)
+            end = min(len(lines), i + (35 if is_tb else 6))
+            if is_tb:
+                j = i + 1
+                while j < min(len(lines), i + 45):
+                    if j > i + 1 and re.match(r"^[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+", lines[j]) and "  File " not in lines[j] and not lines[j].startswith(" "):
+                        break
+                    j += 1
+                end = j
+            chunk = "\n".join(lines[start:end])
+            low = chunk.lower()
+            if not tokens or any(tok in low for tok in tokens) or "traceback" in low:
+                blocks.append(_scrub_secrets(chunk))
+            i = max(i + 1, end)
+        else:
+            i += 1
+    out = "\n---\n".join(blocks[-4:])
+    out_lines = out.splitlines()
+    return "\n".join(out_lines[-max_lines:])[:5000]

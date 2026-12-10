@@ -185,3 +185,75 @@ async def test_discover_central_fee_and_english_pages_finds_official_links(monke
     urls = [item["url"] for item in found]
     assert any("international-fees" in u for u in urls)
     assert any("english-language-requirements" in u for u in urls)
+
+
+def test_sandbox_harness_python_uses_dedicated_repair_test_venv(tmp_path, monkeypatch):
+    from app.services.code_repair import sandbox
+
+    monkeypatch.delenv("ASSISTANT_REPAIR_PYTHON", raising=False)
+    fake_backend = tmp_path / "backend-py"
+    py_bin = fake_backend / ".venv-repair-test" / "bin" / "python"
+    py_bin.parent.mkdir(parents=True)
+    py_bin.write_text("#!/bin/sh\n")
+    py_bin.chmod(0o755)
+
+    chosen = sandbox.harness_python(fake_backend)
+    assert chosen == str(py_bin)
+
+    ro = sandbox.readonly_paths(fake_backend)
+    assert str(fake_backend / ".venv-repair-test") in ro or any(
+        p.endswith("/.venv-repair-test") for p in ro
+    )
+
+
+def test_requirements_test_lock_and_guarded_release_preflight():
+    req = targets.BACKEND_ROOT / "requirements-test.txt"
+    assert req.is_file(), "Missing pinned backend-py/requirements-test.txt"
+    text = req.read_text(encoding="utf-8")
+    assert "pytest==" in text
+    assert "pytest-asyncio==" in text
+
+    release_sh = (targets.BACKEND_ROOT / "deploy" / "guarded_release.sh").read_text(encoding="utf-8")
+    assert ".venv-repair-test" in release_sh
+    assert "requirements-test.txt" in release_sh
+    assert "import pytest" in release_sh
+
+
+def test_read_server_tracebacks_filters_and_redacts_secrets(monkeypatch):
+    sample_log = "\n".join([
+        "Dec 10 01:00:01 host gunicorn[1]: INFO 200 GET /api/health",
+        "Dec 10 01:01:02 host gunicorn[1]: ERROR Exception in ASGI application POST /api/scrape/application-review/61496/confirm",
+        "Traceback (most recent call last):",
+        '  File "/opt/university-portal/backend-py/app/routers/application_review.py", line 112, in confirm_row',
+        "    return _serialize(row)  # DATABASE_URL=postgresql://u:supersecret@db/prod",
+        "AttributeError: 'NoneType' object has no attribute 'id'",
+    ])
+    class _Done:
+        returncode = 0
+        stdout = sample_log
+
+    monkeypatch.setattr(agent_tools.subprocess, "run", lambda *a, **kw: _Done())
+    out = agent_tools.read_server_tracebacks("POST /api/scrape/application-review/61496/confirm HTTP 500")
+    assert "Traceback (most recent call last):" in out
+    assert "AttributeError" in out
+    assert "application_review.py" in out
+    assert "supersecret" not in out
+
+
+def test_targets_and_drafting_support_application_review_500_diagnosis():
+    elig_files = targets.editable_files("eligibility", None, rung="code_repair")
+    routing_files = targets.editable_files("assistant_routing", None, rung="code_repair")
+    assert "app/routers/application_review.py" in elig_files
+    assert "app/routers/application_review.py" in routing_files
+
+    prompt = drafting.build_prompt(
+        "eligibility",
+        [],
+        {"app/routers/application_review.py": "# router\n"},
+        None,
+        report="POST /api/scrape/application-review/61496/confirm returns HTTP 500",
+        rung="code_repair",
+        server_tracebacks="Traceback (most recent call last):\nAttributeError: boom",
+    )
+    assert "Server API tracebacks" in prompt
+    assert "AttributeError: boom" in prompt
