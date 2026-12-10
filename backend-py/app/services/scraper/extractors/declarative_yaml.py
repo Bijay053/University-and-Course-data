@@ -240,11 +240,17 @@ def _eval_table_row(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | 
                     headers = ths
                     break
             target_col_idx: int | None = None
-            if col_re and headers:
-                for idx, h in enumerate(headers):
-                    if col_re.search(h):
-                        target_col_idx = idx
-                        break
+            if headers:
+                eff_col_re = col_re or (
+                    re.compile(r"full[- ]?time", re.I)
+                    if rule.get("field") == "international_fee"
+                    else None
+                )
+                if eff_col_re:
+                    for idx, h in enumerate(headers):
+                        if eff_col_re.search(h):
+                            target_col_idx = idx
+                            break
             for r_idx, tr in enumerate(table.find_all("tr"), start=1):
                 cells = tr.find_all(["th", "td"])
                 if len(cells) < 2:
@@ -252,12 +258,16 @@ def _eval_table_row(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | 
                 cell_texts = [_norm_ws(c.get_text(" ", strip=True)) for c in cells]
                 if not row_re.search(cell_texts[0]):
                     continue
+                matched_cell = None
+                matched_col_idx = None
                 if target_col_idx is not None and target_col_idx < len(cell_texts):
                     raw_val = cell_texts[target_col_idx]
-                    col_label = headers[target_col_idx] if target_col_idx < len(headers) else ""
+                    matched_cell = cells[target_col_idx]
+                    matched_col_idx = target_col_idx
                 else:
                     raw_val = " | ".join(cell_texts[1:])
-                    col_label = ""
+                    matched_cell = cells[1]
+                    matched_col_idx = 1
                 span = _extract_span(
                     raw_val,
                     value_regex=rule.get("value_regex"),
@@ -265,8 +275,16 @@ def _eval_table_row(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | 
                     reject_span=rule.get("reject_span"),
                 )
                 if span:
-                    snippet = f"{cell_texts[0]} | {col_label}: {raw_val}" if col_label else f"{cell_texts[0]} | {raw_val}"
-                    selector = f"{rule.get('scope_selector') or ''} table:nth-of-type({t_idx}) tr:nth-of-type({r_idx})".strip()
+                    # Contiguous verbatim text ("International £18,045 per year")
+                    # matches page_text_lc directly in application_source._snippet_grounded_in_page.
+                    snippet = f"{cell_texts[0]} {raw_val}"
+                    cell_cls = ".".join((matched_cell.get("class") or [])[:2]) if matched_cell else ""
+                    cell_sel = (
+                        f"{matched_cell.name}.{cell_cls}"
+                        if matched_cell and cell_cls
+                        else f"{matched_cell.name}:nth-child({(matched_col_idx or 1) + 1})" if matched_cell else ""
+                    )
+                    selector = f"{rule.get('scope_selector') or ''} table:nth-of-type({t_idx}) tr:nth-of-type({r_idx}) {cell_sel}".strip()
                     return span, _norm_ws(snippet)[:300], selector
     return None, None, None
 

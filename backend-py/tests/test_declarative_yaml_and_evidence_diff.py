@@ -196,3 +196,38 @@ def test_evaluate_passes_when_declarative_yaml_gains_grounded_evidence():
     )
     assert res["passed"] is True
     assert res["fixed"] == 1
+
+
+def test_table_row_plain_td_no_th_records_cell_selector_and_grounded_snippet():
+    from bs4 import BeautifulSoup
+    from app.services.scraper.application_source import _snippet_grounded_in_page
+
+    html = """
+    <html><body>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime"> £18,045 per year</td><td class="Fees-International-PartTime">Not available</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+    rule = DeclarativeFieldRule(
+        field="international_fee",
+        type="table_row",
+        row_label_regex=r"^international$",
+        column_header_regex=r"full[- ]?time",
+    )
+    payload: dict = {}
+    evidence: list[dict] = []
+    updated = apply_declarative_rules(html, "https://www.coventry.ac.uk/course-structure/ug/example/", payload, evidence, [rule])
+    assert updated == ["international_fee"]
+    assert payload["international_fee"] == 18045.0
+    assert payload["currency"] == "GBP"
+    assert payload["fee_term"] == "Annual"
+    ev = evidence[0]
+    assert ev["selector"].endswith("td.Fees-International-FullTime")
+    assert "International £18,045 per year" in ev["snippet"]
+    page_text_lc = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split()).casefold()
+    assert _snippet_grounded_in_page(ev["snippet"], page_text_lc) is True
