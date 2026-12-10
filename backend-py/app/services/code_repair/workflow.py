@@ -47,7 +47,7 @@ ACTIVE = {"queued", "diagnosing", "drafting", "validating"}
 RELEASING = {"release_approved", "releasing"}
 MAX_AFFECTED_PAGES = 12
 MAX_CONTROL_PAGES = 12
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 5
 
 
 def now() -> datetime:
@@ -162,9 +162,9 @@ async def start(service, thread_id: str, ctx: dict, found: list[dict], *, report
         field = decision.field
     if not field or not targets.supported(field):
         return None
-    rows = [{"id": i["id"], "name": i["name"], "url": i.get("url"), "value": i["value"],
-             "reason": i["reason"]} for i in found if i["field"] == field and i.get("url")][:40]
-    if not rows and decision.rung == "code_repair" and targets.domain_of(field) == "extractor":
+    rows = [{"id": i["id"], "name": i["name"], "url": i.get("url"), "value": i.get("value"),
+             "reason": i.get("reason", "")} for i in found if i.get("field") == field and i.get("url") and i.get("id") is not None][:40]
+    if not rows and not (report or "").strip() and decision.rung == "code_repair" and targets.domain_of(field) == "extractor":
         return None
     async with service.AsyncSessionLocal() as db:
         existing = (await db.execute(select(AssistantCodeRepair).where(
@@ -292,43 +292,90 @@ async def _retained_page(db, university_id: int, url: str, job_id: str | None):
     return None, None
 
 
-async def collect_pages(db, repair: AssistantCodeRepair, inputs: Path) -> list[dict]:
-    """Retained HTML for affected rows plus unaffected control rows."""
+async def collect_pages(
+    db,
+    repair: AssistantCodeRepair,
+    inputs: Path,
+    *,
+    university=None,
+    db_evidence: dict | None = None,
+) -> list[dict]:
+    """Retained HTML for affected/control rows, plus live-fetched official pages for published courses or failed runs."""
     from app.models import ScrapedCourse
+    from app.models.course import Course
     from app.services import scrape_assistant as service
-    affected_ids = {row["id"] for row in repair.request["rows"]}
+    from app.services.code_repair import agent_tools
+
+    req = repair.request or {}
+    req_rows = req.get("rows") or []
+    report_text = str(req.get("report") or "")
+    affected_ids = {row["id"] for row in req_rows if row.get("id") is not None}
     records = {r.id: r for r in (await db.execute(select(ScrapedCourse).where(
-        ScrapedCourse.id.in_(affected_ids)))).scalars()}
+        ScrapedCourse.id.in_(affected_ids)))).scalars()} if affected_ids else {}
+    published_records = {r.id: r for r in (await db.execute(select(Course).where(
+        Course.university_id == repair.university_id,
+        Course.id.in_(affected_ids)))).scalars()} if affected_ids else {}
     controls = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == repair.university_id,
         ScrapedCourse.scrape_job_id == repair.job_id,
         ScrapedCourse.status.in_(service.REVIEW_STATUSES),
-        ScrapedCourse.id.not_in(affected_ids),
+        *([] if not affected_ids else [ScrapedCourse.id.not_in(affected_ids)]),
     ).order_by(ScrapedCourse.id).limit(80))).scalars().all()
     pages, seen = [], set()
 
     async def add(record, role):
-        url = record.course_website
+        url = getattr(record, "course_website", None)
         if not url or url in seen:
             return False
-        snap, html = await _retained_page(db, repair.university_id, url, record.scrape_job_id)
-        if not snap:
+        snap, html = await _retained_page(db, repair.university_id, url, getattr(record, "scrape_job_id", None))
+        snap_id = snap.id if snap else None
+        if not html and role == "affected":
+            fetched = await agent_tools.fetch_official_page(url, university=university, allow_browser=True)
+            if fetched.get("ok") and fetched.get("html"):
+                html = fetched["html"]
+        if not html:
             return False
         seen.add(url)
         key = f"p{len(pages)}"
         path = inputs / f"{key}.html"
         path.write_text(html, encoding="utf-8")
         stored = getattr(record, repair.field, None)
+        name = getattr(record, "course_name", None) or getattr(record, "name", None) or url
         pages.append({"key": key, "url": url, "html_path": str(path), "role": role,
-                      "rowId": record.id, "name": record.course_name, "snapshotId": snap.id,
+                      "rowId": record.id, "name": name, "snapshotId": snap_id,
                       "stored": stored, "reason": problem(repair.field, stored)})
         return True
 
     affected = 0
-    for row in repair.request["rows"]:
-        record = records.get(row["id"])
+    for row in req_rows:
+        record = records.get(row.get("id")) or published_records.get(row.get("id"))
         if record and affected < MAX_AFFECTED_PAGES and await add(record, "affected"):
             affected += 1
+
+    # Fallback: fetch live official URLs named in the report or error logs (e.g. failed_degraded / 0-staged runs)
+    if affected == 0:
+        fallback_urls: list[str] = []
+        for u in re.findall(r"https?://[^\s<>\"'`]+", report_text):
+            clean = u.rstrip(".,);:]")
+            if clean not in seen and clean not in fallback_urls:
+                fallback_urls.append(clean)
+        for u in (db_evidence or {}).get("sampleErrorUrls") or []:
+            if u not in seen and u not in fallback_urls:
+                fallback_urls.append(u)
+        for url in fallback_urls[:4]:
+            fetched = await agent_tools.fetch_official_page(url, university=university, allow_browser=True)
+            if fetched.get("ok") and fetched.get("html"):
+                seen.add(url)
+                key = f"p{len(pages)}"
+                path = inputs / f"{key}.html"
+                path.write_text(fetched["html"], encoding="utf-8")
+                pages.append({
+                    "key": key, "url": url, "html_path": str(path), "role": "affected",
+                    "rowId": None, "name": url, "snapshotId": None,
+                    "stored": None, "reason": "Live official page fetched from report/error logs",
+                })
+                affected += 1
+
     control = 0
     for record in controls:
         if control >= MAX_CONTROL_PAGES:
@@ -478,9 +525,15 @@ def _verify_generated_test(base_box, patched_box, code: str) -> dict:
     ok = failed_before and passed_after
     reason = ""
     if not failed_before:
-        reason = "Generated regression test did not fail on the unpatched code"
+        reason = (
+            "Generated regression test did not fail on the unpatched code.\n"
+            + (base_res.get("output") or "")[-1200:]
+        )
     elif not passed_after:
-        reason = "Generated regression test failed after applying the patch"
+        reason = (
+            "Generated regression test failed after applying the patch.\n"
+            + (patch_res.get("output") or "")[-1500:]
+        )
     return {
         "present": True,
         "passed": ok,
@@ -503,22 +556,38 @@ def _build_plain_english_summary(
     tests = (outcome or {}).get("tests") or {}
     cross = (outcome or {}).get("crossUniversity") or {}
     rows = (outcome or {}).get("rows") or []
+    cause = (draft_result or {}).get("diagnosis") or ""
+    explanation = (draft_result or {}).get("explanation") or ""
+    files_changed = sorted(files.keys())
+    before_after = [
+        {"course": r["name"], "before": r["currentExtractor"], "after": r["draftedExtractor"], "status": r["status"]}
+        for r in rows[:8]
+    ]
+    total_tests = tests.get("total", 0)
+    new_fail_cnt = len(tests.get("newFailures") or [])
+    gen_ok = bool(((outcome or {}).get("generatedTest") or {}).get("passed"))
+    cost_usd = cost_state.get("usd", 0.0)
+    cost_tok = cost_state.get("tokens", 0)
+    plain_lines = [
+        f"Cause: {cause or 'See diagnosis details.'}",
+        f"Fix: {explanation or 'Proposed patch ready.'} (files: {', '.join(files_changed) or 'none'})",
+        f"Tests: {total_tests} regression tests ran ({new_fail_cnt} new failures); generated failing-then-passing test: {'passed' if gen_ok else 'not verified'}.",
+        f"Before/After: {len(before_after)} course(s) compared ({(outcome or {}).get('fixed', 0)} fixed, {(outcome or {}).get('stillMalformed', 0)} still malformed).",
+        f"Cost: ${cost_usd:.4f} ({cost_tok:,} tokens, {round(elapsed_seconds, 1)}s).",
+    ]
     return {
         "rung": rung,
         "rungLabel": ladder.RUNG_LABELS.get(rung, rung),
-        "cause": (draft_result or {}).get("diagnosis") or "",
-        "explanation": (draft_result or {}).get("explanation") or "",
-        "filesChanged": sorted(files.keys()),
+        "cause": cause,
+        "explanation": explanation,
+        "filesChanged": files_changed,
         "tests": {
-            "total": tests.get("total", 0),
+            "total": total_tests,
             "suites": len(tests.get("suites") or []),
-            "newFailures": len(tests.get("newFailures") or []),
-            "generatedTestPassed": bool(((outcome or {}).get("generatedTest") or {}).get("passed")),
+            "newFailures": new_fail_cnt,
+            "generatedTestPassed": gen_ok,
         },
-        "beforeAfter": [
-            {"course": r["name"], "before": r["currentExtractor"], "after": r["draftedExtractor"], "status": r["status"]}
-            for r in rows[:8]
-        ],
+        "beforeAfter": before_after,
         "crossUniversity": {
             "universitiesChecked": cross.get("universitiesChecked", 0),
             "pagesReplayed": cross.get("pagesReplayed", 0),
@@ -528,8 +597,9 @@ def _build_plain_english_summary(
         },
         "risk": (draft_result or {}).get("risk") or ("low" if rung == "config_repair" else "medium"),
         "riskReason": (draft_result or {}).get("risk_reason") or "",
-        "cost": {"tokens": cost_state.get("tokens", 0), "usd": cost_state.get("usd", 0.0),
+        "cost": {"tokens": cost_tok, "usd": cost_usd,
                  "elapsedSeconds": round(elapsed_seconds, 2)},
+        "plainText": "\n".join(plain_lines),
     }
 
 
@@ -552,11 +622,13 @@ async def run(repair_id: str) -> None:
         work = Path(tempfile.mkdtemp(prefix="code-repair-inputs-"))
         boxes = []
         try:
-            pages = await collect_pages(db, repair, work)
-            if not any(p["role"] == "affected" for p in pages):
+            from app.services.code_repair import agent_tools
+            db_evidence = await agent_tools.read_db_evidence(db, university.id, repair.job_id)
+            pages = await collect_pages(db, repair, work, university=university, db_evidence=db_evidence)
+            if not any(p["role"] == "affected" for p in pages) and not report_text.strip():
                 await _update(db, repair, status="failed", phase="No stored pages",
-                              error="None of the affected courses has a retained source page, so the "
-                                    "bug cannot be reproduced safely. Rescrape the university first.")
+                              error="None of the affected courses has a retained or fetchable source page, so the "
+                                    "bug cannot be reproduced safely.")
                 return
             scrape_url = university.scrape_url or university.website or ""
             yaml_path = targets.university_yaml(university.id, scrape_url)
@@ -565,6 +637,7 @@ async def run(repair_id: str) -> None:
                 await _update(db, repair, status="failed", phase="No editable target",
                               error=f"No editable {'YAML recipe' if rung == 'config_repair' else 'source file'} found for this university.")
                 return
+            git_history = agent_tools.read_git_history(targets.BACKEND_ROOT, allowed, limit=10)
             spec = {"university": {"id": university.id, "name": university.name, "scrape_url": scrape_url,
                                    "scrape_config": university.scrape_config},
                     "pages": [{k: p[k] for k in ("key", "url", "html_path")} for p in pages],
@@ -576,14 +649,19 @@ async def run(repair_id: str) -> None:
             await _update(db, repair, phase="Replaying the current extractor in a sandbox")
             base_box = await asyncio.to_thread(sandbox_mod.create)
             boxes.append(base_box)
-            baseline = await asyncio.to_thread(_replay, base_box, spec_path, work / "baseline.json")
+            baseline = (
+                await asyncio.to_thread(_replay, base_box, spec_path, work / "baseline.json")
+                if pages else {"pages": [], "isolation": "sandbox"}
+            )
             by_key = {p["key"]: p for p in baseline["pages"]}
             reproduced = []
             for page in pages:
                 result = by_key.get(page["key"]) or {}
-                if page["role"] == "affected" and result.get("values"):
-                    value = result["values"].get(repair.field)
-                    reason = problem(repair.field, value)
+                if page["role"] == "affected":
+                    value = (result.get("values") or {}).get(repair.field)
+                    reason = problem(repair.field, value) or (
+                        page.get("reason") if report_text.strip() else None
+                    )
                     if reason:
                         reproduced.append({**page, "baseline": value, "reason": reason,
                                            "html": Path(page["html_path"]).read_text(encoding="utf-8")})
@@ -595,11 +673,12 @@ async def run(repair_id: str) -> None:
                 "reproduced": len(reproduced),
                 "isolation": baseline.get("isolation"),
                 "editableFiles": allowed,
+                "dbEvidence": db_evidence,
                 "examples": [{"name": p["name"], "url": p["url"], "stored": p["stored"],
                               "currentExtractor": p["baseline"], "reason": p["reason"]}
                              for p in reproduced[:6]],
             }
-            if not reproduced:
+            if not reproduced and not report_text.strip():
                 await _update(db, repair, diagnosis=diagnosis, base_revision=base_revision,
                               status="no_code_change", phase="Current extractor already produces clean values",
                               error=None)
@@ -638,6 +717,7 @@ async def run(repair_id: str) -> None:
                     draft_result = await draft(
                         repair.thread_id, repair.field, reproduced, base_box.root,
                         allowed, feedback, report=report_text, rung=rung, cost_state=cost_state,
+                        git_history=git_history, db_evidence=db_evidence,
                     )
                 except RepairBudgetExceeded as exc:
                     outcome = {"passed": False, "reasons": [str(exc)]}
@@ -689,7 +769,12 @@ async def run(repair_id: str) -> None:
                 outcome["isolation"] = patched.get("isolation")
                 if outcome["passed"]:
                     break
-                feedback = "\n".join(outcome["reasons"])
+                fb_parts = list(outcome["reasons"])
+                if new_tests.get("failed"):
+                    fb_parts.append("Pytest failure output:\n" + (new_tests.get("output") or "")[-2500:])
+                if gen_result and not gen_result.get("passed") and gen_result.get("reason"):
+                    fb_parts.append("Generated test error:\n" + str(gen_result["reason"])[-2500:])
+                feedback = "\n\n".join(fb_parts)
 
             elapsed = time.monotonic() - started_at
             diagnosis["model"] = {k: draft_result.get(k) for k in ("diagnosis", "explanation", "risk", "risk_reason")} if draft_result else None

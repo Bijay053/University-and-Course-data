@@ -207,7 +207,29 @@ async def inspect(db, job_id):
 
 
 def requested(prompt):
-    return bool(re.search(r"\b(?:concurrency|retries|backoff(?:Seconds)?|restart|discard|slow|stuck|stall(?:ed|ing)?|timeouts?|performance|optimis[ez]|optimiz[ez]|worker|queue|repeated|retry.*failed|taking\s+(?:so\s+)?(?:long|time)|zero\s+(?:progress|extractions?))\b|\b(?:0|no)\s*(?:/\s*\d+|extractions?|progress)\b",prompt,re.I))
+    text = prompt or ""
+    # Explicit live runtime tuning / worker controls always belong to live diagnostics.
+    if re.search(
+        r"\b(?:concurrency|retries|backoff(?:Seconds)?|restart|discard|worker|queue|"
+        r"retry.*failed|taking\s+(?:so\s+)?(?:long|time)|zero\s+(?:progress|extractions?))\b"
+        r"|\b(?:0|no)\s*(?:/\s*\d+|extractions?|progress)\b",
+        text,
+        re.I,
+    ):
+        return True
+    # Do NOT hijack review/confirmation/eligibility/extraction bug reports that happen
+    # to use the word "stuck" (e.g. "stuck in Needs confirmation — 202 held").
+    if re.search(
+        r"\b(?:needs\s+confirmation|catalogueBuckets|verificationComplete|"
+        r"official\s+page\s+says|mis[- ]?read|wrongly\s+(?:held|excluded|extracted|published)|"
+        r"bug\s+in\s+published|course\s+id\s+\d+|part[- ]?time[- ]?only|part_time_only|"
+        r"not\s+open\s+to\s+international|root\s+cause)\b"
+        r"|\b\d+\s+held\b",
+        text,
+        re.I,
+    ):
+        return False
+    return bool(re.search(r"\b(?:slow|stuck|stall(?:ed|ing)?|timeouts?|performance|optimis[ez]|optimiz[ez]|repeated)\b", text, re.I))
 
 
 def followup_requested(prompt,messages,job_id):

@@ -446,6 +446,110 @@ async def investigate(thread_id: str, turn_id: str):
                                       requested["content"]):
                 return
             from app.services.assistant_document_review import requested as document_requested, review as review_document
+            # Direct diagnose -> (published-course remediation + YAML/code repair) routing
+            # for plain-English staff reports that say a field/eligibility is wrong vs the
+            # official page, or that the scraper/gate is mis-reading or wrongly holding courses.
+            # Runs before single-field pending-row edits so published-course and root-cause
+            # reports never get dropped or dead-ended in "Not started".
+            if not document_requested(requested):
+                from app.services import assistant_published_repair
+                from app.services.code_repair import ladder as repair_ladder, workflow as code_repair_wf
+                _prompt_txt = requested["content"] or ""
+                _pub_detected = assistant_published_repair.detect_published_eligibility_report(_prompt_txt)
+                _bug_intent = bool(_pub_detected) or bool(re.search(
+                    r"\b(?:regression|bug\s+in|broken|zero\s+publishable|every\s+row\s+held|"
+                    r"stuck\s+in\s+needs\s+confirmation|never\s+confirms|never\s+promoted|"
+                    r"held\s+instead\s+of\s+excluded|wrongly\s+(?:held|excluded|extracted|published)|"
+                    r"mis[- ]?read(?:ing)?|official\s+page\s+says|find\s+the\s+root\s+cause|"
+                    r"diagnose\s+the\s+root\s+cause|taken\s+a\s+home/part[- ]?time\s+fee|"
+                    r"failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|0\s+staged|"
+                    r"catalogueBuckets|verificationComplete|code[- ]?repair)\b",
+                    _prompt_txt, re.I,
+                ))
+                if _bug_intent:
+                    ctx = await context(claimed_thread.job_id)
+                    pub_info = None
+                    from app.services.code_repair import agent_tools
+                    async with AsyncSessionLocal() as _diag_db:
+                        db_ev = await agent_tools.read_db_evidence(
+                            _diag_db, ctx["university_id"], claimed_thread.job_id,
+                        )
+                        if _pub_detected:
+                            pub_info = await assistant_published_repair.inspect_and_propose(
+                                _diag_db, ctx["university_id"], _prompt_txt,
+                            )
+                    _ld = repair_ladder.classify(_prompt_txt)
+                    code_ref = None
+                    if _ld.rung in ("config_repair", "code_repair") and _ld.field != "unknown":
+                        seed_found: list[dict] = []
+                        if pub_info:
+                            for c in pub_info["matched"][:6]:
+                                if c.course_website:
+                                    seed_found.append({
+                                        "id": c.id, "field": _ld.field, "name": c.name,
+                                        "url": c.course_website, "value": c.study_load,
+                                        "reason": "Published course reported as mismatched vs official page",
+                                    })
+                        for sample in (ctx.get("samples") or [])[:12]:
+                            if sample.get("url"):
+                                seed_found.append({
+                                    "id": sample["id"], "field": _ld.field, "name": sample.get("name") or "",
+                                    "url": sample["url"], "value": sample.get("fee") or sample.get("studyMode"),
+                                    "reason": "Review sample for reported extractor/gate issue",
+                                })
+                        code_ref = await code_repair_wf.start(
+                            service, thread_id, ctx,
+                            seed_found,
+                            report=_prompt_txt,
+                        )
+                    if pub_info or code_ref:
+                        parts: list[str] = []
+                        actions: list[dict] = []
+                        job_ev = (db_ev or {}).get("job") or {}
+                        if job_ev.get("status") == "failed_degraded" or (job_ev.get("errors") or 0) > 0 or job_ev.get("gateSkipCounts"):
+                            skip_str = ", ".join(
+                                f"{k}: {v}" for k, v in (job_ev.get("gateSkipCounts") or {}).items() if v
+                            )
+                            parts.append(
+                                f"Diagnosed run {claimed_thread.job_id}: status={job_ev.get('status')}, "
+                                f"{job_ev.get('staged') or 0} staged, {job_ev.get('errors') or 0} extraction errors"
+                                + (f", gate skips ({skip_str})" if skip_str else "")
+                                + "."
+                            )
+                        if pub_info:
+                            actions.append(pub_info["action"])
+                            matched_names = ", ".join(f"{c.name} (id {c.id})" for c in pub_info["matched"])
+                            bucket = pub_info["action"]["targetBucket"]
+                            reasons = ", ".join(pub_info["action"]["reasonCodes"])
+                            parts.append(
+                                f"Located published course {matched_names}. Prepared a staff-confirmable action "
+                                f"to move it to {bucket} ({reasons}). No live course has been modified yet."
+                            )
+                            if pub_info.get("patternCount"):
+                                parts.append(
+                                    f"University-wide live check: {pub_info['patternCount']} active courses at "
+                                    f"{ctx['name']} match the same part-time-stored-as-Full-Time pattern."
+                                )
+                        if code_ref:
+                            parts.append(
+                                f"Opened a sandboxed {repair_ladder.RUNG_LABELS.get(_ld.rung, _ld.rung)} "
+                                f"investigation ({_ld.field}) to diagnose and draft the extractor/gate fix. "
+                                "No courses were approved or published."
+                            )
+                        reply_payload = {
+                            "role": "assistant", "turnId": turn_id,
+                            "createdAt": now().isoformat(),
+                            "content": " ".join(parts),
+                            "actions": actions, "sources": [],
+                        }
+                        if code_ref:
+                            reply_payload["codeRepair"] = code_ref
+                        await save_research_reply(
+                            thread_id, turn_id, run_id, reply_payload,
+                            detail=f"Routed staff bug report to {'published-course remediation + ' if pub_info else ''}{_ld.rung} ({_ld.field}).",
+                            phase="Drafting and validating sandboxed repair proposal" if code_ref else "Proposal ready — awaiting staff confirmation",
+                        )
+                        return
             from app.services.assistant_staff_values import parse as parse_staff
             staff_request = parse_staff(requested["content"], conversation_messages)
             if staff_request and staff_request.values and not staff_request.error:

@@ -610,6 +610,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             raise HTTPException(409, PAUSE_REASON)
     if thread.status in service.ACTIVE:
         raise HTTPException(409, "Wait for the investigation to finish.")
+    if action["kind"] == "update_published_eligibility":
+        from app.services.assistant_published_repair import apply as apply_published
+        try:
+            await apply_published(db, thread, action, job.university_id, actor)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return await response(thread, db, job_id)
     if action["kind"] == "document_update":
         from app.services.assistant_document_review import apply
         try:

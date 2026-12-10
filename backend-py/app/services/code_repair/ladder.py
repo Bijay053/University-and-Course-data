@@ -76,14 +76,20 @@ _CODE_DOMAIN_RULES: list[tuple[str, re.Pattern]] = [
         r"catalogue\s+(?:inventory|accounting|reconcil)|discovery\s+is\s+staging|"
         r"funnelback|unwrap_funnelback|listing\s+page\s+misclassified|"
         r"is_ecu_course_url|start_rank\s+pagination)\b", re.I)),
+    ("whole_run", re.compile(
+        r"\b(?:failed_degraded|high\s+extraction\s+errors?|\d+\s+extraction\s+errors?|"
+        r"whole[- ]?run\s+fail(?:ure|ed)?|0\s+staged\s+and\s+\d+\s+(?:extraction\s+errors?|errors?)|"
+        r"all\s+courses?\s+failed\s+extraction)\b", re.I)),
     ("eligibility", re.compile(
-        r"\b(?:part[- ]?time[- ]?only|online[- ]?only|distance[- ]?only|domestic[- ]?only|"
-        r"home[- ]?only|eligibility|needs\s+confirmation|hold\s+state|ineligible|"
+        r"\b(?:part[- ]?time[- ]?only|part_time_only|online[- ]?only|online_only|"
+        r"distance[- ]?only|domestic[- ]?only|domestic_only|home[- ]?only|"
+        r"not\s+open\s+to\s+international|mis[- ]?read\s+attendance|attendance\s*:\s*part[- ]?time|"
+        r"eligibility|needs\s+confirmation|hold\s+state|ineligible|fee_unconfirmed|"
         r"degree\s+apprenticeship|full[- ]?time\s+on[- ]?campus|application_policy|"
         r"application_source|application[- ]review|candidate\s+evidence|confirmed\s+evidence|"
         r"catalogueBuckets|verificationComplete|offering_changed_since_verification|"
         r"zero\s+publishable|every\s+row\s+held|held\s+instead\s+of\s+excluded|"
-        r"never\s+confirms\s+anything)\b", re.I)),
+        r"stuck\s+in\s+needs\s+confirmation|never\s+confirms\s+anything)\b", re.I)),
     ("ielts_overall", re.compile(
         r"\b(?:ielts|pte|toefl|duolingo|cambridge|english\s+(?:requirement|score|band|test)|"
         r"score[- ]before[- ]ielts|component\s+floor|each\s+element)\b", re.I)),
@@ -91,8 +97,8 @@ _CODE_DOMAIN_RULES: list[tuple[str, re.Pattern]] = [
         r"\b(?:fee|tuition|per[- ]?module|15[- ]?credit|currency|aud\s+instead\s+of\s+gbp|"
         r"wrong\s+currency|fee\s+term|annual\s+fee|£\s*1,?575)\b", re.I)),
     ("course_name", re.compile(
-        r"\b(?:course\s+name|title[- ]?cas(?:e|ing)|acronym|pgce|mba|msc|llb|qts|"
-        r"capitali[sz](?:e|ation))\b", re.I)),
+        r"\b(?:course\s+name|title[- ]?cas(?:e|ing)|acronym|capitali[sz](?:e|ation))\b"
+        r"|\b(?:pgce|mba|msc|llb|qts)\b.{0,40}\b(?:cas(?:e|ing)|capitali[sz]|acronym|lowercase|uppercase)\b", re.I)),
     ("course_location", re.compile(
         r"\b(?:location|campus)\b", re.I)),
     ("intake_months", re.compile(

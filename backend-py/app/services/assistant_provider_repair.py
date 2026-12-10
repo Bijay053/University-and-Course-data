@@ -80,6 +80,22 @@ def requested(prompt, messages=(), *, failed_job=False):
     # A field edit or document request must never become a discovery repair.
     if re.search(r"\b(?:pdf|document|upload)\b", prompt, re.I):
         return False
+    # Whole-run extraction/eligibility failures (failed_degraded, high extraction errors,
+    # 0 staged / fee_unconfirmed) and field/eligibility/published-course bug reports
+    # belong to diagnose -> (published/data repair | YAML repair | code repair),
+    # never to repair_catalogue (discovery-only).
+    if not filter_diagnostic(prompt) and re.search(
+        r"\b(?:failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|yaml\s+or\s+code|"
+        r"bug\s+in\s+published|course\s+id\s+\d+|official\s+page\s+says|"
+        r"mis[- ]?read(?:ing)?|part[- ]?time[- ]?only|part_time_only|not\s+open\s+to\s+international|"
+        r"needs\s+confirmation|catalogueBuckets|verificationComplete|"
+        r"wrongly\s+(?:held|excluded|extracted|published)|home/part[- ]?time\s+fee|"
+        r"yaml\s+recipe|scrape_do_render|code[- ]?repair|"
+        r"root\s+cause\s+in\s+(?:the\s+)?[a-z]+\s+extraction)\b",
+        prompt,
+        re.I,
+    ):
+        return False
     if (re.search(r"\b(?:intakes?|ielts|location|course name)\b", prompt, re.I)
             and not re.search(_PROVIDER_TARGET, prompt, re.I)):
         return False
@@ -242,6 +258,14 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt):
         content += "\n\n" + (report.get("blockedReason") or "No supported automatic repair was identified.")
     elif not repeat:
         content += "\n\nA supported repair is available. This was a diagnostic-only request; no repair was started."
+    # Fallthrough rule: if every proposed action here would be blocked by
+    # assistant_action_scope (e.g. repair_catalogue on an existing-course field
+    # or eligibility report), do NOT dead-end in "Not started" — return False so
+    # investigate() falls through to the next rung (field/published/code repair).
+    if actions:
+        from app.services.assistant_action_scope import action_forbidden
+        if all(action_forbidden(prompt, a.get("kind"), a) for a in actions):
+            return False
     await service.save_research_reply(thread_id, turn_id, run_id, {
         "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
         "content": content, "actions": actions, "sources": [],

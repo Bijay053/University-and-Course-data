@@ -124,6 +124,9 @@ def build_prompt(
     *,
     report: str = "",
     rung: str = "code_repair",
+    reference_context: str = "",
+    git_history: str = "",
+    db_evidence: dict | None = None,
 ) -> str:
     parts = [
         f"Repair rung: {rung}",
@@ -132,6 +135,14 @@ def build_prompt(
     if report:
         parts.append(f"Staff report: {report}")
     parts.append("")
+    if db_evidence:
+        parts.append("Job / DB / log evidence (read-only):")
+        parts.append(json.dumps(db_evidence, default=str)[:4000])
+        parts.append("")
+    if git_history:
+        parts.append("Recent git history for relevant files (read-only):")
+        parts.append(git_history[:2500])
+        parts.append("")
     if examples:
         parts.append("Failing pages / evidence:")
         for item in examples[:6]:
@@ -144,12 +155,16 @@ def build_prompt(
             if item.get("html"):
                 parts.append("HTML excerpt: " + _excerpt(item["html"], item.get("baseline") or item.get("stored")))
             parts.append("")
+    if reference_context:
+        parts.append("Read-only referenced symbols from the repository (do NOT edit these files; use them to match exact constructors/types):")
+        parts.append(reference_context)
+        parts.append("")
     for path, text in files.items():
         parts.append(f"===== FILE {path} =====")
         parts.append(_select_file_windows(text, report, field))
     if feedback:
         parts.append("")
-        parts.append("Your previous attempt was rejected by the sandbox:\n" + feedback[:4000])
+        parts.append("Your previous attempt was rejected by the sandbox (fix these exact errors):\n" + feedback[:8000])
     return "\n".join(parts)
 
 
@@ -164,6 +179,8 @@ async def draft(
     report: str = "",
     rung: str = "code_repair",
     cost_state: dict | None = None,
+    git_history: str = "",
+    db_evidence: dict | None = None,
 ) -> dict:
     """Return {"diagnosis", "explanation", "risk", "risk_reason", "regression_test", "edits", "usage"}."""
     from app.config import settings
@@ -183,8 +200,15 @@ async def draft(
             f"Repair stopped: per-repair cost cap reached (${cost['usd']:.4f} / ${max_usd:.2f})."
         )
 
+    from app.services.code_repair.agent_tools import read_git_history, resolve_symbol_context
     files = {path: (root / path).read_text(encoding="utf-8") for path in allowed if (root / path).exists()}
-    user = build_prompt(field, examples, files, feedback, report=report, rung=rung)
+    ref_ctx = resolve_symbol_context(root, report, allowed)
+    hist = git_history or read_git_history(root, allowed, limit=8)
+    user = build_prompt(
+        field, examples, files, feedback,
+        report=report, rung=rung, reference_context=ref_ctx,
+        git_history=hist, db_evidence=db_evidence,
+    )
     client = _client()
     if client is None:
         raise RuntimeError("The AI connection is not configured, so no repair could be drafted.")
