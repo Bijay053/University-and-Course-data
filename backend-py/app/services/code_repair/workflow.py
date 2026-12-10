@@ -87,11 +87,7 @@ def _can_continue(repair: AssistantCodeRepair) -> bool:
     hard_usd = float(getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00))
     if tokens_used >= hard_tokens or usd_used >= hard_usd:
         return False
-    # Resumable if we have a checkpoint OR the error was a budget/timeout/worker stop
-    if cp:
-        return True
-    err = (repair.error or "").lower()
-    return any(tok in err for tok in ("token cap", "cost cap", "timed out", "timeout", "worker stopped"))
+    return True
 
 
 def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:

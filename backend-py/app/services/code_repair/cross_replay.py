@@ -42,35 +42,32 @@ async def find_shared_gate_affected_universities(
     """
     from sqlalchemy import text
     try:
-        rows = (await db.execute(
-            text(
-                """
-                SELECT sc.university_id,
-                       COALESCE(u.name, 'University ' || sc.university_id::text) AS uni_name,
-                       COUNT(*) AS held_count,
-                       ARRAY_REMOVE(ARRAY_AGG(DISTINCT r.reason), NULL) AS sample_reasons
-                FROM scraped_courses sc
-                JOIN universities u ON u.id = sc.university_id
-                LEFT JOIN LATERAL jsonb_array_elements_text(
-                    CASE
-                        WHEN jsonb_typeof(sc.application_hold_reasons) = 'array'
-                        THEN sc.application_hold_reasons
-                        ELSE '[]'::jsonb
-                    END
-                ) AS r(reason) ON TRUE
-                WHERE sc.status IN ('pending', 'review', 'pending_review')
-                  AND (
-                    sc.application_status = 'held'
-                    OR COALESCE(r.reason, '') LIKE '%_unconfirmed'
-                  )
-                  AND (:exclude_id IS NULL OR sc.university_id != :exclude_id)
-                GROUP BY sc.university_id, u.name
-                ORDER BY held_count DESC
-                LIMIT :lim
-                """
-            ),
-            {"exclude_id": exclude_university_id, "lim": limit},
-        )).all()
+        async with db.begin_nested():
+            rows = (await db.execute(
+                text(
+                    """
+                    SELECT sc.university_id,
+                           COALESCE(u.name, 'University ' || sc.university_id::text) AS uni_name,
+                           COUNT(DISTINCT sc.id) AS held_count,
+                           ARRAY_REMOVE(ARRAY_AGG(DISTINCT r.reason), NULL) AS sample_reasons
+                    FROM scraped_courses sc
+                    JOIN universities u ON u.id = sc.university_id
+                    LEFT JOIN LATERAL jsonb_array_elements_text(
+                        CASE
+                            WHEN jsonb_typeof(sc.extraction_method -> 'application_eligibility' -> 'reasons') = 'array'
+                            THEN sc.extraction_method -> 'application_eligibility' -> 'reasons'
+                            ELSE '[]'::jsonb
+                        END
+                    ) AS r(reason) ON TRUE
+                    WHERE sc.status = 'needs_confirmation'
+                      AND (:exclude_id IS NULL OR sc.university_id != :exclude_id)
+                    GROUP BY sc.university_id, u.name
+                    ORDER BY held_count DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"exclude_id": exclude_university_id, "lim": limit},
+            )).all()
     except Exception:
         return []
     out: list[dict] = []
