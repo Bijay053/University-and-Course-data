@@ -510,11 +510,18 @@ async def investigate(thread_id: str, turn_id: str):
                             skip_str = ", ".join(
                                 f"{k}: {v}" for k, v in (job_ev.get("gateSkipCounts") or {}).items() if v
                             )
+                            log_msgs = [
+                                (l.get("message") or "").strip()
+                                for l in ((db_ev or {}).get("recentLogs") or [])
+                                if (l.get("event") in ("error", "warning") or "error" in (l.get("message") or "").lower())
+                                and (l.get("message") or "").strip()
+                            ]
+                            top_log = f" Sample run log: {log_msgs[-1][:220]}." if log_msgs else ""
                             parts.append(
                                 f"Diagnosed run {claimed_thread.job_id}: status={job_ev.get('status')}, "
                                 f"{job_ev.get('staged') or 0} staged, {job_ev.get('errors') or 0} extraction errors"
                                 + (f", gate skips ({skip_str})" if skip_str else "")
-                                + "."
+                                + "." + top_log
                             )
                         if pub_info:
                             actions.append(pub_info["action"])

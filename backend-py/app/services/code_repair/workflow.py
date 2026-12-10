@@ -624,6 +624,17 @@ async def run(repair_id: str) -> None:
         try:
             from app.services.code_repair import agent_tools
             db_evidence = await agent_tools.read_db_evidence(db, university.id, repair.job_id)
+            if repair.field in ("international_fee", "ielts_overall", "eligibility", "whole_run") or re.search(
+                r"\b(?:central|international\s+tuition|english\s+requirements?|fee\s+table)\b", report_text, re.I
+            ):
+                home_url = university.website or university.scrape_url or ""
+                if home_url:
+                    try:
+                        db_evidence["centralPages"] = await agent_tools.discover_central_fee_and_english_pages(
+                            home_url, university=university, max_pages=4,
+                        )
+                    except Exception:
+                        pass
             pages = await collect_pages(db, repair, work, university=university, db_evidence=db_evidence)
             if not any(p["role"] == "affected" for p in pages) and not report_text.strip():
                 await _update(db, repair, status="failed", phase="No stored pages",

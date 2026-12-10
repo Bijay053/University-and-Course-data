@@ -32,6 +32,16 @@ def requested(prompt):
     from app.services.assistant_field_edits import evidence_edit_fields
     if len(evidence_edit_fields(prompt)) > 1:
         return False
+    # Never hijack whole-run failures, scraper-fix reports, or multi-field fee/English investigations
+    # that happen to mention "intake" as part of a list (e.g. "english/eligibility/campus/intake unconfirmed").
+    if re.search(
+        r"\b(?:failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|"
+        r"fix\s+the\s+scraper|international\s+tuition\s+fees?|english\s+requirements?|"
+        r"central\s+international\s+fees?|before/after\s+counts)\b",
+        prompt or "",
+        re.I,
+    ):
+        return False
     return bool(action_requested(prompt) and re.search(
         r"\b(?:intakes?|start\s+dates?)\b", prompt, re.I))
 

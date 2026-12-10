@@ -114,3 +114,74 @@ def test_plain_english_summary_contains_cause_fix_tests_before_after_and_cost():
 
 def test_max_attempts_supports_multi_iteration_loop():
     assert workflow.MAX_ATTEMPTS >= 5
+
+
+def test_intake_review_does_not_hijack_winchester_fee_english_scraper_fix():
+    from app.services import assistant_intake_review
+    winchester = (
+        "This Winchester full scrape finished failed_degraded: 151 found, 0 staged, 15 excluded "
+        "(online_only) and the rest held, mostly fee_unconfirmed (131) plus "
+        "english/eligibility/campus/intake unconfirmed. Find out where Winchester publishes its "
+        "international tuition fees and English requirements for each course, fix the scraper."
+    )
+    assert assistant_intake_review.requested(winchester) is False
+
+
+@pytest.mark.asyncio
+async def test_ai_repair_live_403_escalates_to_browser_or_scrapedo(monkeypatch):
+    """When direct httpx hits HTTP 403, _fetch_official must escalate to browser/Scrape.do instead of giving up."""
+    from types import SimpleNamespace
+    from app.services.scraper import ai_repair_live
+
+    monkeypatch.setattr("app.services.scraper_config_ai._is_safe_public_url", lambda url: (True, "ok"))
+
+    class _Resp403:
+        status_code = 403
+        is_redirect = False
+        headers = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+
+    class _Client403:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        def stream(self, *a, **kw): return _Resp403()
+
+    monkeypatch.setattr(ai_repair_live.httpx, "AsyncClient", _Client403)
+    good_html = "<html><body><h1>BSc Computer Science</h1><p>International fee £16,500 full-time on campus.</p>" + ("x" * 600) + "</body></html>"
+
+    async def fake_render(url, remaining):
+        return good_html
+
+    monkeypatch.setattr(ai_repair_live, "_render_direct_shell", fake_render)
+    cfg = SimpleNamespace(
+        discovery=SimpleNamespace(scrape_do_render=False, scrape_do_skip_fallbacks=False, scrape_do_super=False, insecure_tls_direct_hostnames=[]),
+        extraction=SimpleNamespace(scrape_do_render=False, scrape_do_render_hostnames=(), scrape_do_static=False, scrape_do_static_on_failure=False, scrape_do_geo=None),
+    )
+    html, err_kind, err_msg = await ai_repair_live._fetch_official(
+        "https://www.beds.ac.uk/howtoapply/courses/undergraduate/computer-science", cfg, 20.0
+    )
+    assert err_kind == "", f"Expected browser escalation to succeed, got {err_kind}: {err_msg}"
+    assert "BSc Computer Science" in html
+
+
+@pytest.mark.asyncio
+async def test_discover_central_fee_and_english_pages_finds_official_links(monkeypatch):
+    home_html = (
+        '<html><body>'
+        '<a href="/study/fees-and-funding/international-fees">International tuition fees 2026/27</a>'
+        '<a href="/international/english-language-requirements">English language requirements (IELTS)</a>'
+        '<a href="/about/news">News</a>'
+        '</body></html>'
+    )
+    async def fake_fetch(url, **kw):
+        if url.rstrip("/") == "https://www.winchester.ac.uk":
+            return {"ok": True, "url": url, "html": home_html}
+        return {"ok": True, "url": url, "html": f"<html><body><h1>{url}</h1><p>International tuition £16,700 IELTS 6.0</p></body></html>"}
+
+    monkeypatch.setattr(agent_tools, "fetch_official_page", fake_fetch)
+    found = await agent_tools.discover_central_fee_and_english_pages("https://www.winchester.ac.uk")
+    urls = [item["url"] for item in found]
+    assert any("international-fees" in u for u in urls)
+    assert any("english-language-requirements" in u for u in urls)

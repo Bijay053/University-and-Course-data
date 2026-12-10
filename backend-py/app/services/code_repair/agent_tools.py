@@ -235,3 +235,70 @@ async def fetch_official_page(
         except Exception as exc:
             last_err = f"{last_err}; browser: {exc}"
     return {"ok": False, "url": url, "error": last_err[:300]}
+
+
+_CENTRAL_HREF_RE = re.compile(
+    r"(?:international[-_/a-z]*(?:fee|tuition|english|ielts|entry)|"
+    r"(?:fee|tuition)[-_/a-z]*international|"
+    r"english[-_/a-z]*(?:language|requirement)|ielts)",
+    re.I,
+)
+_CENTRAL_FALLBACK_PATHS = (
+    "/international/fees",
+    "/study/fees-and-funding/international-fees",
+    "/international/english-language-requirements",
+    "/international/entry-requirements",
+)
+
+
+async def discover_central_fee_and_english_pages(
+    home_url: str,
+    *,
+    university=None,
+    max_pages: int = 4,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Search a university's official site for central international fee & English requirement pages."""
+    from urllib.parse import urljoin, urlparse
+
+    parsed = urlparse(home_url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return []
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    home = await fetch_official_page(origin, university=university, allow_browser=True, timeout=timeout)
+    if home.get("ok") and home.get("html"):
+        for href, label in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', home["html"], re.I | re.S):
+            full = urljoin(origin, href.strip())
+            fp = urlparse(full)
+            if fp.netloc != parsed.netloc:
+                continue
+            clean_label = re.sub(r"<[^>]+>", " ", label)
+            clean_label = re.sub(r"\s+", " ", clean_label).strip()
+            if _CENTRAL_HREF_RE.search(full) or _CENTRAL_HREF_RE.search(clean_label):
+                norm = full.split("#")[0].rstrip("/")
+                if norm not in seen:
+                    seen.add(norm)
+                    candidates.append((norm, clean_label[:120]))
+
+    for path in _CENTRAL_FALLBACK_PATHS:
+        norm = f"{origin}{path}".rstrip("/")
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append((norm, path))
+
+    results: list[dict[str, Any]] = []
+    for url, label in candidates[: max_pages * 2]:
+        if len(results) >= max_pages:
+            break
+        res = await fetch_official_page(url, university=university, allow_browser=True, timeout=timeout)
+        if not res.get("ok") or not res.get("html"):
+            continue
+        text = re.sub(r"<(script|style)\b.*?</\1>", " ", res["html"], flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if re.search(r"\b(?:international|tuition|fee|£|\$|ielts|english)\b", text, re.I):
+            results.append({"url": url, "label": label, "excerpt": text[:1500]})
+    return results

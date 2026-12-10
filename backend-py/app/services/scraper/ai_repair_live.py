@@ -199,6 +199,24 @@ async def _fetch_official(url: str, config, timeout: float) -> tuple[str, str, s
             if response.status_code in (404, 410):
                 return "", "not_published", f"HTTP {response.status_code}"
             if response.status_code in (401, 403, 429):
+                remaining = max(5.0, timeout - (time.monotonic() - fetch_started))
+                rendered = await _render_direct_shell(url, remaining)
+                if rendered and not _needs_rendered_evidence(rendered):
+                    return _bounded_source(url, rendered)
+                import os
+                if os.environ.get("SCRAPE_DO_TOKEN"):
+                    from app.services.scraper.http_fetcher import fetch_html_scrape_do
+                    rem2 = max(5.0, timeout - (time.monotonic() - fetch_started))
+                    proxied = await fetch_html_scrape_do(
+                        url,
+                        render=True,
+                        max_retries=0,
+                        request_timeout_seconds=rem2,
+                        super_mode=bool(getattr(discovery, "scrape_do_super", False)),
+                        geo_code=getattr(extraction, "scrape_do_geo", None) or None,
+                    )
+                    if proxied and not _needs_rendered_evidence(proxied):
+                        return _bounded_source(url, proxied)
                 return "", "challenge", f"HTTP {response.status_code}; access not verified"
             if response.is_redirect:
                 canonical = canonical_slash_redirect(url, response.headers.get("location", ""))

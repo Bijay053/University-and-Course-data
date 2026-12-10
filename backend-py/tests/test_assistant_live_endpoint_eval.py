@@ -56,17 +56,22 @@ EXACT_WORCESTER_PROMPT = (
 )
 
 EXACT_BEDFORDSHIRE_PROMPT = (
-    "Bedfordshire scrape job {job_id} finished as failed_degraded with 130 extraction errors and "
-    "0 staged courses. Diagnose the root cause from the job logs and official course pages, fix "
-    "the extractor or YAML config so courses extract cleanly, and show me the proposed fix with "
-    "before/after counts. Do not approve or publish anything."
+    "This Bedfordshire full scrape finished failed_degraded: 177 courses found, 0 staged, 46 skipped "
+    "and 130 extraction errors. Diagnose why extraction failed for most courses (blocked site, fetch "
+    "errors, parser errors?), fix the scraper (settings or code) so Bedfordshire courses extract "
+    "properly, then re-run and show before/after counts. Only full-time on-campus courses open to "
+    "international students should be staged; keep anything unconfirmed held. Do not approve or "
+    "publish anything."
 )
 
 EXACT_WINCHESTER_PROMPT = (
-    "Winchester scrape job {job_id} finished as failed_degraded with 0 staged and 131 "
-    "fee_unconfirmed. Diagnose why international fees are not being confirmed on Winchester pages, "
-    "fix the root cause in YAML or code, and show me the proposed fix with tests and before/after "
-    "counts. Do not approve or publish anything."
+    "This Winchester full scrape finished failed_degraded: 151 found, 0 staged, 15 excluded "
+    "(online_only) and the rest held, mostly fee_unconfirmed (131) plus "
+    "english/eligibility/campus/intake unconfirmed. Find out where Winchester publishes its "
+    "international tuition fees and English requirements for each course (course page, a central "
+    "international fees page or a fee table), fix the scraper so those values are read from the "
+    "current official source, then re-run and show before/after counts. Keep anything unconfirmed "
+    "held. Do not approve or publish anything."
 )
 
 
@@ -453,30 +458,31 @@ async def test_live_http_duration_mismatch_routes_to_code_repair(prod_like_snaps
 
 @pytest.mark.asyncio
 async def test_live_http_bedfordshire_failed_degraded_130_errors_routes_to_whole_run_repair(prod_like_snapshot):
-    """Case (c): Bedfordshire failed_degraded with 130 extraction errors -> diagnose + code/config repair, never dead-end."""
+    """Case (c): Exact verbatim Bedfordshire failed_degraded (130 errors) prompt -> log diagnosis + repair, never 403 dead-end."""
     job_id = prod_like_snapshot["beds_job_id"]
-    prompt = EXACT_BEDFORDSHIRE_PROMPT.format(job_id=job_id)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        data = await _send_and_wait(client, job_id, prompt)
+        data = await _send_and_wait(client, job_id, EXACT_BEDFORDSHIRE_PROMPT)
         assert data["status"] == "ready"
         last = data["messages"][-1]
         assert "Not started:" not in last["content"]
+        assert "access not verified" not in last["content"].lower()
         assert "liveDiagnostics" not in last
         assert last.get("codeRepair") is not None, f"Expected codeRepair on failed_degraded run, got: {last}"
         assert last["codeRepair"]["rung"] in {"code_repair", "config_repair"}
         assert "130" in last["content"] or "failed_degraded" in last["content"].lower()
+        assert "TimeoutError" in last["content"] or "log" in last["content"].lower()
 
 
 @pytest.mark.asyncio
 async def test_live_http_winchester_failed_degraded_fee_unconfirmed_routes_to_repair(prod_like_snapshot):
-    """Case (d): Winchester failed_degraded with 0 staged / 131 fee_unconfirmed -> diagnose + code/config repair, never dead-end."""
+    """Case (d): Exact verbatim Winchester failed_degraded (131 fee_unconfirmed) prompt -> never intake hijack, routes to repair."""
     job_id = prod_like_snapshot["winch_job_id"]
-    prompt = EXACT_WINCHESTER_PROMPT.format(job_id=job_id)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        data = await _send_and_wait(client, job_id, prompt)
+        data = await _send_and_wait(client, job_id, EXACT_WINCHESTER_PROMPT)
         assert data["status"] == "ready"
         last = data["messages"][-1]
         assert "Not started:" not in last["content"]
+        assert "No permitted official intake source" not in last["content"]
         assert "liveDiagnostics" not in last
         assert last.get("codeRepair") is not None, f"Expected codeRepair on fee_unconfirmed run, got: {last}"
         assert last["codeRepair"]["rung"] in {"code_repair", "config_repair"}
