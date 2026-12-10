@@ -145,9 +145,25 @@ def _extract_span(text: str, *, value_regex: str | None = None,
     return chosen
 
 
+_EXPLICIT_CURRENCY_RE = re.compile(
+    r"(?:A\$|AU\$|NZ\$|CA\$|C\$|US\$|S\$|HK\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|USD|CHF|SEK|NOK|DKK|JPY|CNY|KRW|SGD|[£€$¥₹])",
+    re.I,
+)
+_DOMESTIC_FEE_ROW_RE = re.compile(
+    r"^(?:uk|home|domestic|eu|eu\s*/\s*eea|eea|local|scotland|wales|northern\s+ireland|rest\s+of\s+uk|channel\s+islands?)(?:\s+students?)?$",
+    re.I,
+)
+
+
 def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None) -> tuple[float | None, str | None, str | None]:
+    # Require explicit currency marker so UCAS points ("120") / credit counts ("80") never parse as tuition.
+    if not _EXPLICIT_CURRENCY_RE.search(span) and not _EXPLICIT_CURRENCY_RE.search(full_snippet):
+        return None, None, None
+    # Reject domestic/EU/bursary-discounted text when parsing international tuition
+    if re.search(r"\bwith\s+eu\s+support\s+bursary\b|\bucas\s+points?\b|\bcredits?\b", span, re.I):
+        return None, None, None
     amount = parse_locale_number(span)
-    if amount is None or amount <= 0 or amount > 500_000:
+    if amount is None or amount < 1_000 or amount > 500_000:
         return None, None, None
     currency = detect_currency(span, country_code=country_code) or detect_currency(full_snippet, country_code=country_code)
     fee_term = detect_fee_term(span) or detect_fee_term(full_snippet)
@@ -256,6 +272,8 @@ def _eval_table_row(soup: BeautifulSoup, rule: dict) -> tuple[str | None, str | 
                 if len(cells) < 2:
                     continue
                 cell_texts = [_norm_ws(c.get_text(" ", strip=True)) for c in cells]
+                if rule.get("field") == "international_fee" and _DOMESTIC_FEE_ROW_RE.match(cell_texts[0]):
+                    continue
                 if not row_re.search(cell_texts[0]):
                     continue
                 matched_cell = None

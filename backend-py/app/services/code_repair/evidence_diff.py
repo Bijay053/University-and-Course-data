@@ -69,11 +69,24 @@ def _needles_for_ai_value(value: Any) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+_DOMESTIC_ROW_LABEL_RE = re.compile(
+    r"^(?:uk|home|domestic|eu|eu\s*/\s*eea|eea|local|scotland|wales|northern\s+ireland|rest\s+of\s+uk|channel\s+islands?)(?:\s+students?)?$",
+    re.I,
+)
+_INTL_ROW_LABEL_RE = re.compile(r"\b(?:international|overseas|non[- ]?eu|foreign)\b", re.I)
+_BURSARY_OR_UK_CLASS_RE = re.compile(r"fees[-_ ]?uk|bursary|scholarship", re.I)
+
+
 def _locate_literal_ai_value_in_dom(soup: BeautifulSoup, field: str, ai_value: Any) -> dict | None:
-    """Locate an AI-supplied value verbatim in the DOM and auto-propose the matching primitive."""
+    """Locate an AI-supplied value verbatim in the DOM and auto-propose the matching primitive.
+
+    For ``international_fee``, strictly skips domestic/UK/EU/bursary rows and prefers
+    rows whose label explicitly names International / Overseas.
+    """
     needles = _needles_for_ai_value(ai_value)
     if not needles:
         return None
+    best_fallback: dict | None = None
     for needle in needles:
         pat = re.compile(re.escape(needle), re.I)
         for text_node in soup.find_all(string=pat):
@@ -96,6 +109,12 @@ def _locate_literal_ai_value_in_dom(soup: BeautifulSoup, field: str, ai_value: A
                         col_hdr = headers[col_idx] if col_idx < len(headers) else ""
                         val_txt = _norm_ws(cell.get_text(" ", strip=True))
                         cls = ".".join((cell.get("class") or [])[:2])
+                        if field == "international_fee":
+                            # Never select UK / Home / EU / bursary rows as international tuition
+                            if _DOMESTIC_ROW_LABEL_RE.match(row_label):
+                                continue
+                            if _BURSARY_OR_UK_CLASS_RE.search(f"{cls} {val_txt}") and not _INTL_ROW_LABEL_RE.search(row_label):
+                                continue
                         rule: dict[str, Any] = {
                             "field": field,
                             "type": "table_row",
@@ -104,13 +123,17 @@ def _locate_literal_ai_value_in_dom(soup: BeautifulSoup, field: str, ai_value: A
                         }
                         if col_hdr:
                             rule["column_header_regex"] = re.escape(col_hdr)
-                        return {
+                        candidate = {
                             "structure": "table_row",
                             "snippet": _norm_ws(f"{row_label} {val_txt}")[:280],
                             "selector": f"{cell.name}.{cls}" if cls else f"tr > {cell.name}:nth-child({col_idx + 1})",
                             "matchedAiValue": True,
                             "suggestedRule": rule,
                         }
+                        if field != "international_fee" or _INTL_ROW_LABEL_RE.search(row_label):
+                            return candidate
+                        best_fallback = best_fallback or candidate
+                        continue
             # 2. <dl> <dt> + <dd>
             dd = el if el.name == "dd" else el.find_parent("dd")
             if dd:
@@ -171,7 +194,7 @@ def _locate_literal_ai_value_in_dom(soup: BeautifulSoup, field: str, ai_value: A
                             "override": True,
                         },
                     }
-    return None
+    return best_fallback
 
 
 def _locate_fee_table(soup: BeautifulSoup, target_amount: float | None = None) -> dict | None:
@@ -235,7 +258,12 @@ _NAV_BOILERPLATE_RE = re.compile(
 
 
 def _in_nav_chrome(tag) -> bool:
-    return bool(tag.find_parent(["nav", "footer", "header"]))
+    if tag.find_parent(["nav", "footer", "header"]):
+        return True
+    cls = " ".join(tag.get("class") or [])
+    if re.search(r"visually[-_ ]?hidden|sr[-_ ]?only", cls, re.I):
+        return True
+    return False
 
 
 def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, value_pat: str,
@@ -459,7 +487,7 @@ def diagnose_held_fields(
                 loc = next((r for s in soups if (r := _locate_key_value_field(
                     s, "international_fee",
                     r"international\s+(?:student\s+)?(?:tuition\s+)?fees?|fees?\s*(?:per\s+year)?|indicative\s+annual\s+fee|studiengebühren|frais\s+de\s+scolarité|matrícula|yuran",
-                    r"(?:A\$|AU\$|NZ\$|CA\$|C\$|US\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|[£€$])?\s*[\d.,\u00a0 ]{3,}",
+                    r"(?:(?:A\$|AU\$|NZ\$|CA\$|C\$|US\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|[£€$])\s*[\d.,\u00a0 ]{4,}|[\d.,\u00a0 ]{4,}\s*(?:EUR|GBP|USD|AUD|CAD|NZD|MYR|CHF|[€£$]))",
                 ))), None)
             if loc:
                 is_ai_no_snip = (

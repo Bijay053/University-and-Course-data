@@ -60,6 +60,7 @@ Rules:
     #   cfg = load_uni_config_for("<slug>")  # e.g. load_uni_config_for("coventry")
     # or:
     #   cfg = load_uni_config(slug="<slug>", name="<Name>", scrape_url="<url>", create_missing_stub=False)
+    # Note: evidence MUST be a list (`evidence = []`, NOT `{}`), and payload["international_fee"] is a float (e.g. 18045.0).
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
 

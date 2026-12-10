@@ -381,3 +381,98 @@ def test_harness_replay_end_to_end_on_coventry_snapshot_without_nameerror(tmp_pa
     assert float(p0["values"]["duration"]) == 3.0
     assert p0["evidence"]["international_fee"]["grounded"] is True
     assert p0["evidence"]["duration"]["grounded"] is True
+
+
+def test_hidden_eval_coventry_accountancy_18045_and_acting_21300_rejects_9790_and_120():
+    """Hidden accuracy eval reproducing both production accuracy bugs:
+    1) Coventry table has EU row ('£9,790 per year with EU Support Bursary ** £18,045 without')
+       BEFORE the International row: evidence_diff + table_row MUST pick International (18045 for
+       Accountancy, 21300 for Acting) and NEVER 9790.
+    2) workflow.evaluate() MUST reject:
+       - 9790 collapsing across Accountancy (18045) and Acting (21300)
+       - 120.0 regressing UWL's existing 17250.0 fee."""
+    from app.services.code_repair import evidence_diff, workflow
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+
+    def _cov_html(intl_fee: str) -> str:
+        return f"""
+        <html><body>
+          <table>
+            <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+            <tbody>
+              <tr><td>UK</td><td class="Fees-UK-FullTime">£9,790 per year</td><td>Not available</td></tr>
+              <tr><td>EU</td><td class="Fees-UK-FullTime">£9,790 per year with EU Support Bursary ** {intl_fee} per year without EU Support Bursary**</td><td>Not available</td></tr>
+              <tr><td>International</td><td class="Fees-International-FullTime">{intl_fee} per year</td><td class="Fees-International-PartTime">Not available</td></tr>
+            </tbody>
+          </table>
+          <div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>
+        </body></html>
+        """
+
+    acct_html = _cov_html("£18,045")
+    act_html = _cov_html("£21,300")
+
+    # 1. evidence_diff MUST skip the EU row and propose the International row rule
+    diag = evidence_diff.diagnose_held_fields(
+        [{
+            "key": "p0",
+            "url": "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/",
+            "html": acct_html,
+            "heldReasons": ["fee_unconfirmed", "duration_unconfirmed"],
+            "aiCandidates": {"international_fee": {"value": 18045.0, "method": "gemini_primary"}},
+        }],
+        {},
+    )
+    fee_f = next(f for f in diag["fields"] if f["field"] == "international_fee")
+    assert fee_f["suggestedYamlRule"]["type"] == "table_row"
+    assert "international" in fee_f["suggestedYamlRule"]["row_label_regex"].lower()
+    assert "eu" not in fee_f["suggestedYamlRule"]["row_label_regex"].lower()
+
+    # Apply auto-proposed rule to BOTH Accountancy and Acting
+    rules = [DeclarativeFieldRule(**r) for r in diag["suggestedYamlRules"]]
+    p_acct, e_acct = {}, []
+    apply_declarative_rules(acct_html, "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/", p_acct, e_acct, rules)
+    assert p_acct["international_fee"] == 18045.0
+    assert p_acct["duration"] == "3"
+
+    p_act, e_act = {}, []
+    apply_declarative_rules(act_html, "https://www.coventry.ac.uk/course-structure/ug/fah/acting-stage-and-screen-ba-hons/", p_act, e_act, rules)
+    assert p_act["international_fee"] == 21300.0
+    assert p_act["duration"] == "3"
+
+    # 2. Even if someone manually wrote row_label_regex='^EU$', _eval_table_row refuses domestic/EU rows
+    bad_eu_rule = DeclarativeFieldRule(field="international_fee", type="table_row", row_label_regex="^EU$", column_header_regex="Full-time")
+    p_bad, e_bad = {}, []
+    apply_declarative_rules(acct_html, "https://www.coventry.ac.uk/course-structure/ug/fbl/accountancy-bsc-hons/", p_bad, e_bad, [bad_eu_rule])
+    assert "international_fee" not in p_bad
+
+    # 3. workflow.evaluate() MUST reject 9790 collapse across Accountancy (18045) & Acting (21300)
+    pages = [
+        {"key": "p0", "rowId": 1, "name": "Accountancy BSc", "url": "https://cov/acct", "role": "affected", "stored": None, "snapshotId": 1,
+         "aiCandidates": {"international_fee": {"value": 18045.0, "method": "gemini_primary"}}},
+        {"key": "p1", "rowId": 2, "name": "Acting BA", "url": "https://cov/act", "role": "affected", "stored": None, "snapshotId": 2,
+         "aiCandidates": {"international_fee": {"value": 21300.0, "method": "gemini_primary"}}},
+    ]
+    baseline = {"pages": [
+        {"key": "p0", "values": {"international_fee": None}, "evidence": {}},
+        {"key": "p1", "values": {"international_fee": None}, "evidence": {}},
+    ]}
+    bad_patched = {"pages": [
+        {"key": "p0", "values": {"international_fee": 9790.0}, "evidence": {"international_fee": {"grounded": True, "method": "yaml_declarative:table_row", "snippet": "EU £9,790 per year with EU Support Bursary"}}},
+        {"key": "p1", "values": {"international_fee": 9790.0}, "evidence": {"international_fee": {"grounded": True, "method": "yaml_declarative:table_row", "snippet": "EU £9,790 per year with EU Support Bursary"}}},
+    ]}
+    ok_tests = {"parsed": True, "timedOut": False, "failed": [], "total": 10}
+    res_bad = workflow.evaluate("config_yaml", pages, baseline, bad_patched, ok_tests, ok_tests, target_fields=["international_fee"])
+    assert res_bad["passed"] is False
+    assert res_bad["fixed"] == 0
+    assert any("collapsed" in r or "domestic/EU" in r or "disagrees" in r for r in res_bad["reasons"])
+
+    # 4. workflow.evaluate() MUST reject UWL 17250 -> 120.0 regression even if intake_months improved
+    uwl_pages = [{"key": "u0", "rowId": 3, "name": "Acting BA", "url": "https://uwl/act", "role": "affected", "stored": None, "snapshotId": 3, "aiCandidates": {}}]
+    uwl_base = {"pages": [{"key": "u0", "values": {"international_fee": 17250.0, "intake_months": None}, "evidence": {}}]}
+    uwl_patch = {"pages": [{"key": "u0", "values": {"international_fee": 120.0, "intake_months": ["September"]},
+                            "evidence": {"intake_months": {"grounded": True, "method": "yaml_declarative:json_ld", "snippet": '"startDate": "2027-09-01"'}}}]}
+    res_uwl = workflow.evaluate("config_yaml", uwl_pages, uwl_base, uwl_patch, ok_tests, ok_tests, target_fields=["intake_months", "international_fee"])
+    assert res_uwl["passed"] is False
+    assert any("regressed from 17250" in r for r in res_uwl["reasons"])

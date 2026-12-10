@@ -587,6 +587,16 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         allowed_changed.add(tf)
         allowed_changed.update(_COMPANION_FIELDS.get(tf, set()))
     allowed_changed.update(_COMPANION_FIELDS.get(field, set()))
+    sampled_draft_fees: list[float] = []
+    sampled_ai_fees: list[float] = []
+    _DOMESTIC_SNIP_RE = re.compile(r"^(?:uk|home|domestic|eu|local)\b|\bwith\s+eu\s+support\s+bursary\b", re.I)
+
+    def _to_float(v) -> float | None:
+        try:
+            return float(str(v).replace(",", "").strip()) if v not in (None, "", []) else None
+        except (TypeError, ValueError):
+            return None
+
     for page in pages:
         b, a = before.get(page["key"], {}), after.get(page["key"], {})
         if a.get("error") and not b.get("error"):
@@ -611,14 +621,56 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         old, new = bv.get(field), av.get(field)
         if page["role"] == "affected":
             if target_fields:
-                # Multi-field evidence-diff validation (e.g. declarative YAML fixing
-                # fee_unconfirmed + duration_unconfirmed or intake_unconfirmed).
+                # Multi-field evidence-diff validation with strict accuracy checks:
+                # 1) Never regress an already-valid fee/value (e.g. 17250 -> 120.0).
+                # 2) Fee value must parse from the exact verbatim cell snippet and
+                #    never come from a UK/Home/EU/bursary row.
+                # 3) Must agree with an independent AI candidate value when one exists.
                 gained = []
+                row_errors = []
+                ai_cands = page.get("aiCandidates") or {}
                 for tf in target_fields:
                     b_val, a_val = bv.get(tf), av.get(tf)
                     b_gr = bool((bev.get(tf) or {}).get("grounded"))
-                    a_gr = bool((aev.get(tf) or {}).get("grounded"))
-                    a_method = str((aev.get(tf) or {}).get("method") or "")
+                    a_ev_obj = aev.get(tf) or {}
+                    a_gr = bool(a_ev_obj.get("grounded"))
+                    a_snip = str(a_ev_obj.get("snippet") or "")
+                    a_method = str(a_ev_obj.get("method") or "")
+
+                    if tf == "international_fee":
+                        bf, af = _to_float(b_val), _to_float(a_val)
+                        aif = _to_float((ai_cands.get("international_fee") or {}).get("value"))
+                        if af is not None:
+                            sampled_draft_fees.append(af)
+                        if aif is not None and aif >= 1000:
+                            sampled_ai_fees.append(aif)
+                        # (1) Regression check on already-valid fee
+                        if bf is not None and bf >= 1000 and (af is None or af < 1000 or abs(af - bf) / bf > 0.25):
+                            row_errors.append(
+                                f"{page['name']}: international_fee regressed from {bf:.0f} to {a_val!r}"
+                            )
+                            continue
+                        if af is not None:
+                            # (2) Reject domestic/EU/bursary snippets & ensure exact value is in snippet
+                            if a_snip and _DOMESTIC_SNIP_RE.search(a_snip):
+                                row_errors.append(
+                                    f"{page['name']}: international_fee snippet is a domestic/EU/bursary row ({a_snip[:80]!r})"
+                                )
+                                continue
+                            if a_snip:
+                                n_int = int(round(af))
+                                if f"{n_int:,}" not in a_snip and str(n_int) not in a_snip:
+                                    row_errors.append(
+                                        f"{page['name']}: international_fee {af:.0f} does not appear in snippet ({a_snip[:80]!r})"
+                                    )
+                                    continue
+                            # (3) Independent cross-check against AI candidate reading
+                            if aif is not None and aif >= 1000 and abs(af - aif) / aif > 0.15:
+                                row_errors.append(
+                                    f"{page['name']}: drafted international_fee {af:.0f} disagrees with independent AI reading {aif:.0f}"
+                                )
+                                continue
+
                     if a_val not in (None, "", []) and (
                         (a_gr and not b_gr)
                         or (a_method.startswith("yaml_declarative") and a_gr)
@@ -626,9 +678,13 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
                         or (problem(tf, b_val) and not problem(tf, a_val))
                     ):
                         gained.append(tf)
-                status = "fixed" if gained else "not_reproduced"
-                if status == "fixed":
-                    fixed += 1
+                if row_errors:
+                    reasons.extend(row_errors)
+                    status = "accuracy_rejected"
+                else:
+                    status = "fixed" if gained else "not_reproduced"
+                    if status == "fixed":
+                        fixed += 1
                 rows.append({
                     "rowId": page["rowId"], "name": page["name"], "url": page["url"],
                     "stored": page["stored"],
@@ -654,6 +710,14 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
             else:
                 reasons.append(f"{page['name']} (unaffected control course): {LABELS.get(field, field)} "
                                f"would change from {old!r} to {new!r}")
+    # (4) Identical-fee collapse red flag: if >=2 courses had different independent AI
+    # fees (e.g. £18,045 vs £21,300) and the draft collapsed all of them to one fee
+    # (e.g. £9,790 UK home fee), fail validation immediately.
+    if len(sampled_draft_fees) >= 2 and len(set(sampled_draft_fees)) == 1 and len(set(sampled_ai_fees)) >= 2:
+        reasons.append(
+            f"All {len(sampled_draft_fees)} sampled courses collapsed to identical international_fee "
+            f"({sampled_draft_fees[0]:.0f}) despite different independent course fees ({sorted(set(sampled_ai_fees))})"
+        )
     if not fixed:
         reasons.append("The draft did not fix any affected course on its stored page")
     if patched.get("configError"):
