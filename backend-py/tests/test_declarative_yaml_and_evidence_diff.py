@@ -266,3 +266,44 @@ def test_heading_sibling_feature_box_beats_prose_and_covers_duration_mode_intake
     assert dur_ev["selector"] == "div.feature-box > h3+p"
     page_text_lc = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split()).casefold()
     assert _snippet_grounded_in_page(dur_ev["snippet"], page_text_lc) is True
+
+
+def test_evidence_diff_locates_literal_ai_value_in_td_and_proposes_table_row():
+    """When AI supplies £18,045 with no snippet and £18,045 appears verbatim in a <td>,
+    evidence_diff must locate the element and auto-propose table_row."""
+    html = """
+    <html><body>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime"> £18,045 per year</td><td class="Fees-International-PartTime">Not available</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+    pages = [{
+        "key": "p0",
+        "url": "https://www.coventry.ac.uk/course-structure/ug/example/",
+        "html": html,
+        "heldReasons": ["fee_unconfirmed"],
+        "aiCandidates": {"international_fee": {"value": 18045.0, "method": "gemini_primary"}},
+    }]
+    diag = evidence_diff.diagnose_held_fields(pages, {}, report_text="fee_unconfirmed")
+    assert diag["recommendedRung"] == "config_repair"
+    assert len(diag["fields"]) == 1
+    f = diag["fields"][0]
+    assert f["gapClass"] == "ai_value_no_snippet"
+    assert f["foundInDom"]["structure"] == "table_row"
+    assert f["foundInDom"]["selector"] == "td.Fees-International-FullTime"
+    assert f["suggestedYamlRule"]["type"] == "table_row"
+    assert f["suggestedYamlRule"]["column_header_regex"] == r"Full\-time"
+
+    # Execute the auto-proposed rule on the same HTML and confirm it extracts 18045.0 with snippet
+    rule = DeclarativeFieldRule(**f["suggestedYamlRule"])
+    payload: dict = {}
+    ev: list[dict] = []
+    apply_declarative_rules(html, pages[0]["url"], payload, ev, [rule])
+    assert payload["international_fee"] == 18045.0
+    assert payload["currency"] == "GBP"
+    assert "18,045" in ev[0]["snippet"]

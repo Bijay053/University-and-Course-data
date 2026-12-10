@@ -49,6 +49,131 @@ HOLD_REASON_TO_FIELD: dict[str, str] = {
 _AI_METHODS = {"gemini_primary", "ai_fallback", "gemini", "llm", "openai"}
 
 
+def _needles_for_ai_value(value: Any) -> list[str]:
+    """Generate verbatim text needles for an AI-extracted candidate value."""
+    if value in (None, "", []):
+        return []
+    out: list[str] = []
+    try:
+        num = float(str(value).replace(",", "").strip())
+        if num > 0:
+            n_int = int(round(num))
+            if abs(num - n_int) < 1e-6:
+                out.extend([f"{n_int:,}", str(n_int), f"{n_int:,}".replace(",", "."), f"{n_int:,}".replace(",", " ")])
+            else:
+                out.extend([f"{num:,.2f}", f"{num:.2f}", f"{num:g}"])
+    except ValueError:
+        s = _norm_ws(str(value))
+        if len(s) >= 2:
+            out.append(s)
+    return list(dict.fromkeys(out))
+
+
+def _locate_literal_ai_value_in_dom(soup: BeautifulSoup, field: str, ai_value: Any) -> dict | None:
+    """Locate an AI-supplied value verbatim in the DOM and auto-propose the matching primitive."""
+    needles = _needles_for_ai_value(ai_value)
+    if not needles:
+        return None
+    for needle in needles:
+        pat = re.compile(re.escape(needle), re.I)
+        for text_node in soup.find_all(string=pat):
+            el = text_node.parent
+            if not el or el.name in ("script", "style", "noscript", "title", "meta"):
+                continue
+            # 1. Table cell (<td>/<th> inside <tr>)
+            cell = el if el.name in ("td", "th") else el.find_parent(["td", "th"])
+            if cell:
+                tr = cell.find_parent("tr")
+                table = tr.find_parent("table") if tr else None
+                if tr and table:
+                    cells = tr.find_all(["th", "td"])
+                    if len(cells) >= 2:
+                        row_label = _norm_ws(cells[0].get_text(" ", strip=True))
+                        col_idx = cells.index(cell) if cell in cells else 1
+                        thead = table.find("thead")
+                        hrows = thead.find_all("tr") if thead else table.find_all("tr")[:1]
+                        headers = [_norm_ws(c.get_text(" ", strip=True)) for c in (hrows[0].find_all(["th", "td"]) if hrows else [])]
+                        col_hdr = headers[col_idx] if col_idx < len(headers) else ""
+                        val_txt = _norm_ws(cell.get_text(" ", strip=True))
+                        cls = ".".join((cell.get("class") or [])[:2])
+                        rule: dict[str, Any] = {
+                            "field": field,
+                            "type": "table_row",
+                            "row_label_regex": rf"^{re.escape(row_label)}$" if row_label else r"international|overseas",
+                            "override": True,
+                        }
+                        if col_hdr:
+                            rule["column_header_regex"] = re.escape(col_hdr)
+                        return {
+                            "structure": "table_row",
+                            "snippet": _norm_ws(f"{row_label} {val_txt}")[:280],
+                            "selector": f"{cell.name}.{cls}" if cls else f"tr > {cell.name}:nth-child({col_idx + 1})",
+                            "matchedAiValue": True,
+                            "suggestedRule": rule,
+                        }
+            # 2. <dl> <dt> + <dd>
+            dd = el if el.name == "dd" else el.find_parent("dd")
+            if dd:
+                dt = dd.find_previous_sibling("dt")
+                if dt:
+                    lbl = _norm_ws(dt.get_text(" ", strip=True))
+                    val_txt = _norm_ws(dd.get_text(" ", strip=True))
+                    return {
+                        "structure": "key_value",
+                        "snippet": _norm_ws(f"{lbl} {val_txt}")[:280],
+                        "selector": "dl dt+dd",
+                        "matchedAiValue": True,
+                        "suggestedRule": {
+                            "field": field,
+                            "type": "key_value",
+                            "label_regex": rf"^{re.escape(lbl)}$",
+                            "override": True,
+                        },
+                    }
+            # 3. Heading + sibling (<div class="feature-box"><h3>Label</h3><p>Value</p></div>)
+            block = el if el.name in ("p", "div", "ul", "span") else el.find_parent(["p", "div", "ul"])
+            if block:
+                prev_hdr = block.find_previous_sibling(["h1", "h2", "h3", "h4", "h5", "h6"])
+                if prev_hdr:
+                    lbl = _norm_ws(prev_hdr.get_text(" ", strip=True))
+                    val_txt = _norm_ws(block.get_text(" ", strip=True))
+                    par = prev_hdr.parent
+                    par_cls = ".".join((par.get("class") or [])[:2]) if par else ""
+                    sel = f"{par.name}.{par_cls} > {prev_hdr.name}+{block.name}" if par_cls else f"{prev_hdr.name}+{block.name}"
+                    return {
+                        "structure": "heading_sibling",
+                        "snippet": _norm_ws(f"{lbl} {val_txt}")[:280],
+                        "selector": sel,
+                        "matchedAiValue": True,
+                        "suggestedRule": {
+                            "field": field,
+                            "type": "heading_sibling",
+                            "label_regex": rf"^{re.escape(lbl)}$",
+                            "override": True,
+                        },
+                    }
+            # 4. Accordion (<details><summary>)
+            det = el.find_parent("details")
+            if det:
+                summary = det.find("summary")
+                if summary:
+                    lbl = _norm_ws(summary.get_text(" ", strip=True))
+                    val_txt = _norm_ws(el.get_text(" ", strip=True))
+                    return {
+                        "structure": "accordion_tab",
+                        "snippet": _norm_ws(f"{lbl} {val_txt}")[:280],
+                        "selector": "details>summary",
+                        "matchedAiValue": True,
+                        "suggestedRule": {
+                            "field": field,
+                            "type": "accordion_tab",
+                            "label_regex": re.escape(lbl),
+                            "override": True,
+                        },
+                    }
+    return None
+
+
 def _locate_fee_table(soup: BeautifulSoup, target_amount: float | None = None) -> dict | None:
     """Locate an international full-time fee in an HTML <table>."""
     target_strs: list[str] = []
@@ -259,12 +384,22 @@ def diagnose_held_fields(
     first_page = hydrated_pages[0]
     stored_val = first_page.get("stored")
     stored_method = str(first_page.get("storedMethod") or first_page.get("method") or "").lower()
+    ai_candidates: dict[str, dict] = {}
+    for hp in hydrated_pages[:2]:
+        for fk, info in (hp.get("aiCandidates") or {}).items():
+            if fk not in ai_candidates and isinstance(info, dict) and info.get("value") not in (None, "", []):
+                ai_candidates[fk] = info
 
     fields_to_check: list[tuple[str, str]] = []
     for hr in sorted(held_reasons):
         fld = HOLD_REASON_TO_FIELD.get(hr)
         if fld and not any(f == fld for f, _ in fields_to_check):
             fields_to_check.append((fld, hr))
+    # Also include any field supplied only by AI with no snippet
+    for fk in ai_candidates:
+        if fk in ("international_fee", "duration", "intake_months", "course_location", "ielts_overall", "study_mode"):
+            if not any(f == fk for f, _ in fields_to_check):
+                fields_to_check.append((fk, f"{fk}_ai_no_snippet"))
     # Also detect from report keywords when explicit *_unconfirmed wasn't pasted
     if not fields_to_check:
         if re.search(r"\b(?:fee|tuition|£\s*\d)\b", report_text, re.I):
@@ -278,6 +413,24 @@ def diagnose_held_fields(
     suggested_rules: list[dict] = []
 
     for fld, hr in fields_to_check:
+        # Generic AI-to-rule check FIRST: when an AI candidate value appears verbatim
+        # in the stored HTML, locate its exact element and propose the matching primitive.
+        ai_info = ai_candidates.get(fld)
+        if ai_info and ai_info.get("value") not in (None, "", []):
+            ai_loc = next((r for s in soups if (r := _locate_literal_ai_value_in_dom(s, fld, ai_info["value"]))), None)
+            if ai_loc:
+                findings.append({
+                    "field": fld,
+                    "heldReason": hr,
+                    "gapClass": "ai_value_no_snippet",
+                    "storedValue": ai_info["value"],
+                    "storedMethod": ai_info.get("method") or "gemini_primary",
+                    "foundInDom": {k: v for k, v in ai_loc.items() if k != "suggestedRule"},
+                    "suggestedYamlRule": ai_loc["suggestedRule"],
+                })
+                suggested_rules.append(ai_loc["suggestedRule"])
+                continue
+
         if fld == "international_fee":
             amt = None
             try:

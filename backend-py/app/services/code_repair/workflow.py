@@ -389,12 +389,24 @@ async def collect_pages(
         ae = (em.get("application_eligibility") or {}) if isinstance(em, dict) else {}
         held_reasons = list(ae.get("reason_codes") or ae.get("reasons") or [])
         stored_method = ""
+        ai_candidates: dict[str, dict] = {}
         if isinstance(em, dict):
             stored_method = str(em.get(repair.field) or em.get("international_fee") or em.get("duration") or em.get("intake_months") or "")
+            for ce in (em.get("application_candidate_evidence") or []):
+                if not isinstance(ce, dict):
+                    continue
+                fk = str(ce.get("field_key") or "")
+                meth = str(ce.get("method") or "").lower()
+                val = ce.get("value")
+                if fk and val not in (None, "", []) and (
+                    meth.startswith(("gemini", "ai_", "llm"))
+                    or ce.get("validation_status") == "unverified"
+                ):
+                    ai_candidates[fk] = {"value": val, "method": meth}
         pages.append({"key": key, "url": url, "html_path": str(path), "role": role,
                       "rowId": record.id, "name": name, "snapshotId": snap_id,
                       "stored": stored, "storedMethod": stored_method,
-                      "heldReasons": held_reasons,
+                      "heldReasons": held_reasons, "aiCandidates": ai_candidates,
                       "reason": problem(repair.field, stored) or (", ".join(held_reasons) if held_reasons else None)})
         return True
 
