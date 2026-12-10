@@ -116,6 +116,60 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
     return rows[0], decision
 
 
+async def _upsert_field_evidence(
+    db,
+    *,
+    scraped_course_id: int | None,
+    field_key: str,
+    source_url: str,
+    extraction_method: str,
+    snippet: str,
+    selected: bool,
+    decision_status: str,
+    validation_status: str,
+    seen: set[tuple[str, str, str]],
+) -> None:
+    """Insert or update a ``ScrapedFieldEvidence`` row without violating ``scraped_field_evidence_dedup``."""
+    from app.models import ScrapedFieldEvidence
+    dedup_key = (field_key, extraction_method, source_url)
+    if dedup_key in seen:
+        return
+    seen.add(dedup_key)
+    existing = None
+    if scraped_course_id is not None:
+        try:
+            res = await db.execute(
+                select(ScrapedFieldEvidence).where(
+                    ScrapedFieldEvidence.scraped_course_id == scraped_course_id,
+                    ScrapedFieldEvidence.field_key == field_key,
+                    ScrapedFieldEvidence.extraction_method == extraction_method,
+                    ScrapedFieldEvidence.source_url == source_url,
+                ).limit(1)
+            )
+            if res is not None:
+                existing = res.scalar_one_or_none()
+        except Exception:
+            existing = None
+    if existing is not None:
+        existing.snippet = snippet
+        existing.raw_text = snippet
+        existing.selected = selected
+        existing.decision_status = decision_status
+        existing.validation_status = validation_status
+    else:
+        db.add(ScrapedFieldEvidence(
+            scraped_course_id=scraped_course_id,
+            field_key=field_key,
+            source_url=source_url,
+            snippet=snippet,
+            raw_text=snippet,
+            extraction_method=extraction_method,
+            selected=selected,
+            decision_status=decision_status,
+            validation_status=validation_status,
+        ))
+
+
 async def verify_row(db, row, home, *, actor):
     """Recheck in place; preserve values, conflicts and records without publishing.
 
@@ -133,6 +187,7 @@ async def verify_row(db, row, home, *, actor):
     uni_cfg = _load_live_uni_config(uni, home=home)
     stored_candidate_ev = list(methods.get("application_candidate_evidence") or [])
     decl_out: dict = {}
+    seen_ev: set[tuple[str, str, str]] = set()
     try:
         proof = await asyncio.wait_for(
             verify_current_source(
@@ -171,17 +226,18 @@ async def verify_row(db, row, home, *, actor):
                 snip = str(item.get("snippet") or "").strip()
                 if not fk or not snip:
                     continue
-                db.add(ScrapedFieldEvidence(
+                await _upsert_field_evidence(
+                    db,
                     scraped_course_id=row.id,
                     field_key=fk,
                     source_url=item.get("source_url") or decl_out.get("url") or row.course_website,
-                    snippet=snip,
-                    raw_text=snip,
                     extraction_method=item.get("method") or "yaml_declarative",
+                    snippet=snip,
                     selected=True,
                     decision_status="selected",
                     validation_status="verified" if proof["bucket"] == "staged" else "needs_confirmation",
-                ))
+                    seen=seen_ev,
+                )
         decl_fks = {str(e.get("field_key") or "") for e in decl_evidence if e.get("field_key")}
         for key, item in proof.get("evidence", {}).items():
             if key in decl_fks:
@@ -190,11 +246,18 @@ async def verify_row(db, row, home, *, actor):
                 continue
             cands = item.get("candidates") or []
             cand_method = (cands[0].get("method") if cands and isinstance(cands[0], dict) else None) or "application.current_offering"
-            db.add(ScrapedFieldEvidence(scraped_course_id=row.id, field_key=key,
-                source_url=item["source_url"], snippet=item["snippet"], raw_text=item["snippet"],
-                extraction_method=cand_method, selected=proof["bucket"] == "staged",
+            await _upsert_field_evidence(
+                db,
+                scraped_course_id=row.id,
+                field_key=key,
+                source_url=item["source_url"],
+                extraction_method=cand_method,
+                snippet=item["snippet"],
+                selected=proof["bucket"] == "staged",
                 decision_status="selected" if proof["bucket"] == "staged" else "needs_review",
-                validation_status="verified" if proof["bucket"] == "staged" else "needs_confirmation"))
+                validation_status="verified" if proof["bucket"] == "staged" else "needs_confirmation",
+                seen=seen_ev,
+            )
     except Exception as exc:
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
