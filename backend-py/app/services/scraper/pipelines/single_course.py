@@ -11960,7 +11960,9 @@ async def extract_course(
     # Runs per-university table_row / key_value / json_ld rules configured in
     # extraction.declarative_rules so fields extracted from structured HTML or
     # JSON-LD carry verbatim snippet + selector evidence for gate confirmation.
-    _decl_rules = getattr(getattr(_uni_cfg, "extraction", None), "declarative_rules", None)
+    from app.services.scraper.config import require_uni_config as _req_uni_cfg
+    _decl_cfg = _req_uni_cfg()
+    _decl_rules = getattr(getattr(_decl_cfg, "extraction", None), "declarative_rules", None)
     if _decl_rules:
         from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules as _apply_decl_yaml
         _apply_decl_yaml(html or "", url, payload, evidence, _decl_rules)

@@ -52,10 +52,14 @@ Rules:
 - For config_repair generated_test, test behavior by loading the university YAML and calling
   apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules) on realistic
   HTML (NEVER assert brittle raw-string regex substrings against the YAML file text).
-  USE THESE EXACT IMPORTS ONLY (do NOT invent app.services.scraper_config):
-    from app.services.scraper.config.loader import load_uni_config
+  USE THESE EXACT IMPORTS AND SIGNATURES ONLY (do NOT invent app.services.scraper_config; NEVER call load_uni_config() with no args):
+    from app.services.scraper.config.loader import load_uni_config, load_uni_config_for
     from app.services.scraper.config.schema import DeclarativeFieldRule, ExtractionConfig
     from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+    # Load config with either:
+    #   cfg = load_uni_config_for("<slug>")  # e.g. load_uni_config_for("coventry")
+    # or:
+    #   cfg = load_uni_config(slug="<slug>", name="<Name>", scrape_url="<url>", create_missing_stub=False)
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
 

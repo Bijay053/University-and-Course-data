@@ -309,3 +309,75 @@ def test_mid_run_zero_staged_skips_cpd_noise_and_routes_uwl_intake_unconfirmed()
     )
     assert de_diag["recommendedRung"] == "config_repair"
     assert de_diag["pageLanguage"] == "de"
+
+
+def test_harness_replay_end_to_end_on_coventry_snapshot_without_nameerror(tmp_path):
+    """End-to-end replay test calling harness._replay(spec) on a stored Coventry-shape HTML
+    snapshot to prove extract_course() runs cleanly (no NameError: _uni_cfg) and returns
+    structured values + grounded evidence."""
+    import asyncio
+    from app.services.code_repair import harness, workflow
+    from app.services.scraper.config.loader import load_uni_config_for
+
+    # 1. Verify load_uni_config_for("coventry") works with 1 argument
+    cfg = load_uni_config_for("coventry")
+    assert cfg is not None
+
+    # 2. Verify precheck rejects zero-arg load_uni_config() before pytest runs
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    _, err = workflow._precheck_and_normalize_generated_test(
+        "from app.services.scraper.config.loader import load_uni_config\n"
+        "def test_bad():\n    cfg = load_uni_config()\n",
+        root,
+    )
+    assert err and "load_uni_config_for" in err
+
+    # 3. Run harness._replay end-to-end on a realistic Coventry Accountancy BSc HTML snapshot
+    snap_html = tmp_path / "p0.html"
+    snap_html.write_text("""
+    <html lang="en"><head><title>Accountancy BSc (Hons) | Coventry University</title></head>
+    <body><main>
+      <h1>Accountancy BSc (Hons)</h1>
+      <div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>
+      <div class="feature-box"><h3>Study mode</h3><p>Full-time</p></div>
+      <div class="feature-box"><h3>Start date</h3><p>September 2027</p></div>
+      <div class="feature-box"><h3>Location</h3><p>Coventry</p></div>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime"> £18,045 per year</td><td class="Fees-International-PartTime">Not available</td></tr>
+        </tbody>
+      </table>
+      <p>IELTS 6.0 overall with at least 5.5 in each component area.</p>
+    </main></body></html>
+    """, encoding="utf-8")
+
+    spec = {
+        "university": {
+            "id": 77,
+            "name": "Coventry University",
+            "scrape_url": "https://www.coventry.ac.uk/study-at-coventry/courses/",
+            "scrape_config": {
+                "extraction": {
+                    "declarative_rules": [
+                        {"field": "international_fee", "type": "table_row", "row_label_regex": r"^international$", "column_header_regex": r"full[- ]?time", "override": True},
+                        {"field": "duration", "type": "heading_sibling", "label_regex": r"^duration$", "override": True},
+                    ]
+                }
+            },
+        },
+        "pages": [{"key": "p0", "url": "https://www.coventry.ac.uk/course-structure/ug/accountancy-bsc-hons/", "html_path": str(snap_html)}],
+        "fields": ["international_fee", "currency", "fee_term", "duration", "duration_term"],
+        "page_timeout": 30,
+    }
+    out = asyncio.run(harness._replay(spec))
+    assert out["configError"] is None
+    assert len(out["pages"]) == 1
+    p0 = out["pages"][0]
+    assert not p0.get("error"), f"Replay crashed: {p0.get('error')}"
+    assert p0["values"]["international_fee"] == 18045.0
+    assert float(p0["values"]["duration"]) == 3.0
+    assert p0["evidence"]["international_fee"]["grounded"] is True
+    assert p0["evidence"]["duration"]["grounded"] is True

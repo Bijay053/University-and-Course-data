@@ -723,10 +723,30 @@ def _precheck_and_normalize_generated_test(code: str, root: Path) -> tuple[str, 
     if missing_mods:
         return normalized, (
             f"Generated test imports non-existent module(s): {', '.join(sorted(set(missing_mods)))}. "
-            "Use exact paths: app.services.scraper.config.loader (load_uni_config), "
+            "Use exact paths: app.services.scraper.config.loader (load_uni_config, load_uni_config_for), "
             "app.services.scraper.config.schema (DeclarativeFieldRule, ExtractionConfig), "
             "app.services.scraper.extractors.declarative_yaml (apply_declarative_rules)."
         )
+
+    # Signature pre-check: catch load_uni_config() called without its required keyword-only args
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.id if isinstance(node.func, ast.Name)
+                else node.func.attr if isinstance(node.func, ast.Attribute)
+                else ""
+            )
+            if fn_name == "load_uni_config":
+                kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                has_star_kw = any(kw.arg is None for kw in node.keywords)
+                missing_kw = {"slug", "name", "scrape_url"} - kw_names
+                if not has_star_kw and (node.args or missing_kw):
+                    return normalized, (
+                        "Generated test calls load_uni_config() with wrong arguments "
+                        f"(missing required keyword-only args: {', '.join(sorted(missing_kw)) or 'must be keyword-only'}). "
+                        "Use load_uni_config_for('<slug>') or "
+                        "load_uni_config(slug='...', name='...', scrape_url='...', create_missing_stub=False)."
+                    )
     return normalized, None
 
 

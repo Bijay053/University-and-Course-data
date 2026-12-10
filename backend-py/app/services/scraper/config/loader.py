@@ -558,6 +558,30 @@ def _extract_admin_config(db_cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in admin_cfg.items() if not k.startswith("_")}
 
 
+def load_uni_config_for(
+    slug_or_id: str | int,
+    *,
+    scrape_url: str = "",
+    name: str = "",
+) -> UniConfig:
+    """Convenience helper to load a tracked per-university YAML config by slug or university_id."""
+    if isinstance(slug_or_id, int):
+        return load_uni_config(
+            slug=f"uni_{slug_or_id}",
+            name=name or f"University {slug_or_id}",
+            scrape_url=scrape_url or f"https://uni-{slug_or_id}.example/",
+            university_id=slug_or_id,
+            create_missing_stub=False,
+        )
+    slug = str(slug_or_id).strip().lower()
+    return load_uni_config(
+        slug=slug,
+        name=name or slug,
+        scrape_url=scrape_url or f"https://www.{slug}.example/",
+        create_missing_stub=False,
+    )
+
+
 def load_uni_config(
     *,
     slug: str,
