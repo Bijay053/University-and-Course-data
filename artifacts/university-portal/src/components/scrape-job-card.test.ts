@@ -1118,4 +1118,44 @@ describe("SearchStax provider discovery recovery", () => {
     expect(await screen.findByText(/\(8m 0?[4-9]s\)/)).toBeTruthy();
     expect(sessionStorage.getItem("scrape_slot_16_jobId")).toBe("cross-browser-job");
   });
+
+  it("computes consistent remaining ETA from server log createdAt across reconnecting browsers", async () => {
+    const nowMs = Date.now();
+    const jobStartedIso = new Date(nowMs - 8 * 60 * 1000).toISOString();
+    // Extraction started 5m ago (100 of 400 done -> 300 left -> ~15m left)
+    const firstExtractIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+    const latestProgressIso = new Date(nowMs - 2 * 1000).toISOString();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/scrape/status/eta-sync-job")) {
+        return jsonResponse({
+          status: "running",
+          universityId: 101,
+          universityName: "Coventry University",
+          url: "https://www.coventry.ac.uk/course-structure",
+          startedAt: jobStartedIso,
+          current: 100,
+          total: 400,
+          logs: [
+            { event: "progress", current: 1, total: 400, createdAt: firstExtractIso },
+            { event: "progress", current: 100, total: 400, createdAt: latestProgressIso },
+          ],
+          logIndex: 2,
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    render(React.createElement(ScrapeJobCard, {
+      slotId: 17,
+      slotIndex: 0,
+      universities: [],
+      initialJobId: "eta-sync-job",
+      initialStartedAt: jobStartedIso,
+      onReviewReady: () => undefined,
+    }));
+
+    // Must show ~15m left (derived from server firstExtractIso), NOT ~0s left from local Date.now()
+    expect(await screen.findByText(/~1[45]m \d+s left/)).toBeTruthy();
+  });
 });

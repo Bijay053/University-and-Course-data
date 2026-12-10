@@ -31,6 +31,7 @@ import {
 type UniOption = { id: number; name: string; scrapeUrl?: string | null; feePageUrl?: string | null; requirementsPageUrl?: string | null };
 type ScrapeLog = {
   event: string; message?: string; current?: number; total?: number; phase?: string;
+  createdAt?: string | null;
   totalFound?: number; imported?: number; skipped?: number; errors?: number;
   kind?: string; drop_pct?: number; dropped_sample?: string[];
   dropped?: number; kept?: number;
@@ -1804,11 +1805,21 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
           if (progressLog) {
             const cur = progressLog.current ?? 0;
             setProgress({ current: cur, total: progressLog.total! });
-            // Record the moment extraction actually starts (first course done).
-            // Discovery can take many minutes; using job startTime for ETA inflates
-            // per-course rate by the full discovery overhead.
-            if (cur > 0 && extractionStartRef.current === null) {
-              extractionStartRef.current = Date.now();
+            // Anchor extraction start to the server's earliest extraction/progress
+            // log timestamp so every browser/tab computes the exact same ETA
+            // instead of using local tab-open Date.now().
+            const firstExtractLog = data.logs.find(
+              (l) =>
+                (l.event === "progress" && (l.current ?? 0) > 0) ||
+                l.phase === "extract",
+            );
+            const serverExtractMs = parseServerTimestampMs(firstExtractLog?.createdAt);
+            if (serverExtractMs !== null) {
+              if (extractionStartRef.current === null || serverExtractMs < extractionStartRef.current) {
+                extractionStartRef.current = serverExtractMs;
+              }
+            } else if (cur > 0 && extractionStartRef.current === null) {
+              extractionStartRef.current = serverStartMs ?? Date.now();
             }
           }
 
