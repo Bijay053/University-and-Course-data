@@ -292,9 +292,18 @@ def test_mid_run_zero_staged_skips_cpd_noise_and_routes_uwl_intake_unconfirmed()
     assert "Campus Map" not in loc_f["foundInDom"]["snippet"]
     assert "Coventry Main Campus" in loc_f["foundInDom"]["snippet"]
 
+    de_html = """
+    <html lang="de"><body>
+      <dl>
+        <dt>Studiengebühren</dt><dd>12.500,00 € pro Jahr</dd>
+        <dt>Regelstudienzeit</dt><dd>6 Semester Vollzeit</dd>
+        <dt>Studienbeginn</dt><dd>Oktober 2027</dd>
+      </dl>
+    </body></html>
+    """
     de_diag = evidence_diff.diagnose_held_fields(
         [{"key": "p0", "url": "https://www.tum.de/studium/bachelor/informatik",
-          "html": COUNTRY_EVAL_CASES[-1]["html"],
+          "html": de_html,
           "heldReasons": ["fee_unconfirmed", "duration_unconfirmed", "intake_unconfirmed"]}],
         {},
     )
