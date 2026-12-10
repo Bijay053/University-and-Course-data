@@ -73,7 +73,29 @@ def release_token(repair: AssistantCodeRepair, secret: str) -> str:
     return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
+def _can_continue(repair: AssistantCodeRepair) -> bool:
+    """True when a failed repair has a resumable checkpoint below hard ceilings."""
+    from app.config import settings
+    if repair.status != "failed":
+        return False
+    diag = repair.diagnosis or {}
+    cp = diag.get("checkpoint") or {}
+    cost = diag.get("cost") or {}
+    tokens_used = int(cp.get("tokensUsed", cost.get("tokens", 0)) or 0)
+    usd_used = float(cp.get("usdUsed", cost.get("usd", 0.0)) or 0.0)
+    hard_tokens = int(getattr(settings, "assistant_code_repair_hard_token_ceiling", 1_500_000))
+    hard_usd = float(getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00))
+    if tokens_used >= hard_tokens or usd_used >= hard_usd:
+        return False
+    # Resumable if we have a checkpoint OR the error was a budget/timeout/worker stop
+    if cp:
+        return True
+    err = (repair.error or "").lower()
+    return any(tok in err for tok in ("token cap", "cost cap", "timed out", "timeout", "worker stopped"))
+
+
 def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
+    from app.config import settings
     validation = repair.validation or {}
     diagnosis = repair.diagnosis or {}
     req = repair.request or {}
@@ -86,6 +108,15 @@ def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
             or (repair.status in {"released", "completed"} and repair.release_revision and not release.get("rollbackId"))
         )
     )
+    cost = diagnosis.get("cost")
+    if isinstance(cost, dict):
+        cost = {
+            **cost,
+            "tokenCap": int(cost.get("tokenCap") or req.get("tokenCap") or getattr(settings, "assistant_code_repair_max_llm_tokens", 600_000)),
+            "hardTokenCeiling": int(cost.get("hardTokenCeiling") or getattr(settings, "assistant_code_repair_hard_token_ceiling", 1_500_000)),
+            "usdCap": float(cost.get("usdCap") or req.get("usdCap") or getattr(settings, "assistant_code_repair_max_usd", 5.00)),
+            "hardUsdCeiling": float(cost.get("hardUsdCeiling") or getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00)),
+        }
     return {
         "id": repair.id,
         "field": repair.field,
@@ -99,7 +130,9 @@ def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
         "diagnosis": repair.diagnosis,
         "summary": diagnosis.get("summary"),
         "developerBrief": diagnosis.get("developerBrief"),
-        "cost": diagnosis.get("cost"),
+        "cost": cost,
+        "checkpoint": diagnosis.get("checkpoint"),
+        "sharedGateScope": diagnosis.get("sharedGateScope"),
         "crossUniversity": validation.get("crossUniversity"),
         "patch": repair.patch,
         "patchSha256": repair.patch_sha256,
@@ -113,6 +146,7 @@ def public(repair: AssistantCodeRepair, *, can_release: bool = False) -> dict:
         "reextraction": repair.reextraction,
         "canRelease": bool(can_release and repair.status == "passed"),
         "canRollback": can_rollback,
+        "canContinue": _can_continue(repair),
         "audit": {
             "actorId": repair.actor_id,
             "approvedBy": repair.approved_by,
@@ -174,6 +208,19 @@ async def start(service, thread_id: str, ctx: dict, found: list[dict], *, report
         ).order_by(AssistantCodeRepair.created_at.desc()).limit(1))).scalar_one_or_none()
         if existing:
             return {"id": existing.id, "field": field, "rung": decision.rung, "reused": True}
+        # Shared-gate repairs (application_policy.py / eligibility) affect multiple
+        # universities; reuse an already-running cross-university repair instead of
+        # launching duplicate concurrent repairs per university.
+        if decision.rung == "code_repair" and field == "eligibility":
+            shared_existing = (await db.execute(select(AssistantCodeRepair).where(
+                AssistantCodeRepair.field == "eligibility",
+                AssistantCodeRepair.status.in_(ACTIVE | RELEASING),
+            ).order_by(AssistantCodeRepair.created_at.desc()).limit(1))).scalar_one_or_none()
+            if shared_existing:
+                return {
+                    "id": shared_existing.id, "field": field, "rung": decision.rung,
+                    "reused": True, "crossUniversityShared": True,
+                }
         max_concurrent = int(getattr(settings, "assistant_code_repair_max_concurrent", 3))
         active_total = await db.scalar(select(func.count()).select_from(AssistantCodeRepair).where(
             AssistantCodeRepair.status.in_(ACTIVE | RELEASING)
@@ -604,20 +651,38 @@ def _build_plain_english_summary(
 
 
 async def run(repair_id: str) -> None:
+    from app.config import settings
     from app.database import AsyncSessionLocal
     from app.models import University
     from app.models.audit import CourseAuditLog
     started_at = time.monotonic()
-    cost_state = {"tokens": 0, "usd": 0.0}
     async with AsyncSessionLocal() as db:
         repair = (await db.execute(select(AssistantCodeRepair).where(
             AssistantCodeRepair.id == repair_id).with_for_update(skip_locked=True))).scalar_one_or_none()
         if not repair or repair.status != "queued":
             return
-        req = repair.request or {}
+        req = dict(repair.request or {})
+        prev_diag = dict(repair.diagnosis or {})
+        prev_cp = dict(prev_diag.get("checkpoint") or {})
+        resumed_count = int(req.get("resumedCount") or prev_cp.get("resumedCount") or 0)
+        token_cap = int(req.get("tokenCap") or getattr(settings, "assistant_code_repair_max_llm_tokens", 600_000))
+        usd_cap = float(req.get("usdCap") or getattr(settings, "assistant_code_repair_max_usd", 5.00))
+        hard_token_ceiling = int(getattr(settings, "assistant_code_repair_hard_token_ceiling", 1_500_000))
+        hard_usd_ceiling = float(getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00))
+        cost_state = {
+            "tokens": int(prev_cp.get("tokensUsed") or (prev_diag.get("cost") or {}).get("tokens") or 0),
+            "usd": float(prev_cp.get("usdUsed") or (prev_diag.get("cost") or {}).get("usd") or 0.0),
+            "tokenCap": min(token_cap, hard_token_ceiling),
+            "hardTokenCeiling": hard_token_ceiling,
+            "usdCap": min(usd_cap, hard_usd_ceiling),
+            "hardUsdCeiling": hard_usd_ceiling,
+        }
         rung = req.get("rung") or "code_repair"
         report_text = str(req.get("report") or "")
-        await _update(db, repair, status="diagnosing", phase="Loading stored source pages")
+        await _update(db, repair, status="diagnosing", phase=(
+            f"Resuming repair from attempt {prev_cp.get('attempt', 0)} (loading stored source pages)"
+            if prev_cp else "Loading stored source pages"
+        ))
         university = await db.get(University, repair.university_id)
         work = Path(tempfile.mkdtemp(prefix="code-repair-inputs-"))
         boxes = []
@@ -699,14 +764,42 @@ async def run(repair_id: str) -> None:
                 await reextract(repair.id, allow_current=True)
                 return
 
+            # Detect shared-gate scope (e.g. application_policy.py affecting multiple
+            # universities with *_unconfirmed holds) so one cross-university repair
+            # tests and protects all co-affected institutions.
+            is_shared_gate = bool(
+                rung == "code_repair"
+                and (
+                    any(f in cross_replay.SHARED_GATE_FILES for f in allowed)
+                    or repair.field == "eligibility"
+                    or re.search(r"_unconfirmed|application_policy", report_text, re.I)
+                )
+            )
+            co_affected_unis: list[dict] = []
+            if is_shared_gate:
+                co_affected_unis = await cross_replay.find_shared_gate_affected_universities(
+                    db, exclude_university_id=university.id,
+                )
+                if co_affected_unis:
+                    db_evidence["sharedGateCoAffectedUniversities"] = co_affected_unis
+                    diagnosis["sharedGateScope"] = {
+                        "sharedFiles": [f for f in allowed if f in cross_replay.SHARED_GATE_FILES],
+                        "primaryUniversity": university.name,
+                        "coAffectedUniversities": co_affected_unis,
+                    }
+
             # Collect cross-university snapshots for Rung-3 code repairs (mandatory gate).
             cross_entries = []
             cross_baseline = None
             if rung == "code_repair":
                 await _update(db, repair, diagnosis=diagnosis, base_revision=base_revision,
-                              phase="Collecting cross-university snapshots for the replay gate")
+                              phase=(
+                                  f"Collecting cross-university snapshots ({len(co_affected_unis)} co-affected + general replay gate)"
+                                  if co_affected_unis else "Collecting cross-university snapshots for the replay gate"
+                              ))
                 cross_entries = await cross_replay.collect_cross_university_pages(
                     db, exclude_university_id=university.id, inputs=work,
+                    priority_university_ids=[u["universityId"] for u in co_affected_unis],
                 )
                 cross_baseline = await asyncio.to_thread(
                     cross_replay.run_cross_replay, base_box, cross_entries,
@@ -723,8 +816,32 @@ async def run(repair_id: str) -> None:
                                     + base_tests["output"][-400:])
                 return
 
-            feedback, outcome, draft_result, files = None, None, None, {}
-            for attempt in range(1, MAX_ATTEMPTS + 1):
+            start_attempt = int(prev_cp.get("attempt") or 0) + 1
+            max_attempt = start_attempt + MAX_ATTEMPTS - 1
+            feedback = prev_cp.get("feedback")
+            previous_edits = prev_cp.get("lastEdits") or repair.edits or None
+            outcome, draft_result, files = None, None, {}
+            stop_reason: str | None = None
+
+            def _make_checkpoint(att: int, reason: str | None = None) -> dict:
+                return {
+                    "attempt": att,
+                    "feedback": (feedback or "")[:6000] if feedback else None,
+                    "lastEdits": (draft_result or {}).get("edits") or previous_edits or [],
+                    "lastDiagnosis": (draft_result or {}).get("diagnosis") or prev_cp.get("lastDiagnosis") or "",
+                    "lastExplanation": (draft_result or {}).get("explanation") or prev_cp.get("lastExplanation") or "",
+                    "tokensUsed": int(cost_state.get("tokens", 0)),
+                    "usdUsed": float(cost_state.get("usd", 0.0)),
+                    "tokenCap": int(cost_state.get("tokenCap", token_cap)),
+                    "usdCap": float(cost_state.get("usdCap", usd_cap)),
+                    "hardTokenCeiling": hard_token_ceiling,
+                    "hardUsdCeiling": hard_usd_ceiling,
+                    "stopReason": reason,
+                    "resumedCount": resumed_count,
+                    "updatedAt": now().isoformat(),
+                }
+
+            for attempt in range(start_attempt, max_attempt + 1):
                 await _update(db, repair, status="drafting", phase=f"Drafting a fix (attempt {attempt})")
                 from app.services.code_repair.drafting import RepairBudgetExceeded, draft
                 try:
@@ -733,16 +850,23 @@ async def run(repair_id: str) -> None:
                         allowed, feedback, report=report_text, rung=rung, cost_state=cost_state,
                         git_history=git_history, db_evidence=db_evidence,
                         server_tracebacks=server_tracebacks,
+                        token_cap=token_cap, usd_cap=usd_cap,
+                        previous_edits=previous_edits,
                     )
                 except RepairBudgetExceeded as exc:
+                    stop_reason = "cost_cap" if "cost cap" in str(exc).lower() else "token_cap"
                     outcome = {"passed": False, "reasons": [str(exc)]}
+                    diagnosis["checkpoint"] = _make_checkpoint(attempt - 1, stop_reason)
                     break
                 if not draft_result["edits"]:
                     feedback = None
+                    stop_reason = "no_edits"
                     outcome = {"passed": False, "reasons": [
                         "No safe automatic fix was drafted: " + (draft_result["explanation"] or
                                                                  draft_result["diagnosis"])[:400]]}
+                    diagnosis["checkpoint"] = _make_checkpoint(attempt, stop_reason)
                     break
+                previous_edits = draft_result["edits"]
                 await _update(db, repair, status="validating",
                               phase=f"Testing the drafted fix in a sandbox (attempt {attempt})")
                 box = await asyncio.to_thread(sandbox_mod.create)
@@ -753,6 +877,9 @@ async def run(repair_id: str) -> None:
                 except sandbox_mod.EditRejected as exc:
                     feedback = str(exc)
                     outcome = {"passed": False, "reasons": [str(exc)]}
+                    diagnosis["checkpoint"] = _make_checkpoint(attempt, "edit_rejected")
+                    diagnosis["cost"] = {**cost_state, "elapsedSeconds": round(time.monotonic() - started_at, 2)}
+                    await _update(db, repair, diagnosis=diagnosis)
                     continue
                 patched = await asyncio.to_thread(_replay, box, spec_path, work / f"patched{attempt}.json")
                 new_tests = await asyncio.to_thread(run_suites, box, suites, f"patched{attempt}")
@@ -783,6 +910,7 @@ async def run(repair_id: str) -> None:
                 outcome["attempt"] = attempt
                 outcome["isolation"] = patched.get("isolation")
                 if outcome["passed"]:
+                    diagnosis["checkpoint"] = _make_checkpoint(attempt, "passed")
                     break
                 fb_parts = list(outcome["reasons"])
                 if new_tests.get("failed"):
@@ -790,6 +918,10 @@ async def run(repair_id: str) -> None:
                 if gen_result and not gen_result.get("passed") and gen_result.get("reason"):
                     fb_parts.append("Generated test error:\n" + str(gen_result["reason"])[-2500:])
                 feedback = "\n\n".join(fb_parts)
+                stop_reason = "attempts_exhausted" if attempt == max_attempt else "validation_failed"
+                diagnosis["checkpoint"] = _make_checkpoint(attempt, stop_reason)
+                diagnosis["cost"] = {**cost_state, "elapsedSeconds": round(time.monotonic() - started_at, 2)}
+                await _update(db, repair, diagnosis=diagnosis, edits=draft_result["edits"])
 
             elapsed = time.monotonic() - started_at
             diagnosis["model"] = {k: draft_result.get(k) for k in ("diagnosis", "explanation", "risk", "risk_reason")} if draft_result else None
@@ -848,10 +980,70 @@ def _slug(university) -> str:
     return re.sub(r"[^a-z0-9]", "", host.split(".")[0].lower())
 
 
-# ── 3. owner release approval ───────────────────────────────────────────────
+# ── 3. owner release approval & checkpoint resume ───────────────────────────
 
 class ReleaseRefused(ValueError):
     pass
+
+
+async def continue_repair(db, repair_id: str, actor: dict | None = None) -> AssistantCodeRepair:
+    """Resume a failed/budget-capped repair from its last checkpoint instead of starting over."""
+    from app.config import settings
+    from app.models.audit import CourseAuditLog
+    repair = (await db.execute(select(AssistantCodeRepair).where(
+        AssistantCodeRepair.id == repair_id).with_for_update())).scalar_one_or_none()
+    if not repair:
+        raise LookupError("Code repair not found.")
+    if not _can_continue(repair):
+        raise ReleaseRefused(
+            "This repair cannot be continued (either it is not stopped/failed, or it has reached the hard budget ceiling)."
+        )
+    req = dict(repair.request or {})
+    diag = dict(repair.diagnosis or {})
+    cp = dict(diag.get("checkpoint") or {})
+    cost = dict(diag.get("cost") or {})
+    tokens_used = int(cp.get("tokensUsed", cost.get("tokens", 0)) or 0)
+    usd_used = float(cp.get("usdUsed", cost.get("usd", 0.0)) or 0.0)
+    hard_tokens = int(getattr(settings, "assistant_code_repair_hard_token_ceiling", 1_500_000))
+    hard_usd = float(getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00))
+    token_grant = int(getattr(settings, "assistant_code_repair_continue_token_grant", 400_000))
+    usd_grant = float(getattr(settings, "assistant_code_repair_continue_usd_grant", 4.00))
+    prev_token_cap = int(req.get("tokenCap") or getattr(settings, "assistant_code_repair_max_llm_tokens", 600_000))
+    prev_usd_cap = float(req.get("usdCap") or getattr(settings, "assistant_code_repair_max_usd", 5.00))
+    new_token_cap = min(max(prev_token_cap, tokens_used) + token_grant, hard_tokens)
+    new_usd_cap = min(round(max(prev_usd_cap, usd_used) + usd_grant, 2), hard_usd)
+    resumed_count = int(req.get("resumedCount") or cp.get("resumedCount") or 0) + 1
+    last_attempt = int(cp.get("attempt") or 0)
+    req.update({
+        "tokenCap": new_token_cap,
+        "usdCap": new_usd_cap,
+        "resumedCount": resumed_count,
+    })
+    repair.request = req
+    repair.status = "queued"
+    repair.error = None
+    repair.phase = (
+        f"Resuming repair from attempt {last_attempt} "
+        f"(budget {new_token_cap:,} tokens / ${new_usd_cap:.2f}; hard ceiling {hard_token_ceiling_str(hard_tokens)})"
+    )
+    repair.updated_at = now()
+    if hasattr(db, "add"):
+        db.add(CourseAuditLog(
+            field_key="assistant_code_repair",
+            action="code_repair_continued",
+            old_value=json.dumps({"attempt": last_attempt, "tokensUsed": tokens_used, "usdUsed": usd_used}),
+            new_value=json.dumps({"repairId": repair.id, "tokenCap": new_token_cap, "usdCap": new_usd_cap, "resumedCount": resumed_count}),
+            reason=f"Continued code repair {repair.id} from checkpoint attempt {last_attempt}",
+            actor=str((actor or {}).get("id") or repair.actor_id),
+        ))
+    await db.commit()
+    from app.tasks.code_repair_tasks import run_code_repair
+    run_code_repair.apply_async(args=[repair.id], countdown=1)
+    return repair
+
+
+def hard_token_ceiling_str(tokens: int) -> str:
+    return f"{tokens:,} tokens"
 
 
 async def approve_release(db, repair_id: str, actor: dict, expected_sha: str) -> AssistantCodeRepair:

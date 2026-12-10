@@ -128,6 +128,7 @@ def build_prompt(
     git_history: str = "",
     db_evidence: dict | None = None,
     server_tracebacks: str = "",
+    previous_edits: list[dict] | None = None,
 ) -> str:
     parts = [
         f"Repair rung: {rung}",
@@ -167,6 +168,10 @@ def build_prompt(
     for path, text in files.items():
         parts.append(f"===== FILE {path} =====")
         parts.append(_select_file_windows(text, report, field))
+    if previous_edits:
+        parts.append("")
+        parts.append("Last checkpointed edits (resuming from previous attempt — iterate from these instead of starting over):")
+        parts.append(json.dumps(previous_edits, default=str)[:5000])
     if feedback:
         parts.append("")
         parts.append("Your previous attempt was rejected by the sandbox (fix these exact errors):\n" + feedback[:8000])
@@ -187,6 +192,9 @@ async def draft(
     git_history: str = "",
     db_evidence: dict | None = None,
     server_tracebacks: str = "",
+    token_cap: int | None = None,
+    usd_cap: float | None = None,
+    previous_edits: list[dict] | None = None,
 ) -> dict:
     """Return {"diagnosis", "explanation", "risk", "risk_reason", "regression_test", "edits", "usage"}."""
     from app.config import settings
@@ -195,15 +203,25 @@ async def draft(
     from app.services.scrape_agent_v2.spend import estimate, rates, reserve, settle
 
     cost = cost_state if cost_state is not None else {"tokens": 0, "usd": 0.0}
-    max_tokens = int(getattr(settings, "assistant_code_repair_max_llm_tokens", 120_000))
-    max_usd = float(getattr(settings, "assistant_code_repair_max_usd", 1.50))
+    default_tokens = int(getattr(settings, "assistant_code_repair_max_llm_tokens", 600_000))
+    hard_tokens = int(getattr(settings, "assistant_code_repair_hard_token_ceiling", 1_500_000))
+    default_usd = float(getattr(settings, "assistant_code_repair_max_usd", 5.00))
+    hard_usd = float(getattr(settings, "assistant_code_repair_hard_usd_ceiling", 15.00))
+    max_tokens = min(int(token_cap) if token_cap else default_tokens, hard_tokens)
+    max_usd = min(float(usd_cap) if usd_cap else default_usd, hard_usd)
+    cost["tokenCap"] = max_tokens
+    cost["hardTokenCeiling"] = hard_tokens
+    cost["usdCap"] = max_usd
+    cost["hardUsdCeiling"] = hard_usd
     if cost["tokens"] >= max_tokens:
         raise RepairBudgetExceeded(
-            f"Repair stopped: per-repair LLM token cap reached ({cost['tokens']:,} / {max_tokens:,} tokens)."
+            f"Repair stopped: per-repair LLM token cap reached ({cost['tokens']:,} / {max_tokens:,} tokens; "
+            f"hard ceiling {hard_tokens:,})."
         )
     if cost["usd"] >= max_usd:
         raise RepairBudgetExceeded(
-            f"Repair stopped: per-repair cost cap reached (${cost['usd']:.4f} / ${max_usd:.2f})."
+            f"Repair stopped: per-repair cost cap reached (${cost['usd']:.4f} / ${max_usd:.2f}; "
+            f"hard ceiling ${hard_usd:.2f})."
         )
 
     from app.services.code_repair.agent_tools import read_git_history, resolve_symbol_context
@@ -215,6 +233,7 @@ async def draft(
         report=report, rung=rung, reference_context=ref_ctx,
         git_history=hist, db_evidence=db_evidence,
         server_tracebacks=server_tracebacks,
+        previous_edits=previous_edits,
     )
     client = _client()
     if client is None:

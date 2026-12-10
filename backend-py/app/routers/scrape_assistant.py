@@ -996,6 +996,21 @@ class CodeRepairRollbackBody(BaseModel):
     confirm: StrictBool
 
 
+@router.post("/jobs/{job_id}/assistant/code-repairs/{repair_id}/continue")
+async def code_repair_continue(job_id: str, repair_id: str, db: Database, actor: Actor):
+    """Resume a stopped/budget-capped code repair from its last checkpoint."""
+    from app.services.code_repair import workflow
+    await _code_repair(job_id, repair_id, db)
+    await db.rollback()
+    try:
+        repair = await workflow.continue_repair(db, repair_id, actor)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except workflow.ReleaseRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return workflow.public(repair, can_release=await workflow._is_release_admin(db, actor))
+
+
 @router.post("/jobs/{job_id}/assistant/code-repairs/{repair_id}/release")
 async def code_repair_release(job_id: str, repair_id: str, body: CodeRepairReleaseBody,
                               db: Database, actor: Actor):

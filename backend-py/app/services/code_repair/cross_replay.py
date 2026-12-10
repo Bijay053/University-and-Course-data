@@ -21,6 +21,68 @@ from app.services.code_repair import sandbox as sandbox_mod
 
 MAX_CROSS_UNIVERSITIES = 25
 PAGES_PER_CROSS_UNI = 3
+SHARED_GATE_FILES = frozenset({
+    "app/services/scraper/application_policy.py",
+    "app/services/scraper/application_source.py",
+    "app/services/scraper/guards.py",
+})
+
+
+async def find_shared_gate_affected_universities(
+    db,
+    *,
+    exclude_university_id: int | None = None,
+    limit: int = 12,
+) -> list[dict]:
+    """Find universities with recent held/unconfirmed application-policy rows.
+
+    Used when a repair targets a shared gate (e.g. application_policy.py) so one
+    cross-university repair covers every affected institution and guarantees all
+    of them are included in the cross-university replay gate.
+    """
+    from sqlalchemy import text
+    try:
+        rows = (await db.execute(
+            text(
+                """
+                SELECT sc.university_id,
+                       COALESCE(u.name, 'University ' || sc.university_id::text) AS uni_name,
+                       COUNT(*) AS held_count,
+                       ARRAY_REMOVE(ARRAY_AGG(DISTINCT r.reason), NULL) AS sample_reasons
+                FROM scraped_courses sc
+                JOIN universities u ON u.id = sc.university_id
+                LEFT JOIN LATERAL jsonb_array_elements_text(
+                    CASE
+                        WHEN jsonb_typeof(sc.application_hold_reasons) = 'array'
+                        THEN sc.application_hold_reasons
+                        ELSE '[]'::jsonb
+                    END
+                ) AS r(reason) ON TRUE
+                WHERE sc.status IN ('pending', 'review', 'pending_review')
+                  AND (
+                    sc.application_status = 'held'
+                    OR COALESCE(r.reason, '') LIKE '%_unconfirmed'
+                  )
+                  AND (:exclude_id IS NULL OR sc.university_id != :exclude_id)
+                GROUP BY sc.university_id, u.name
+                ORDER BY held_count DESC
+                LIMIT :lim
+                """
+            ),
+            {"exclude_id": exclude_university_id, "lim": limit},
+        )).all()
+    except Exception:
+        return []
+    out: list[dict] = []
+    for uid, uni_name, held_count, sample_reasons in rows:
+        reasons = [str(r) for r in (sample_reasons or []) if r][:6]
+        out.append({
+            "universityId": int(uid),
+            "universityName": str(uni_name),
+            "heldCount": int(held_count),
+            "sampleReasons": reasons,
+        })
+    return out
 
 
 async def collect_cross_university_pages(
@@ -30,13 +92,14 @@ async def collect_cross_university_pages(
     inputs: Path,
     max_universities: int = MAX_CROSS_UNIVERSITIES,
     pages_per_uni: int = PAGES_PER_CROSS_UNI,
+    priority_university_ids: list[int] | None = None,
 ) -> list[dict]:
     """Load bounded retained HTML snapshots across every other university with snapshots."""
     from app.models import University
     from app.models.page_snapshot import PageSnapshot
     from app.services.snapshot_store import download_snapshot
 
-    uni_ids = (await db.execute(
+    recent_ids = list((await db.execute(
         select(PageSnapshot.university_id)
         .where(
             PageSnapshot.university_id != exclude_university_id,
@@ -46,7 +109,18 @@ async def collect_cross_university_pages(
         .group_by(PageSnapshot.university_id)
         .order_by(func.max(PageSnapshot.fetched_at).desc())
         .limit(max_universities)
-    )).scalars().all()
+    )).scalars().all())
+
+    # Guarantee co-affected universities (e.g. shared application_policy.py holds)
+    # are placed first in the cross-university replay cohort.
+    ordered_ids: list[int] = []
+    for uid in (priority_university_ids or []):
+        if uid != exclude_university_id and uid not in ordered_ids:
+            ordered_ids.append(uid)
+    for uid in recent_ids:
+        if uid not in ordered_ids:
+            ordered_ids.append(uid)
+    uni_ids = ordered_ids[:max_universities]
 
     if not uni_ids:
         return []

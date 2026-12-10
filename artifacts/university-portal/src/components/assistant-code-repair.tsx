@@ -22,7 +22,19 @@ export type CodeRepair = {
     rung?: string; rungLabel?: string; cause?: string; explanation?: string;
     filesChanged?: string[]; risk?: string; riskReason?: string;
     crossUniversity?: { universitiesChecked: number; pagesReplayed: number; droppedEligible: number; newWrongValues: number; passed: boolean };
-    cost?: { tokens: number; usd: number; elapsedSeconds: number };
+    cost?: { tokens: number; usd: number; elapsedSeconds: number; tokenCap?: number; hardTokenCeiling?: number; usdCap?: number; hardUsdCeiling?: number };
+  } | null;
+  cost?: {
+    tokens: number; usd: number; elapsedSeconds?: number;
+    tokenCap?: number; hardTokenCeiling?: number; usdCap?: number; hardUsdCeiling?: number;
+  } | null;
+  checkpoint?: {
+    attempt: number; tokensUsed: number; usdUsed?: number; tokenCap?: number;
+    hardTokenCeiling?: number; stopReason?: string | null; resumedCount?: number;
+  } | null;
+  sharedGateScope?: {
+    sharedFiles?: string[]; primaryUniversity?: string;
+    coAffectedUniversities?: { universityId: number; universityName: string; heldCount: number; sampleReasons?: string[] }[];
   } | null;
   developerBrief?: { blockedBy: string; details: string; acceptanceCriteria: string[]; category: string; markdown: string } | null;
   patch: string | null; patchSha256: string | null; files: string[];
@@ -34,6 +46,7 @@ export type CodeRepair = {
   reextraction: { updated: number; rows: { rowId: number; status: string; detail?: string }[] } | null;
   canRelease: boolean;
   canRollback?: boolean;
+  canContinue?: boolean;
 };
 
 const RUNNING = new Set(["queued", "diagnosing", "drafting", "validating", "release_approved", "releasing", "released", "reextracting"]);
@@ -115,9 +128,25 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
     finally { if (mounted.current) setBusy(false); }
   };
 
+  const continueRepair = async () => {
+    if (!repair) return;
+    setBusy(true); setError("");
+    try {
+      const response = await fetch(`${url}/continue`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+      });
+      if (!response.ok) throw new Error(await getFetchErrorMessage(response));
+      const value = await readResponseJson<CodeRepair>(response);
+      if (value && mounted.current) { setRepair(value); setPollGeneration((n) => n + 1); }
+    } catch (e) { if (mounted.current) setError(String(e instanceof Error ? e.message : e)); }
+    finally { if (mounted.current) setBusy(false); }
+  };
+
   const v = repair?.validation;
   const cross = repair?.summary?.crossUniversity ?? v?.crossUniversity;
   const brief = repair?.developerBrief;
+  const costInfo = repair?.cost ?? repair?.summary?.cost;
+  const sharedScope = repair?.sharedGateScope;
   return (
     <section className="mt-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-[12.5px] text-slate-900"
       aria-label="Scraper code repair" data-testid={`code-repair-${repairRef.id}`}>
@@ -153,9 +182,28 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
         <p className="mt-1 text-[11.5px] text-slate-700">
           <span className="font-medium">Risk: </span>{repair.summary.risk}
           {repair.summary.riskReason ? ` — ${repair.summary.riskReason}` : ""}
-          {repair.summary.cost ? ` · Cost: $${repair.summary.cost.usd.toFixed(4)} (${repair.summary.cost.tokens.toLocaleString()} tokens, ${repair.summary.cost.elapsedSeconds}s)` : ""}
         </p>
       )}
+      {costInfo && (
+        <p className="mt-1 text-[11.5px] text-slate-700" data-testid={`code-repair-cost-${repairRef.id}`}>
+          <span className="font-medium">Cost: </span>
+          ${Number(costInfo.usd ?? 0).toFixed(4)}
+          {" · "}
+          {Number(costInfo.tokens ?? 0).toLocaleString()}
+          {costInfo.tokenCap ? ` / ${Number(costInfo.tokenCap).toLocaleString()}` : ""} tokens
+          {costInfo.hardTokenCeiling ? ` (ceiling ${Number(costInfo.hardTokenCeiling).toLocaleString()})` : ""}
+          {typeof costInfo.elapsedSeconds === "number" ? ` · ${costInfo.elapsedSeconds}s` : ""}
+          {repair?.checkpoint?.attempt ? ` · Checkpoint attempt ${repair.checkpoint.attempt}` : ""}
+        </p>
+      )}
+      {sharedScope?.coAffectedUniversities?.length ? (
+        <p className="mt-1 text-[11.5px] text-slate-700" data-testid={`code-repair-shared-gate-${repairRef.id}`}>
+          <span className="font-medium">Cross-university shared gate: </span>
+          covers {sharedScope.primaryUniversity ? `${sharedScope.primaryUniversity}, ` : ""}
+          {sharedScope.coAffectedUniversities.slice(0, 6).map(u => `${u.universityName} (${u.heldCount} held)`).join(", ")}
+          {sharedScope.coAffectedUniversities.length > 6 ? ` + ${sharedScope.coAffectedUniversities.length - 6} more` : ""}
+        </p>
+      ) : null}
       {cross && (
         <p className="mt-1 text-[11.5px] text-slate-700" data-testid={`code-repair-cross-${repairRef.id}`}>
           Cross-university replay: {cross.universitiesChecked} universities · {cross.pagesReplayed} snapshots · {cross.newWrongValues} new wrong value(s) · {cross.droppedEligible} dropped eligible course(s)
@@ -193,6 +241,10 @@ export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repai
       </p>}
       {repair?.status === "passed" && !repair.canRelease && <p className="mt-2 text-slate-700">An admin or portal owner must release this fix before it affects scraping.</p>}
       <div className="mt-2 flex flex-wrap gap-2">
+        {repair?.canContinue && (
+          <Button size="sm" variant="outline" className="h-8 text-[12px]" disabled={busy} onClick={() => void continueRepair()}
+            data-testid={`button-continue-code-repair-${repairRef.id}`}>Continue repair</Button>
+        )}
         {repair?.canRelease && (
           <Button size="sm" className="h-8 text-[12px]" disabled={busy} onClick={() => setConfirming(true)}
             data-testid={`button-release-code-repair-${repairRef.id}`}>Approve release</Button>

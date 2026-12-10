@@ -51,8 +51,12 @@ class Settings(BaseSettings):
     # Drafting and validation never change live code; release needs admin/owner approval.
     assistant_code_repair_enabled: bool = True
     assistant_code_repair_max_concurrent: int = 3
-    assistant_code_repair_max_llm_tokens: int = 120_000
-    assistant_code_repair_max_usd: float = 1.50
+    assistant_code_repair_max_llm_tokens: int = 600_000
+    assistant_code_repair_hard_token_ceiling: int = 1_500_000
+    assistant_code_repair_continue_token_grant: int = 400_000
+    assistant_code_repair_max_usd: float = 5.00
+    assistant_code_repair_hard_usd_ceiling: float = 15.00
+    assistant_code_repair_continue_usd_grant: float = 4.00
     assistant_code_repair_max_browser_minutes: float = 5.0
     assistant_document_uploads_enabled: bool = False
     scrape_agent_v2_user_ids: str = ""

@@ -462,6 +462,39 @@ async def investigate(thread_id: str, turn_id: str):
                 from app.services import assistant_published_repair
                 from app.services.code_repair import ladder as repair_ladder, workflow as code_repair_wf
                 _prompt_txt = requested["content"] or ""
+                # Staff or assistant can resume a budget-capped / timed-out code repair
+                # from its last checkpoint instead of starting over.
+                if re.search(r"\b(?:continue|resume)\s+(?:this\s+|the\s+|last\s+)?(?:code\s+)?repair\b", _prompt_txt, re.I):
+                    ctx = await context(claimed_thread.job_id)
+                    from app.models.code_repair import AssistantCodeRepair
+                    async with AsyncSessionLocal() as _cont_db:
+                        latest = (await _cont_db.execute(
+                            select(AssistantCodeRepair)
+                            .where(
+                                AssistantCodeRepair.university_id == ctx["university_id"],
+                                AssistantCodeRepair.status == "failed",
+                            )
+                            .order_by(AssistantCodeRepair.updated_at.desc())
+                            .limit(5)
+                        )).scalars().all()
+                        target_rep = next((r for r in latest if code_repair_wf._can_continue(r)), None)
+                        if target_rep is not None:
+                            actor_id = int(claimed_thread.actor_id or 0)
+                            resumed = await code_repair_wf.continue_repair(
+                                _cont_db, target_rep.id, {"id": actor_id},
+                            )
+                            code_ref = {"id": resumed.id, "field": resumed.field, "reused": True}
+                            reply_text = (
+                                f"Resuming repair **{resumed.id[:12]}** from its last checkpoint "
+                                f"({resumed.phase}). Progress and updated cost are shown below."
+                            )
+                            await finish_turn(
+                                service, thread_id, turn_id, run_id,
+                                answer=reply_text,
+                                actions=[],
+                                evidence={"codeRepair": code_ref},
+                            )
+                            return
                 _pub_detected = assistant_published_repair.detect_published_eligibility_report(_prompt_txt)
                 _bug_intent = bool(_pub_detected) or bool(re.search(
                     r"\b(?:regression|bug\s+in|broken|zero\s+publishable|every\s+row\s+held|"

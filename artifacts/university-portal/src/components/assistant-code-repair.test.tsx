@@ -122,3 +122,37 @@ it("renders structured developer brief for escalated out-of-scope reports", asyn
   expect(brief.textContent).toContain("Acceptance Criteria:");
   expect(screen.queryByTestId("button-release-code-repair-esc1")).toBeNull();
 });
+
+it("shows cost, shared-gate scope, and Continue repair action when a repair stops on token cap", async () => {
+  const capped: CodeRepair = {
+    ...passed,
+    id: "cov1",
+    status: "failed",
+    phase: "No fix passed validation; nothing was changed",
+    error: "Repair stopped: per-repair LLM token cap reached (174,231 / 600,000 tokens; hard ceiling 1,500,000).",
+    canRelease: false,
+    canContinue: true,
+    cost: { tokens: 174231, usd: 1.1234, tokenCap: 600000, hardTokenCeiling: 1500000, elapsedSeconds: 42 },
+    checkpoint: { attempt: 2, tokensUsed: 174231, tokenCap: 600000, hardTokenCeiling: 1500000, stopReason: "token_cap" },
+    sharedGateScope: {
+      sharedFiles: ["app/services/scraper/application_policy.py"],
+      primaryUniversity: "Coventry University",
+      coAffectedUniversities: [
+        { universityId: 2, universityName: "University of Worcester", heldCount: 88 },
+        { universityId: 3, universityName: "University of West London", heldCount: 64 },
+      ],
+    },
+  };
+  const fetcher = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(json(capped))
+    .mockResolvedValueOnce(json({ ...capped, status: "queued", canContinue: false, error: null, phase: "Resuming repair from attempt 2" }))
+    .mockResolvedValue(json({ ...capped, status: "queued", canContinue: false, error: null }));
+
+  render(<AssistantCodeRepair jobId="job_cov" repairRef={{ id: "cov1", field: "eligibility" }} />);
+  expect((await screen.findByTestId("code-repair-cost-cov1")).textContent).toContain("$1.1234");
+  expect(screen.getByTestId("code-repair-cost-cov1").textContent).toContain("174,231");
+  expect(screen.getByTestId("code-repair-shared-gate-cov1").textContent).toContain("University of Worcester (88 held)");
+  fireEvent.click(screen.getByTestId("button-continue-code-repair-cov1"));
+  await waitFor(() => expect(screen.getByTestId("code-repair-status-cov1").textContent).toBe("Queued"));
+  expect(String(fetcher.mock.calls[1][0])).toContain("/assistant/code-repairs/cov1/continue");
+});
