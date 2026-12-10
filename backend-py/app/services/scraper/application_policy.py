@@ -149,4 +149,11 @@ def publication_block(row):
     if getattr(row, "status", None) in {HOLD, EXCLUDED}:
         return getattr(row, "eligibility_reason", None) or "Application eligibility needs confirmation"
     decision = assess(row)
-    return None if decision["bucket"] == "staged" else ", ".join(decision["reason_codes"])
+    if decision["bucket"] != "staged":
+        return ", ".join(decision["reason_codes"])
+    missing = []
+    if hasattr(row, "degree_level") and not (getattr(row, "degree_level", None) or "").strip():
+        missing.append("degree_level_unconfirmed")
+    if hasattr(row, "category") and not (getattr(row, "category", None) or "").strip():
+        missing.append("category_unconfirmed")
+    return ", ".join(missing) if missing else None

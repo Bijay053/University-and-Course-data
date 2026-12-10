@@ -351,6 +351,35 @@ async def delete_course(
     await db.commit()
 
 
+@router.post("/courses/reverify-published", status_code=status.HTTP_200_OK)
+async def reverify_published_courses_endpoint(
+    body: dict,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+) -> dict:
+    """Re-verify active published courses against their live latest-term pages and update with audit trail."""
+    from app.services.scraper.published_reverify import reverify_published_courses
+
+    university_id = body.get("universityId") or body.get("university_id")
+    if not university_id:
+        raise HTTPException(status_code=400, detail="universityId is required")
+    course_ids = body.get("courseIds") or body.get("course_ids")
+    dry_run = bool(body.get("dryRun", body.get("dry_run", False)))
+    prefer_latest = bool(body.get("preferLatestTerm", body.get("prefer_latest_term", True)))
+    actor = str(user.get("email") or user.get("id") or "staff")
+    try:
+        return await reverify_published_courses(
+            db,
+            university_id=int(university_id),
+            course_ids=[int(cid) for cid in course_ids] if course_ids else None,
+            dry_run=dry_run,
+            prefer_latest_term=prefer_latest,
+            actor=actor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @router.post("/courses/bulk-delete", status_code=status.HTTP_200_OK)
 async def bulk_delete_courses(
     body: dict,

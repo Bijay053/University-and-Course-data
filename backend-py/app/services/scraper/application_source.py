@@ -595,6 +595,19 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
         meta.get("fee_variants") or meta.get("campus_fee_scope") or meta.get("intake_fee_schedules")
     ):
         result.update(bucket="held", reason_codes=["offering_scope_unconfirmed"])
+    # Hold rows explicitly missing degree_level or category so they cannot publish empty.
+    if isinstance(payload, dict) and result["bucket"] != "excluded":
+        missing_tax = []
+        if "degree_level" in payload and not (payload.get("degree_level") or "").strip():
+            missing_tax.append("degree_level_unconfirmed")
+        if "category" in payload and not (payload.get("category") or "").strip():
+            missing_tax.append("category_unconfirmed")
+        if missing_tax:
+            result = {
+                **result,
+                "bucket": "held",
+                "reason_codes": list(dict.fromkeys([*(result.get("reason_codes") or []), *missing_tax])),
+            }
     return sign_proof({**base, **result, "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
@@ -630,6 +643,10 @@ async def _verify_current_source(
     raw, url, _ = await read(row.course_website)
     html = raw.decode("utf-8", errors="replace")
     payload = {**values_of(row), "extraction_method": row.extraction_method}
+    if hasattr(row, "degree_level"):
+        payload["degree_level"] = getattr(row, "degree_level", None)
+    if hasattr(row, "category"):
+        payload["category"] = getattr(row, "category", None)
     merged_evidence = list(candidate_evidence or [])
     # Resolve the staged intake BEFORE rules can overwrite it from a default term.
     # An unresolvable conflict raises before any declarative values are returned.
@@ -675,6 +692,24 @@ async def _verify_current_source(
             "method": "application.entry_term", "selected": True,
             "decision_status": "selected",
         })
+
+    # Derive missing degree_level / category from the course name and verified page
+    # so rows with classifiable titles (e.g. BSc, MLaw, HTQ) are populated cleanly,
+    # while genuinely unclassifiable titles remain held by the gate.
+    if hasattr(row, "degree_level") and not (payload.get("degree_level") or "").strip():
+        from app.services.scraper.extractors.degree_level import classify_degree_level
+        _dl, _, _ = classify_degree_level(str(payload.get("course_name") or ""), html)
+        if _dl:
+            decl_payload["degree_level"] = _dl
+            if "degree_level" not in updated_fields:
+                updated_fields.append("degree_level")
+    if hasattr(row, "category") and not (payload.get("category") or "").strip():
+        from app.services.scraper.category import infer_course_taxonomy
+        _tax = infer_course_taxonomy(str(payload.get("course_name") or ""))
+        if _tax.get("category"):
+            decl_payload["category"] = _tax["category"]
+            if "category" not in updated_fields:
+                updated_fields.append("category")
 
     if decl_payload:
         payload.update(decl_payload)

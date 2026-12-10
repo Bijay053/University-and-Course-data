@@ -13,9 +13,20 @@ from tests.test_application_eligibility_policy import URL, HOME, VALUES, page
 
 
 async def provider(factory):
+    from app.models.academic_level_option import AcademicLevelOption
     async with factory() as db:
         db.add(University(id=113, name="Application Policy Test", city="Test",
                           country="United Kingdom", scrape_url=HOME, scrape_config={}))
+        for key, name in (
+            ("bachelors_equivalent", "Bachelor's Degree"),
+            ("high_school_equivalent", "High School / Year 12"),
+            ("masters_equivalent", "Master's Degree"),
+        ):
+            existing = (await db.execute(
+                select(AcademicLevelOption).where(AcademicLevelOption.mapping_key == key)
+            )).scalar_one_or_none()
+            if existing is None:
+                db.add(AcademicLevelOption(name=name, mapping_key=key))
         # The shared fixture seeds id=1 explicitly; advance only this private
         # schema's sequence before exercising real auto-generated identities.
         await db.execute(text("SELECT setval(pg_get_serial_sequence('scraped_courses','id'), "

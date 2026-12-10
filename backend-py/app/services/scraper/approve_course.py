@@ -468,6 +468,41 @@ async def approve_scraped_course(
         db.add(course)
         await db.flush()
 
+    # Latest-term-only policy: an older entry-term offering (lower fee_year) must
+    # never overwrite a newer published term on the same course; treat it as superseded.
+    if course.id is not None and not intake_schedule and not scope:
+        existing_fees = (await db.execute(select(Fee).where(Fee.course_id == course.id))).scalars().all()
+        existing_max_year = max((int(f.fee_year) for f in existing_fees if f.fee_year is not None), default=None)
+        incoming_year = int(sc.fee_year) if getattr(sc, "fee_year", None) is not None else None
+        if existing_max_year is not None and (incoming_year is None or incoming_year < existing_max_year):
+            from app.models.audit import CourseAuditLog
+            sc.status = "superseded"
+            sc.auto_publish_status = "superseded"
+            sc.reviewed_at = datetime.now(timezone.utc)
+            sc.course_id = course.id
+            sc.rejection_reason = f"superseded_by_newer_fee_year:{existing_max_year}"
+            db.add(CourseAuditLog(
+                course_id=course.id,
+                scraped_course_id=sc.id,
+                field_key="fee_year",
+                action="superseded_older_term_offering",
+                old_value=str(existing_max_year),
+                new_value=str(incoming_year),
+                reason=f"Retained published fee_year {existing_max_year}; older term offering ({incoming_year}) marked superseded.",
+                actor=actor,
+            ))
+            if commit:
+                await db.commit()
+            else:
+                await db.flush()
+            return {
+                "ok": True,
+                "course_id": course.id,
+                "superseded": True,
+                "existing_fee_year": existing_max_year,
+                "incoming_fee_year": incoming_year,
+            }
+
     previous_intake_tuition = None
     if intake_schedule:
         from app.services.published_intake_fees import schedules_by_course
@@ -558,7 +593,11 @@ async def approve_scraped_course(
         "eligibility_reason",
         "eligibility_confidence",
     ):
-        setattr(course, fld, getattr(sc, fld, None))
+        val = getattr(sc, fld, None)
+        if fld == "course_location" and val:
+            from app.services.scraper.extractors.location import normalize_campus_location
+            val = normalize_campus_location(val) or val
+        setattr(course, fld, val)
 
     # Replace satellite rows wholesale (simpler than diffing, matches Node behaviour).
     await db.execute(EnglishRequirement.__table__.delete().where(

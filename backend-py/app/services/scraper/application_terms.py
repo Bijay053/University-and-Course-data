@@ -236,3 +236,27 @@ async def select_term_source(html, url, values, evidence, read, *, today=None):
     if len(matches) != 1:
         raise TermConflict("fee_intake_term_conflict")
     return matches[0]
+
+
+async def select_latest_term_source(html, url, read):
+    """Select the latest advertised same-course entry term (e.g. 2027-28 over 2026-27)."""
+    context = term_context(html, url)
+    if not context["has_terms"] or not context["offered"]:
+        return html, url, context
+    latest_term = max(context["offered"].keys(), key=lambda t: (int(t[:4]), t))
+    if context["selected"] == latest_term:
+        return html, url, context
+    urls = context["offered"].get(latest_term) or set()
+    if len(urls) != 1:
+        raise TermConflict("ambiguous_entry_term_url")
+    target_url = next(iter(urls))
+    if target_url.rstrip("/") == url.rstrip("/"):
+        return html, url, context
+    raw, resolved, _ = await read(target_url)
+    if _course_identity(resolved) != _course_identity(url):
+        raise TermConflict("entry_term_course_redirect")
+    candidate = raw.decode("utf-8", errors="replace")
+    candidate_context = term_context(candidate, resolved)
+    if candidate_context["selected"] != latest_term:
+        raise TermConflict("entry_term_redirect_conflict")
+    return candidate, resolved, candidate_context

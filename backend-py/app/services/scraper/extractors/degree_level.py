@@ -104,7 +104,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # MSci = Master in Science (UK 4-year integrated, treated as Master's)
     (re.compile(
         r"\b(master('?s)?|mba|m\.?sc|m\.?eng|m\.?ed|m\.?phil|m\.?res|m\.?arch"
-        r"|m\.?ph|ll\.?m|m\.?a|mfa|macc|mpa|mdes|msci)\b",
+        r"|m\.?ph|ll\.?m|m\.?law|m\.?a|mfa|macc|mpa|mdes|msci)\b",
         re.IGNORECASE,
     ), "Master's"),
     (re.compile(r"\bintegrated\s+masters?\b", re.IGNORECASE), "Master's"),
@@ -134,6 +134,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # so the more-specific abbreviations still take precedence.
     (re.compile(r"\bfd\b", re.IGNORECASE), "Bachelor's"),        # bare Fd
     (re.compile(r"\bhn[cd]\b", re.IGNORECASE), "Bachelor's"),   # HNC, HND
+    (re.compile(r"\bhtq\b|\bhigher\s+technical\s+qualification\b", re.IGNORECASE), "Bachelor's"),  # HTQ (UK Level 4-5)
     # CertHE (Certificate of Higher Education) — UK Level 4 qualification,
     # equivalent to the first year of a bachelor's programme.  Treated as
     # Bachelor's so that undergraduate fee / IELTS defaults apply correctly.

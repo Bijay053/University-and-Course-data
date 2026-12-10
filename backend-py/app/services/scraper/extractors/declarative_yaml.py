@@ -689,6 +689,9 @@ def apply_declarative_rules(
             ev_val = score
         elif field in ("course_location", "study_mode", "study_load", "course_name"):
             clean_val = _norm_ws(span or "")
+            if field == "course_location" and clean_val:
+                from app.services.scraper.extractors.location import normalize_campus_location
+                clean_val = normalize_campus_location(clean_val) or clean_val
             if not clean_val:
                 continue
             payload[field] = clean_val

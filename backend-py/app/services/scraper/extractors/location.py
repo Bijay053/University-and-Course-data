@@ -662,6 +662,78 @@ _CAMPUS_AVAILABILITY_SUFFIX_RE = re.compile(
 )
 
 
+_INST_PREFIX_KEYWORD_RE = re.compile(
+    r"\b(?:university|college|institute|academy|school|polytechnic|uni)\b",
+    re.IGNORECASE,
+)
+_INST_PREFIX_ACRONYM_RE = re.compile(r"^[A-Z]{2,5}(?:\s+|$)")
+_NON_CAMPUS_PAREN_RE = re.compile(
+    r"^(?:full[- ]?time|part[- ]?time|online|on[- ]?campus|distance|blended|sandwich|"
+    r"optional|compulsory|subject\s+to\b.*|uk|international|domestic|home|overseas|"
+    r"main|year\s*\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split *text* on commas outside parentheses so '(Dagenham, London)' stays intact."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def normalize_campus_location(raw: str | None) -> str | None:
+    """Strip university/brand prefixes from parenthesised campus labels.
+
+    Examples:
+      - 'Coventry University (Coventry)' -> 'Coventry'
+      - 'CU London (Dagenham, London)' -> 'Dagenham, London'
+      - 'Coventry University London (City of London)' -> 'City of London'
+      - 'Worcester' -> 'Worcester'
+    """
+    if not raw:
+        return None
+    text = re.sub(r"\s+", " ", str(raw)).strip()
+    if not text:
+        return None
+    cleaned_parts: list[str] = []
+    seen: set[str] = set()
+    for part in _split_top_level_commas(text):
+        m = re.match(r"^(?P<prefix>[^()]+?)\s*\((?P<inner>[^()]+)\)\s*$", part)
+        if m:
+            prefix = m.group("prefix").strip()
+            inner = m.group("inner").strip()
+            if (
+                inner
+                and not _NON_CAMPUS_PAREN_RE.match(inner)
+                and (_INST_PREFIX_KEYWORD_RE.search(prefix) or _INST_PREFIX_ACRONYM_RE.match(prefix))
+            ):
+                part = inner
+        key = part.casefold()
+        if part and key not in seen:
+            seen.add(key)
+            cleaned_parts.append(part)
+    return ", ".join(cleaned_parts) if cleaned_parts else None
+
+
 def _sanitise_for_display(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -695,11 +767,12 @@ def _sanitise_for_display(raw: str | None) -> str | None:
     # campus strings are cleaned as a unit.  Empty parts (bare "University:")
     # are dropped.
     if _INST_LABEL_PREFIX_RE.search(raw):
-        _pre_parts = [_INST_LABEL_PREFIX_RE.sub("", p).strip() for p in raw.split(",")]
+        _pre_parts = [_INST_LABEL_PREFIX_RE.sub("", p).strip() for p in _split_top_level_commas(raw)]
         _pre_parts = [p for p in _pre_parts if p]
         raw = ", ".join(_pre_parts)
         if not raw:
             return None
+    raw = normalize_campus_location(raw) or raw
     # Strip trailing availability qualifiers from each campus part before
     # any other processing.  JCU course pages render availability as a table
     # whose cells end up as "Townsville Not offered", "Cairns Not", etc. after
