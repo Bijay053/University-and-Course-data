@@ -534,6 +534,9 @@ export type ScrapeJobCardProps = {
   canRemove?: boolean;
   /** Incremented by the parent's "Cancel All" action to force-reset this card. */
   forceResetKey?: number;
+  /** Running server job attached when opening /scraping in another browser/tab. */
+  initialJobId?: string;
+  initialStartedAt?: string | null;
 };
 
 const MAX_LOGS = 5000;
@@ -645,7 +648,7 @@ function UniPicker({ value, onChange, universities, disabled }: {
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversityId, currentReview, onReviewReady, onReportStarted, onRemove, canRemove, forceResetKey }: ScrapeJobCardProps) {
+export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversityId, currentReview, onReviewReady, onReportStarted, onRemove, canRemove, forceResetKey, initialJobId, initialStartedAt }: ScrapeJobCardProps) {
   const { toast } = useToast();
   const { can } = useCan();
   const slotKey = `scrape_slot_${slotId}_jobId`;
@@ -900,19 +903,26 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     if (selected) setAiRepairSession(selected);
   }, [aiRepairRuns, selectedAiRepairRunId]);
 
-  // Restore any in-progress job after navigation
+  // Restore any in-progress job after navigation or from server /api/scrape/active (cross-browser)
   useEffect(() => {
-    const savedJobId = sessionStorage.getItem(slotKey);
-    if (savedJobId) {
-      setScraping(true);
-      setPhase("running");
-      setActiveJobId(savedJobId);
-      // Restore elapsed timer — use saved start time if available
-      const savedT0 = sessionStorage.getItem(startTimeKey);
-      if (savedT0) setStartTime(parseInt(savedT0, 10));
-      pollJobStatus(savedJobId);
+    const savedJobId = sessionStorage.getItem(slotKey) || initialJobId;
+    if (!savedJobId) return;
+    if (activeJobId === savedJobId && phase === "running") return;
+    sessionStorage.setItem(slotKey, savedJobId);
+    setScraping(true);
+    setPhase("running");
+    setActiveJobId(savedJobId);
+    // Restore elapsed timer — prefer server startedAt when provided, else saved start time
+    const serverT0 = parseServerTimestampMs(initialStartedAt);
+    const savedT0 = sessionStorage.getItem(startTimeKey);
+    const t0 = serverT0 ?? (savedT0 ? parseInt(savedT0, 10) : null);
+    if (t0 !== null && Number.isFinite(t0)) {
+      setStartTime(t0);
+      sessionStorage.setItem(startTimeKey, String(t0));
     }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    setNow(Date.now());
+    pollJobStatus(savedJobId);
+  }, [initialJobId, initialStartedAt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Tick the clock every second while running
   useEffect(() => {

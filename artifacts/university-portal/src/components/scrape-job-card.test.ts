@@ -1083,4 +1083,39 @@ describe("SearchStax provider discovery recovery", () => {
 
     expect(await screen.findByText(/\(12m 1[4-9]s\)/)).toBeTruthy();
   });
+
+  it("attaches a running server job via initialJobId in a fresh browser with empty sessionStorage", async () => {
+    const started8mAgo = new Date(Date.now() - 8 * 60 * 1000 - 5 * 1000).toISOString();
+    expect(sessionStorage.getItem("scrape_slot_16_jobId")).toBeNull();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/scrape/status/cross-browser-job")) {
+        return jsonResponse({
+          status: "running",
+          universityId: 202,
+          universityName: "University of West London",
+          url: "https://www.uwl.ac.uk/courses",
+          startedAt: started8mAgo,
+          current: 194,
+          total: 336,
+          logs: [{ event: "progress", current: 194, total: 336 }],
+          logIndex: 1,
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    render(React.createElement(ScrapeJobCard, {
+      slotId: 16,
+      slotIndex: 0,
+      universities: [],
+      initialJobId: "cross-browser-job",
+      initialStartedAt: started8mAgo,
+      onReviewReady: () => undefined,
+    }));
+
+    expect(await screen.findByText("University of West London")).toBeTruthy();
+    expect(await screen.findByText(/\(8m 0?[4-9]s\)/)).toBeTruthy();
+    expect(sessionStorage.getItem("scrape_slot_16_jobId")).toBe("cross-browser-job");
+  });
 });
