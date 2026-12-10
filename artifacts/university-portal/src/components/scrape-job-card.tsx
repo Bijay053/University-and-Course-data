@@ -571,6 +571,16 @@ function fmt(ms: number) {
   return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
+export function parseServerTimestampMs(value: string | null | undefined): number | null {
+  if (!value || typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // Normalize naive ISO timestamps (missing timezone designator) as UTC.
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const parsed = Date.parse(hasTz ? trimmed : `${trimmed}Z`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function logColor(event: string, phase?: string) {
   if (event === "error") return "text-red-400";
   if (event === "done") return "text-green-400 font-semibold";
@@ -906,10 +916,11 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
 
   // Tick the clock every second while running
   useEffect(() => {
-    if (!scraping) return;
+    if (!scraping && phase !== "running") return;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [scraping]);
+  }, [scraping, phase]);
 
   // Track whether the user has scrolled up from the bottom of the live log.
   // When true, new log lines do NOT force a scroll-to-bottom so the user can
@@ -1709,6 +1720,7 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
         pollFailRef.current = 0;
         const data = await readResponseJson<{
           universityId?: number; universityName?: string; url?: string;
+          startedAt?: string | null;
           fastMode?: boolean; fullCatalogueReviewOnly?: boolean;
           feePageUrl?: string | null; requirementsPageUrl?: string | null;
           logs?: ScrapeLog[]; logIndex?: number;
@@ -1725,6 +1737,13 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
           current?: number; total?: number; totalFound?: number;
         }>(res);
         if (!data) { schedule(POLL_BASE); return; }
+
+        const serverStartMs = parseServerTimestampMs(data.startedAt);
+        if (serverStartMs !== null) {
+          setStartTime((prev) => (prev === null || Math.abs(prev - serverStartMs) > 2000 ? serverStartMs : prev));
+          sessionStorage.setItem(startTimeKey, String(serverStartMs));
+          setNow(Date.now());
+        }
 
         if (data.status === "queued" || data.status === "running" || data.status === "awaiting_approval") {
           setJobStatus(data.status as "queued" | "running" | "awaiting_approval");

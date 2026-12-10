@@ -1050,4 +1050,37 @@ describe("SearchStax provider discovery recovery", () => {
     const urlInput = await screen.findByTestId("input-report-urls") as HTMLTextAreaElement;
     expect(urlInput.value).toBe("https://www.leedstrinity.ac.uk/courses/");
   });
+
+  it("syncs running elapsed time from server startedAt instead of showing (0s)", async () => {
+    const started12mAgo = new Date(Date.now() - 12 * 60 * 1000 - 15 * 1000).toISOString();
+    sessionStorage.setItem("scrape_slot_15_jobId", "running-elapsed-job");
+    // Simulate stale/reset client startTime (Date.now()) that previously caused (0s)
+    sessionStorage.setItem("scrape_slot_15_startTime", String(Date.now()));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/scrape/status/running-elapsed-job")) {
+        return jsonResponse({
+          status: "running",
+          universityId: 101,
+          universityName: "Coventry University",
+          url: "https://www.coventry.ac.uk/course-structure",
+          startedAt: started12mAgo,
+          current: 336,
+          total: 478,
+          logs: [{ event: "progress", current: 336, total: 478 }],
+          logIndex: 1,
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    render(React.createElement(ScrapeJobCard, {
+      slotId: 15,
+      slotIndex: 0,
+      universities: [],
+      onReviewReady: () => undefined,
+    }));
+
+    expect(await screen.findByText(/\(12m 1[4-9]s\)/)).toBeTruthy();
+  });
 });
