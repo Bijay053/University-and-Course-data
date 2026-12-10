@@ -131,7 +131,7 @@ FIELD_TARGETS: dict[str, dict] = {
     },
     "config_yaml": {
         "files": [],
-        "tests": ["tests/test_worcester_batch_fixes.py"],
+        "tests": ["tests/test_declarative_yaml_and_evidence_diff.py", "tests/test_global_assistant_evals.py"],
         "modules": [],
         "domain": "config",
     },
@@ -189,8 +189,28 @@ def editable_files(field: str, yaml_path: str | None, *, rung: str = "code_repai
 
 
 def regression_suites(field: str, touched: list[str], slug_hint: str = "",
-                      root: Path = BACKEND_ROOT) -> list[str]:
-    """Curated suites, plus every test importing a touched module."""
+                      root: Path = BACKEND_ROOT, *, rung: str = "code_repair") -> list[str]:
+    """Curated suites, plus every test importing a touched module.
+
+    For Rung-2 ``config_repair`` (per-university YAML only), run the generic
+    declarative YAML / global assistant suites plus any test file for THIS
+    university — never unrelated university batch tests.
+    """
+    if rung == "config_repair" or (touched and all(p.endswith((".yaml", ".yml")) for p in touched)):
+        suites = [
+            t for t in (
+                "tests/test_declarative_yaml_and_evidence_diff.py",
+                "tests/test_global_assistant_evals.py",
+            )
+            if (root / t).exists()
+        ]
+        if slug_hint:
+            for path in sorted((root / "tests").glob(f"test_{slug_hint}*.py")):
+                rel = str(path.relative_to(root))
+                if rel not in suites:
+                    suites.append(rel)
+        return suites[:MAX_SUITES]
+
     suites = [t for t in FIELD_TARGETS.get(field, {}).get("tests", []) if (root / t).exists()]
     modules = {Path(p).stem for p in touched if p.endswith(".py")}
     if modules:

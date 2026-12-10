@@ -228,6 +228,16 @@ def _locate_fee_table(soup: BeautifulSoup, target_amount: float | None = None) -
     return None
 
 
+_NAV_BOILERPLATE_RE = re.compile(
+    r"\b(?:campus\s+map|term\s+dates|open\s+days?|contact\s+us|privacy\s+policy|cookie|skip\s+to\s+content|sign\s+in|log\s+in)\b",
+    re.I,
+)
+
+
+def _in_nav_chrome(tag) -> bool:
+    return bool(tag.find_parent(["nav", "footer", "header"]))
+
+
 def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, value_pat: str,
                             *, prefer_span: str | None = None, reject_span: str | None = None) -> dict | None:
     """Locate a field in <dl> dt/dd or key-info label→value DOM blocks."""
@@ -235,6 +245,8 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
     val_re = re.compile(value_pat, re.I)
 
     for dt in soup.find_all("dt"):
+        if _in_nav_chrome(dt):
+            continue
         lbl = _norm_ws(dt.get_text(" ", strip=True))
         if not lbl_re.search(lbl):
             continue
@@ -242,6 +254,8 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
         if not dd:
             continue
         val_txt = _norm_ws(dd.get_text(" ", strip=True))
+        if _NAV_BOILERPLATE_RE.search(val_txt):
+            continue
         if val_re.search(val_txt):
             rule: dict[str, Any] = {
                 "field": field,
@@ -256,12 +270,14 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
                 rule["reject_span"] = reject_span
             return {
                 "structure": "key_value",
-                "snippet": _norm_ws(f"{lbl}: {val_txt}")[:280],
+                "snippet": _norm_ws(f"{lbl} {val_txt}")[:280],
                 "selector": "dl dt+dd",
                 "suggestedRule": rule,
             }
 
     for tag in soup.find_all(["h2", "h3", "h4", "h5", "strong", "span", "p", "div"]):
+        if _in_nav_chrome(tag):
+            continue
         lbl = _norm_ws(tag.get_text(" ", strip=True))
         if not lbl or len(lbl) > 50 or not lbl_re.search(lbl):
             continue
@@ -273,7 +289,7 @@ def _locate_key_value_field(soup: BeautifulSoup, field: str, label_pat: str, val
             ptxt = _norm_ws(tag.parent.get_text(" ", strip=True))
             if len(ptxt) <= 350:
                 cand = re.sub(re.escape(lbl), "", ptxt, count=1).strip(" :-–—")
-        if cand and val_re.search(cand):
+        if cand and not _NAV_BOILERPLATE_RE.search(cand) and val_re.search(cand):
             is_heading_sib = bool(sib and tag.name in ("h1", "h2", "h3", "h4", "h5", "h6"))
             rule = {
                 "field": field,

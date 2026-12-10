@@ -49,9 +49,13 @@ Rules:
     - accordion_tab / embedded_json / interaction_select also supported.
   Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
-- For config_repair generated_test, test behavior by loading the university YAML with load_uni_config/ExtractionConfig
-  and calling apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules) on realistic
+- For config_repair generated_test, test behavior by loading the university YAML and calling
+  apply_declarative_rules(sample_html, url, payload, evidence, cfg.extraction.declarative_rules) on realistic
   HTML (NEVER assert brittle raw-string regex substrings against the YAML file text).
+  USE THESE EXACT IMPORTS ONLY (do NOT invent app.services.scraper_config):
+    from app.services.scraper.config.loader import load_uni_config
+    from app.services.scraper.config.schema import DeclarativeFieldRule, ExtractionConfig
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
 - If you cannot produce a safe fix, return "edits": [] and explain why.
 """
 

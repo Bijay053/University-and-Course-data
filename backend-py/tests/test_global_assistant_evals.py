@@ -219,3 +219,84 @@ def test_cms_rule_library_and_discovery_reconciliation():
     assert rec["reconciled"] is True
     assert rec["unionCount"] == 5
     assert "a_to_z" in rec["weakSources"]
+
+
+def test_config_repair_suites_never_run_unrelated_university_tests():
+    """Rung-2 config_repair must run generic declarative/global suites + this uni's own tests,
+    NEVER unrelated university suites like tests/test_worcester_batch_fixes.py."""
+    from app.services.code_repair import targets
+
+    suites = targets.regression_suites("config_yaml", ["scraper_config/unis/coventry.yaml"], "coventry", rung="config_repair")
+    assert "tests/test_worcester_batch_fixes.py" not in suites
+    assert "tests/test_declarative_yaml_and_evidence_diff.py" in suites
+    assert "tests/test_global_assistant_evals.py" in suites
+
+
+def test_generated_test_precheck_rewrites_hallucinated_scraper_config_import():
+    """AST + import pre-check rewrites app.services.scraper_config and catches missing modules before pytest."""
+    from pathlib import Path
+    from app.services.code_repair import workflow
+
+    root = Path(__file__).resolve().parents[1]
+    bad = (
+        "from app.services.scraper_config import ExtractionConfig, apply_declarative_rules, load_uni_config\n"
+        "def test_ok():\n"
+        "    assert callable(apply_declarative_rules)\n"
+    )
+    fixed_code, err = workflow._precheck_and_normalize_generated_test(bad, root)
+    assert err is None
+    assert "from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules" in fixed_code
+    assert "app.services.scraper_config" not in fixed_code
+
+    truly_missing = "from app.services.does_not_exist_xyz import foo\ndef test_x(): pass\n"
+    _, err2 = workflow._precheck_and_normalize_generated_test(truly_missing, root)
+    assert err2 and "app.services.does_not_exist_xyz" in err2
+
+
+def test_mid_run_zero_staged_skips_cpd_noise_and_routes_uwl_intake_unconfirmed():
+    """Simulate a mid-run scrape with 0 staged rows while previous completed job has held rows:
+    1) UWL plain report ('170 courses held as intake_unconfirmed') triggers bug_intent + config_repair.
+    2) evidence_diff ignores nav/footer boilerplate ('Campus Map Term Dates').
+    3) Non-UK page (Germany) also routes cleanly through evidence_diff."""
+    from pathlib import Path
+    from app.services.code_repair import evidence_diff, ladder
+
+    sa_src = (Path(__file__).resolve().parents[1] / "app/services/scrape_assistant.py").read_text(encoding="utf-8")
+    assert "[a-z_]+_unconfirmed" in sa_src
+    uwl_msg = "170 courses held as intake_unconfirmed on this university"
+    ld = ladder.classify(uwl_msg)
+    assert ld.rung == "config_repair"
+    assert ld.field != "unknown"
+
+    noisy_html = """
+    <html><body>
+      <nav><div><h3>Location</h3><p>Campus Map Term Dates Open Days</p></div></nav>
+      <main>
+        <div class="feature-box"><h3>Location</h3><p>Coventry Main Campus</p></div>
+        <div class="feature-box"><h3>Duration</h3><p>3 years full-time<br>4 years sandwich</p></div>
+        <table>
+          <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+          <tbody><tr><td>International</td><td class="Fees-International-FullTime"> £18,045 per year</td><td>Not available</td></tr></tbody>
+        </table>
+      </main>
+    </body></html>
+    """
+    diag = evidence_diff.diagnose_held_fields(
+        [{"key": "p0", "url": "https://www.coventry.ac.uk/course-structure/ug/accountancy-bsc-hons/",
+          "html": noisy_html, "heldReasons": ["fee_unconfirmed", "duration_unconfirmed", "campus_unconfirmed"]}],
+        {},
+        report_text="Accountancy BSc held for fee_unconfirmed and duration_unconfirmed",
+    )
+    assert diag["recommendedRung"] == "config_repair"
+    loc_f = next(f for f in diag["fields"] if f["field"] == "course_location")
+    assert "Campus Map" not in loc_f["foundInDom"]["snippet"]
+    assert "Coventry Main Campus" in loc_f["foundInDom"]["snippet"]
+
+    de_diag = evidence_diff.diagnose_held_fields(
+        [{"key": "p0", "url": "https://www.tum.de/studium/bachelor/informatik",
+          "html": COUNTRY_EVAL_CASES[-1]["html"],
+          "heldReasons": ["fee_unconfirmed", "duration_unconfirmed", "intake_unconfirmed"]}],
+        {},
+    )
+    assert de_diag["recommendedRung"] == "config_repair"
+    assert de_diag["pageLanguage"] == "de"

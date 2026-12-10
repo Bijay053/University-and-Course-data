@@ -502,7 +502,9 @@ async def investigate(thread_id: str, turn_id: str):
                     r"held\s+instead\s+of\s+excluded|wrongly\s+(?:held|excluded|extracted|published)|"
                     r"mis[- ]?read(?:ing)?|official\s+page\s+says|find\s+the\s+root\s+cause|"
                     r"diagnose\s+the\s+root\s+cause|taken\s+a\s+home/part[- ]?time\s+fee|"
-                    r"failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|0\s+staged|"
+                    r"failed_degraded|[a-z_]+_unconfirmed|\d+\s+courses?\s+held|held\s+as|"
+                    r"needs[- _]confirmation|json-?ld|start\s*date\b.*\b(?:conflict|past|wrong|held)|"
+                    r"\d+\s+extraction\s+errors?|0\s+staged|"
                     r"watch\s+this|fix\s+problems\s+as\s+they\s+appear|fix\s+the\s+scraper|"
                     r"international_fee\s+null|ielts\s+missing|re-?extract|check\s+all\s+pending|"
                     r"catalogueBuckets|verificationComplete|code[- ]?repair)\b",

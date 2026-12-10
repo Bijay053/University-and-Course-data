@@ -417,8 +417,9 @@ async def collect_pages(
             affected += 1
 
     # When req_rows was empty (e.g. plain-English report about held/unconfirmed
-    # courses), pull real held (needs_confirmation) course pages for this university
-    # BEFORE falling back to generic error/homepage URLs.
+    # courses, or current scrape mid-run with 0 staged rows), pull real held
+    # (needs_confirmation) degree pages for this university (current job OR
+    # latest completed job with held rows) BEFORE falling back to error/homepage URLs.
     if affected == 0:
         from sqlalchemy import case
         held_rows = (await db.execute(select(ScrapedCourse).where(
@@ -428,19 +429,47 @@ async def collect_pages(
         ).order_by(
             case((ScrapedCourse.scrape_job_id == (repair.job_id or ""), 0), else_=1),
             ScrapedCourse.id.desc(),
-        ).limit(40))).scalars().all()
-        if held_rows and report_text:
-            # Prefer courses explicitly mentioned in the staff report (e.g. "Accountancy")
-            report_lc = report_text.lower()
-            held_rows = sorted(
-                held_rows,
-                key=lambda r: (
-                    0 if (r.course_name and any(
-                        w in report_lc for w in re.findall(r"[a-z]{5,}", r.course_name.lower())
-                        if w not in {"course", "courses", "degree", "degrees", "honours", "university", "international", "studies"}
-                    )) else 1
-                ),
+        ).limit(500))).scalars().all()
+        if held_rows:
+            _NON_DEGREE_NOISE_RE = re.compile(
+                r"/cpd/|/short[-_ ]?course|/module|/htq\b|/higher[-_ ]technical|/apprenticeship|"
+                r"\b(?:cpd|htq|short\s+course|module|apprenticeship|level\s+[123]\b)\b",
+                re.I,
             )
+            _DEGREE_SIGNAL_RE = re.compile(
+                r"\b(?:bsc|ba|msc|ma|llb|llm|mba|beng|meng|bachelor|master|hons|honours)\b|"
+                r"/(?:ug|pg|undergraduate|postgraduate)/",
+                re.I,
+            )
+            report_lc = report_text.lower()
+            _STOPWORDS = {
+                "course", "courses", "degree", "degrees", "honours", "university",
+                "international", "studies", "science", "engineering", "management",
+            }
+
+            def _rank_held(r) -> tuple[int, int, int, int, int]:
+                name = str(r.course_name or "")
+                url = str(r.course_website or "")
+                blob = f"{name} {url}"
+                em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+                ae = em.get("application_eligibility") if isinstance(em.get("application_eligibility"), dict) else {}
+                reasons = [str(x).lower() for x in (ae.get("reason_codes") or ae.get("reasons") or [])]
+                mentioned = 0 if (
+                    report_lc and name and any(
+                        w in report_lc for w in re.findall(r"[a-z]{5,}", name.lower())
+                        if w not in _STOPWORDS
+                    )
+                ) else 1
+                is_noise = 1 if _NON_DEGREE_NOISE_RE.search(blob) else 0
+                is_hard_inelig = 1 if any(
+                    rc in ("no_full_time_on_campus_option", "current_source_unconfirmed", "online_only")
+                    for rc in reasons
+                ) else 0
+                is_degree = 0 if _DEGREE_SIGNAL_RE.search(blob) else 1
+                same_job = 0 if (r.scrape_job_id == (repair.job_id or "")) else 1
+                return (mentioned, is_noise, is_hard_inelig, is_degree, same_job)
+
+            held_rows = sorted(held_rows, key=_rank_held)
         for record in held_rows:
             if affected >= min(MAX_AFFECTED_PAGES, 4):
                 break
@@ -564,6 +593,15 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
             reasons.append(f"{page['name']}: the draft makes extraction fail ({a['error'][:160]})")
             continue
         if b.get("error"):
+            if page["role"] == "affected":
+                rows.append({
+                    "rowId": page["rowId"], "name": page["name"], "url": page["url"],
+                    "stored": page["stored"],
+                    "currentExtractor": f"error: {str(b.get('error'))[:140]}",
+                    "draftedExtractor": (a.get("values") or {}).get(field) if not a.get("error") else f"error: {str(a.get('error'))[:140]}",
+                    "snapshotId": page["snapshotId"],
+                    "status": "replay_error",
+                })
             continue
         bv, av = b["values"], a["values"]
         bev, aev = b.get("evidence") or {}, a.get("evidence") or {}
@@ -645,10 +683,60 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
     }
 
 
+def _precheck_and_normalize_generated_test(code: str, root: Path) -> tuple[str, str | None]:
+    """AST + import-path pre-check before running pytest so hallucinated imports never burn an attempt.
+
+    Auto-rewrites known hallucinated module paths (e.g. ``app.services.scraper_config``)
+    to their exact real modules, then verifies syntax and every ``app.*`` import exists.
+    """
+    import ast
+    normalized = code
+    # Auto-fix the common hallucinated scraper_config shortcut if the model still emits it
+    if re.search(r"from\s+app\.services\.scraper_config\s+import\b", normalized):
+        normalized = re.sub(
+            r"from\s+app\.services\.scraper_config\s+import[^\n]+",
+            "from app.services.scraper.config.loader import load_uni_config\n"
+            "from app.services.scraper.config.schema import DeclarativeFieldRule, ExtractionConfig\n"
+            "from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules",
+            normalized,
+        )
+    try:
+        tree = ast.parse(normalized)
+    except SyntaxError as exc:
+        return normalized, f"Generated test has a Python syntax error on line {exc.lineno}: {exc.msg}"
+
+    missing_mods: list[str] = []
+    for node in ast.walk(tree):
+        mod_name = None
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("app."):
+                    mod_name = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("app."):
+            mod_name = node.module
+        if mod_name:
+            parts = mod_name.split(".")
+            py_file = root.joinpath(*parts).with_suffix(".py")
+            pkg_init = root.joinpath(*parts, "__init__.py")
+            if not py_file.exists() and not pkg_init.exists():
+                missing_mods.append(mod_name)
+    if missing_mods:
+        return normalized, (
+            f"Generated test imports non-existent module(s): {', '.join(sorted(set(missing_mods)))}. "
+            "Use exact paths: app.services.scraper.config.loader (load_uni_config), "
+            "app.services.scraper.config.schema (DeclarativeFieldRule, ExtractionConfig), "
+            "app.services.scraper.extractors.declarative_yaml (apply_declarative_rules)."
+        )
+    return normalized, None
+
+
 def _verify_generated_test(base_box, patched_box, code: str) -> dict:
     """Confirm a generated regression test FAILS on baseline and PASSES on patched."""
     if not code or not code.strip():
         return {"present": False, "passed": True, "reason": "No standalone generated test provided"}
+    code, pre_err = _precheck_and_normalize_generated_test(code, patched_box.root)
+    if pre_err:
+        return {"present": True, "passed": False, "precheckFailed": True, "reason": pre_err}
     try:
         rel_path = sandbox_mod.write_generated_test(base_box.root, code)
         sandbox_mod.write_generated_test(patched_box.root, code)
@@ -917,7 +1005,7 @@ async def run(repair_id: str) -> None:
                     targets.REPLAY_FIELDS, work / "cross_baseline.json",
                 )
 
-            suites = targets.regression_suites(repair.field, allowed, _slug(university))
+            suites = targets.regression_suites(repair.field, allowed, _slug(university), rung=rung)
             await _update(db, repair, diagnosis=diagnosis, base_revision=base_revision,
                           phase=f"Running {len(suites)} regression suites on the current code")
             base_tests = await asyncio.to_thread(run_suites, base_box, suites, "baseline")
