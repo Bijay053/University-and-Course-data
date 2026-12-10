@@ -86,6 +86,7 @@ def requested(prompt, messages=(), *, failed_job=False):
     # never to repair_catalogue (discovery-only).
     if not filter_diagnostic(prompt) and re.search(
         r"\b(?:failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|yaml\s+or\s+code|"
+        r"watch\s+this|fix\s+problems\s+as\s+they\s+appear|international_fee\s+null|ielts\s+missing|"
         r"bug\s+in\s+published|course\s+id\s+\d+|official\s+page\s+says|"
         r"mis[- ]?read(?:ing)?|part[- ]?time[- ]?only|part_time_only|not\s+open\s+to\s+international|"
         r"needs\s+confirmation|catalogueBuckets|verificationComplete|"

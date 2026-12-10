@@ -379,12 +379,19 @@ async def investigate(thread_id: str, turn_id: str):
                 from app.services import assistant_eligibility
                 from app.services.assistant_online_exclusion import confirm_followup
                 ctx = await context(claimed_thread.job_id)
-                ctx["_eligibilityKind"] = "online"
-                if await confirm_followup(service, thread_id, turn_id, run_id, ctx, requested["content"]):
+                _job_running = (ctx.get("job") or {}).get("status") in ("running", "queued", "discovering", "extracting")
+                _scraper_or_reextract = bool(re.search(
+                    r"\b(?:watch\s+this|fix\s+problems\s+as\s+they\s+appear|fix\s+the\s+scraper|"
+                    r"international_fee\s+null|ielts\s+missing|re-?extract)\b",
+                    requested["content"] or "", re.I,
+                ))
+                if not ((_job_running and not ctx.get("samples")) or _scraper_or_reextract):
+                    ctx["_eligibilityKind"] = "online"
+                    if await confirm_followup(service, thread_id, turn_id, run_id, ctx, requested["content"]):
+                        return
+                    await assistant_eligibility.run(
+                        service, thread_id, turn_id, run_id, ctx, online_request["prompt"])
                     return
-                await assistant_eligibility.run(
-                    service, thread_id, turn_id, run_id, ctx, online_request["prompt"])
-                return
             from app.services.assistant_english_restoration import handle as restore_english
             if await restore_english(service, thread_id, turn_id, run_id, claimed_thread, requested["content"]):
                 return
@@ -463,6 +470,8 @@ async def investigate(thread_id: str, turn_id: str):
                     r"mis[- ]?read(?:ing)?|official\s+page\s+says|find\s+the\s+root\s+cause|"
                     r"diagnose\s+the\s+root\s+cause|taken\s+a\s+home/part[- ]?time\s+fee|"
                     r"failed_degraded|fee_unconfirmed|\d+\s+extraction\s+errors?|0\s+staged|"
+                    r"watch\s+this|fix\s+problems\s+as\s+they\s+appear|fix\s+the\s+scraper|"
+                    r"international_fee\s+null|ielts\s+missing|re-?extract|check\s+all\s+pending|"
                     r"catalogueBuckets|verificationComplete|code[- ]?repair)\b",
                     _prompt_txt, re.I,
                 ))
@@ -502,11 +511,46 @@ async def investigate(thread_id: str, turn_id: str):
                             seed_found,
                             report=_prompt_txt,
                         )
-                    if pub_info or code_ref:
+                    job_ev = (db_ev or {}).get("job") or {}
+                    _is_running = job_ev.get("status") in ("running", "queued", "discovering", "extracting")
+                    if pub_info or code_ref or _is_running:
                         parts: list[str] = []
                         actions: list[dict] = []
-                        job_ev = (db_ev or {}).get("job") or {}
-                        if job_ev.get("status") == "failed_degraded" or (job_ev.get("errors") or 0) > 0 or job_ev.get("gateSkipCounts"):
+                        if _is_running:
+                            log_msgs = [
+                                (l.get("message") or "").strip()
+                                for l in ((db_ev or {}).get("recentLogs") or [])
+                                if (l.get("event") in ("error", "warning") or re.search(r"(?:fee|ielts|error|none|missing|held)", l.get("message") or "", re.I))
+                                and (l.get("message") or "").strip()
+                            ]
+                            top_log = f" Latest run log: {log_msgs[-1][:220]}." if log_msgs else ""
+                            parts.append(
+                                f"Live run {claimed_thread.job_id} is currently {job_ev.get('status')} "
+                                f"({job_ev.get('processed') or 0}/{job_ev.get('totalFound') or 0} processed, "
+                                f"{job_ev.get('staged') or 0} staged so far, {len(ctx.get('samples') or [])} pending rows)."
+                                + top_log
+                            )
+                            recheck_fields: list[str] = []
+                            if re.search(r"\b(?:fee|tuition|international_fee)\b", _prompt_txt, re.I):
+                                recheck_fields.append("international_fee")
+                            if re.search(r"\b(?:ielts|english)\b", _prompt_txt, re.I):
+                                recheck_fields.append("ielts_overall")
+                            actions.append({
+                                "id": f"post-run-{uuid.uuid4().hex[:10]}",
+                                "kind": "post_run_recheck",
+                                "label": "Queue post-run field recheck & ineligible exclusion",
+                                "state": "queued_after_run",
+                                "runAfterJobId": claimed_thread.job_id,
+                                "fields": recheck_fields or ["international_fee", "ielts_overall"],
+                                "excludeIneligible": bool(re.search(r"\b(?:online[- ]only|part[- ]time[- ]only|domestic[- ]only|exclude)\b", _prompt_txt, re.I)),
+                                "requiresConfirmation": False,
+                            })
+                            parts.append(
+                                "Queued a post-run recheck to run automatically once this scrape completes "
+                                "(re-extracting missing fields and excluding confirmed online-only, part-time-only, "
+                                "and domestic-only rows). Running workers were not interrupted and no published courses were changed."
+                            )
+                        elif job_ev.get("status") == "failed_degraded" or (job_ev.get("errors") or 0) > 0 or job_ev.get("gateSkipCounts"):
                             skip_str = ", ".join(
                                 f"{k}: {v}" for k, v in (job_ev.get("gateSkipCounts") or {}).items() if v
                             )

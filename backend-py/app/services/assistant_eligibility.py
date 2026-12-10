@@ -145,15 +145,29 @@ async def run(service, thread_id, turn_id, run_id, ctx, prompt):
                           {**ctx, "_storedMode": True}, rows, stored)
             return
     if not rows:
+        used_wide = bool(re.search(r"\b(?:all|every)\s+(?:pending\s+)?(?:[a-z]+\s+)?courses?\b", prompt or "", re.I))
+        if used_wide and not ctx.get("samples"):
+            msg = (
+                "There are currently 0 pending courses in this review to check or exclude. "
+                "Wait for the scrape to stage rows or ask to diagnose/fix the extractor from the run logs. "
+                "No published courses were changed."
+            )
+        elif non_course:
+            msg = (
+                "No matching pending entry was found for the supplied URL. "
+                "Provide the exact official URL of an information page in this review. "
+                "Nothing was removed or published."
+            )
+        else:
+            msg = (
+                ("No unambiguous pending-course selection was established. " if online else
+                 "No pending course matched this request. ") + "Name the course or say "
+                f"'check all pending courses and exclude {label} courses'. "
+                "No published courses were changed."
+            )
         await service.save_research_reply(thread_id, turn_id, run_id, {
             "role": "assistant", "turnId": turn_id, "createdAt": service.now().isoformat(),
-            "content": ("No matching pending entry was found for the supplied URL. "
-                        "Provide the exact official URL of an information page in this review. "
-                        "Nothing was removed or published." if non_course else
-                       ("No unambiguous pending-course selection was established. " if online else
-                        "No pending course matched this request. ") + "Name the course or say "
-                       f"'check all pending courses and exclude {label} courses'. "
-                       "No published courses were changed."),
+            "content": msg,
             "actions": [], "sources": [],
         }, detail="No matching pending course; nothing changed.")
         return

@@ -74,6 +74,17 @@ EXACT_WINCHESTER_PROMPT = (
     "held. Do not approve or publish anything."
 )
 
+EXACT_COVENTRY_RUNNING_PROMPT_1 = (
+    "Watch this Coventry run and fix problems as they appear: I can see international_fee null "
+    "and IELTS missing on London campus MBA/MSc courses — fix the scraper so they are read and "
+    "exclude online-only courses. Do not approve or publish anything."
+)
+
+EXACT_COVENTRY_RUNNING_PROMPT_2 = (
+    "Check all pending Coventry courses: re-extract missing international fees and IELTS scores "
+    "and exclude online-only, part-time-only and domestic-only courses."
+)
+
 
 @pytest_asyncio.fixture
 async def prod_like_snapshot(monkeypatch):
@@ -91,6 +102,7 @@ async def prod_like_snapshot(monkeypatch):
     worcester_job_id = f"job_worc_eval_{tag}"
     beds_job_id = f"job_beds_eval_{tag}"
     winch_job_id = f"job_winch_eval_{tag}"
+    cov_job_id = f"job_cov_eval_{tag}"
     now = datetime.now(timezone.utc)
 
     async with AsyncSessionLocal() as db:
@@ -122,7 +134,14 @@ async def prod_like_snapshot(monkeypatch):
             website="https://www.winchester.ac.uk",
             scrape_url="https://www.winchester.ac.uk/study",
         )
-        db.add_all([ulster, worcester, beds, winch])
+        cov = University(
+            name=f"Coventry Eval {tag}",
+            country="United Kingdom",
+            city="Coventry",
+            website="https://www.coventry.ac.uk",
+            scrape_url="https://www.coventry.ac.uk/course-structure",
+        )
+        db.add_all([ulster, worcester, beds, winch, cov])
         await db.flush()
 
         # Live published Ulster courses (9727 equivalent + 2 other part-time-as-FT rows)
@@ -214,7 +233,20 @@ async def prod_like_snapshot(monkeypatch):
             gate_skip_counts={"fee_unconfirmed": 131},
             started_at=now,
         )
-        db.add_all([j_ulster, j_worc, j_beds, j_winch])
+        j_cov = ScrapeRuntimeJob(
+            runtime_job_id=cov_job_id,
+            university_id=cov.id,
+            university_name=cov.name,
+            job_type="scrape",
+            status="running",
+            total_found=478,
+            current=136,
+            imported=0,
+            skipped=0,
+            errors=0,
+            started_at=now,
+        )
+        db.add_all([j_ulster, j_worc, j_beds, j_winch, j_cov])
         await db.flush()
         db.add_all([
             ScrapeRuntimeLog(
@@ -228,6 +260,12 @@ async def prod_like_snapshot(monkeypatch):
                 sequence=1,
                 event="warning",
                 payload={"message": "Held https://www.winchester.ac.uk/study/undergraduate/courses/ba-hons-business-management: fee_unconfirmed"},
+            ),
+            ScrapeRuntimeLog(
+                runtime_job_id=cov_job_id,
+                sequence=1,
+                event="warning",
+                payload={"message": "Coventry London MBA Global Business: international_fee=None, ielts_overall=None (https://www.coventry.ac.uk/london/course-structure/mba-global-business)"},
             ),
         ])
 
@@ -255,10 +293,12 @@ async def prod_like_snapshot(monkeypatch):
             "worcester_id": worcester.id,
             "beds_id": beds.id,
             "winch_id": winch.id,
+            "cov_id": cov.id,
             "ulster_job_id": ulster_job_id,
             "worcester_job_id": worcester_job_id,
             "beds_job_id": beds_job_id,
             "winch_job_id": winch_job_id,
+            "cov_job_id": cov_job_id,
             "course_id": c_main.id,
         }
 
@@ -266,8 +306,8 @@ async def prod_like_snapshot(monkeypatch):
         yield ctx_info
     finally:
         app.dependency_overrides.pop(get_current_user, None)
-        all_unis = [ctx_info["ulster_id"], ctx_info["worcester_id"], ctx_info["beds_id"], ctx_info["winch_id"]]
-        all_jobs = [ulster_job_id, worcester_job_id, beds_job_id, winch_job_id]
+        all_unis = [ctx_info["ulster_id"], ctx_info["worcester_id"], ctx_info["beds_id"], ctx_info["winch_id"], ctx_info["cov_id"]]
+        all_jobs = [ulster_job_id, worcester_job_id, beds_job_id, winch_job_id, cov_job_id]
         async with AsyncSessionLocal() as db:
             await db.execute(delete(AssistantCodeRepair).where(AssistantCodeRepair.university_id.in_(all_unis)))
             await db.execute(delete(ScrapeAssistantThread).where(ScrapeAssistantThread.job_id.in_(all_jobs)))
@@ -487,4 +527,35 @@ async def test_live_http_winchester_failed_degraded_fee_unconfirmed_routes_to_re
         assert last.get("codeRepair") is not None, f"Expected codeRepair on fee_unconfirmed run, got: {last}"
         assert last["codeRepair"]["rung"] in {"code_repair", "config_repair"}
         assert "131" in last["content"] or "fee_unconfirmed" in last["content"].lower()
+
+
+@pytest.mark.asyncio
+async def test_live_http_coventry_running_job_watch_and_fix_never_refuses_zero_pending(prod_like_snapshot):
+    """Running job (0 pending rows yet): diagnose from live logs, open repair now, and queue post-run recheck."""
+    job_id = prod_like_snapshot["cov_job_id"]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _send_and_wait(client, job_id, EXACT_COVENTRY_RUNNING_PROMPT_1)
+        assert data["status"] == "ready"
+        last = data["messages"][-1]
+        assert "No unambiguous pending-course selection" not in last["content"]
+        assert "Not started:" not in last["content"]
+        assert "136" in last["content"] or "running" in last["content"].lower()
+        assert "international_fee=None" in last["content"] or "MBA" in last["content"]
+        assert last.get("codeRepair") is not None, f"Expected codeRepair on running job, got: {last}"
+        queued = [a for a in (last.get("actions") or []) if a.get("kind") == "post_run_recheck"]
+        assert len(queued) == 1 and queued[0]["state"] == "queued_after_run"
+
+
+@pytest.mark.asyncio
+async def test_live_http_coventry_running_job_own_suggested_phrasing_never_refuses(prod_like_snapshot):
+    """Using the assistant's own 'Check all pending ... courses and exclude online-only...' on a running job must never dead-end."""
+    job_id = prod_like_snapshot["cov_job_id"]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _send_and_wait(client, job_id, EXACT_COVENTRY_RUNNING_PROMPT_2)
+        assert data["status"] == "ready"
+        last = data["messages"][-1]
+        assert "No unambiguous pending-course selection" not in last["content"]
+        assert "Not started:" not in last["content"]
+        queued = [a for a in (last.get("actions") or []) if a.get("kind") == "post_run_recheck"]
+        assert len(queued) == 1 and queued[0]["state"] == "queued_after_run"
 
