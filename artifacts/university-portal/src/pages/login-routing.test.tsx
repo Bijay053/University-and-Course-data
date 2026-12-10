@@ -75,4 +75,21 @@ describe("login navigation with the real authentication provider and route guard
     expect(window.location.pathname).toBe("/toolkit");
     expect(screen.queryByText("Staff dashboard")).toBeNull();
   });
+
+  it("redirects /login straight to the dashboard when the browser already has a valid session", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path.endsWith("/me")) {
+        return new Response(JSON.stringify({
+          user: { id: 1, email: "admin@example.test", name: "Admin", role: "admin" },
+          permissions: [],
+          is_super_admin: true,
+        }));
+      }
+      throw new Error(`Unexpected API path: ${path}`);
+    }));
+    window.history.replaceState(null, "", "/login");
+    render(<Routes />);
+    await screen.findByText("Staff dashboard");
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+  });
 });

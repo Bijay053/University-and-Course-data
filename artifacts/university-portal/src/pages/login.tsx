@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 
 export default function Login() {
-  const { login, verifyOtp } = useAuth();
+  const { user, loading: authLoading, login, verifyOtp, refresh } = useAuth();
   const [, navigate] = useLocation();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -18,6 +18,29 @@ export default function Login() {
   const [challenge, setChallenge] = useState<LoginChallenge | null>(null);
   const [code, setCode] = useState("");
   const [resendWait, setResendWait] = useState(0);
+
+  // If the browser already has a valid session (e.g. logged in from another tab),
+  // redirect straight to the dashboard instead of keeping the login form open.
+  useEffect(() => {
+    if (!authLoading && user) {
+      navigate("/", { replace: true });
+    }
+  }, [authLoading, user, navigate]);
+
+  // Also re-check session when another tab logs in (storage event) or this tab regains focus.
+  useEffect(() => {
+    if (user) return;
+    const syncSession = () => { void refresh?.(); };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "uniportal_auth_token" && e.newValue) syncSession();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", syncSession);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", syncSession);
+    };
+  }, [user, refresh]);
 
   useEffect(() => {
     if (!challenge) return;
