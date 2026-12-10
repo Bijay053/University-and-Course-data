@@ -307,3 +307,228 @@ def test_evidence_diff_locates_literal_ai_value_in_td_and_proposes_table_row():
     assert payload["international_fee"] == 18045.0
     assert payload["currency"] == "GBP"
     assert "18,045" in ev[0]["snippet"]
+
+
+def test_load_uni_config_for_honors_declared_hostname(tmp_path, monkeypatch):
+    """load_uni_config_for('<slug>') must resolve # Hostname: / hostname_guard so the
+    university YAML is not silently discarded by hostname_guard."""
+    from app.services.scraper.config import loader
+
+    unis_dir = tmp_path / "unis"
+    unis_dir.mkdir(parents=True)
+    (unis_dir / "coventry.yaml").write_text(
+        "# Coventry University Group\n"
+        "# Hostname: www.coventry.ac.uk\n"
+        "extraction:\n"
+        "  declarative_rules:\n"
+        "    - field: international_fee\n"
+        "      type: table_row\n"
+        "      row_label_regex: '^International$'\n"
+        "      column_header_regex: 'Full-time'\n"
+        "      override: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(loader, "_UNIS_DIR", unis_dir)
+    monkeypatch.setattr(loader, "_RUNTIME_UNIS_DIR", tmp_path / "runtime_unis")
+    monkeypatch.setattr(loader, "_CONFIGS_ROOT", tmp_path)
+
+    cfg = loader.load_uni_config_for("coventry")
+    assert len(cfg.extraction.declarative_rules) == 1
+    assert cfg.extraction.declarative_rules[0].field == "international_fee"
+    assert "www.coventry.ac.uk" in cfg.scrape_url
+
+
+def test_load_replay_fixture_and_harness_selfcheck_agreement(tmp_path, monkeypatch):
+    """load_replay_fixture() loads the exact same (html, url, cfg) as harness._replay,
+    and _verify_generated_test reports harnessBug when replay and test path disagree."""
+    import json
+    from app.services.code_repair import harness, workflow
+
+    html = """
+    <html><body>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime">£17,600 per year</td><td>Not available</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "_assistant_replay_fixture.html").write_text(html, encoding="utf-8")
+    (tests_dir / "_assistant_replay_fixture.json").write_text(
+        json.dumps({
+            "url": "https://www.coventry.ac.uk/course-structure/ug/accountancy/?term=2026-27",
+            "name": "Accountancy BSc (Hons)",
+            "key": "p0",
+            "university": {
+                "id": 99999,
+                "name": "Coventry University",
+                "scrape_url": "https://www.coventry.ac.uk/study-at-coventry/courses/",
+                "scrape_config": {},
+            },
+        }),
+        encoding="utf-8",
+    )
+    got_html, got_url, got_cfg = harness.load_replay_fixture(tests_dir)
+    assert "17,600" in got_html
+    assert got_url == "https://www.coventry.ac.uk/course-structure/ug/accountancy/?term=2026-27"
+    assert "coventry.ac.uk" in got_cfg.scrape_url
+
+    # Harness self-check disagreement -> evaluate() reports harnessBug instead of rejecting the fix
+    pages = [{
+        "key": "p0", "rowId": 1, "name": "Accountancy BSc (Hons)", "url": got_url,
+        "role": "affected", "stored": None, "snapshotId": "s1",
+    }]
+    baseline = {"pages": [{"key": "p0", "values": {"international_fee": None}, "evidence": {}}]}
+    patched = {"pages": [{
+        "key": "p0",
+        "values": {"international_fee": 17600.0},
+        "evidence": {"international_fee": {"grounded": True, "method": "yaml_declarative:table_row", "snippet": "£17,600 per year"}},
+    }]}
+    base_tests = {"failed": [], "total": 10, "parsed": True, "timedOut": False}
+    new_tests = {"failed": [], "total": 10, "parsed": True, "timedOut": False}
+    gen_bug = {
+        "present": True,
+        "passed": False,
+        "harnessBug": True,
+        "harnessBugDetail": "Harness bug: replay marked Accountancy fixed (international_fee=17600.0), but generated-test path returned None",
+        "reason": "Harness bug: replay marked Accountancy fixed (international_fee=17600.0), but generated-test path returned None",
+    }
+    outcome = workflow.evaluate(
+        "international_fee", pages, baseline, patched, base_tests, new_tests,
+        generated_test=gen_bug, target_fields=["international_fee"],
+    )
+    assert outcome["passed"] is False
+    assert outcome["harnessBug"] is True
+    assert "Harness bug" in outcome["harnessBugDetail"]
+    assert outcome["fixed"] == 1
+    assert outcome["reasons"] == []
+
+
+def test_sandbox_verify_generated_test_both_loaders_and_selfcheck():
+    """End-to-end sandbox test: patching a hostname-guarded YAML inside a throwaway
+    sandbox must let BOTH load_uni_config_for('coventry') and load_replay_fixture()
+    extract 17600.0, pass the harness self-check, and detect replay/test disagreement."""
+    from app.services.code_repair import sandbox as sandbox_mod
+    from app.services.code_repair import workflow
+
+    html = """
+    <html><body>
+      <h1>Accountancy BSc (Hons)</h1>
+      <table>
+        <thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>
+        <tbody>
+          <tr><td>UK</td><td>£9,790 per year</td><td>Not available</td></tr>
+          <tr><td>International</td><td class="Fees-International-FullTime">£17,600 per year</td><td>Not available</td></tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+    fixture_meta = {
+        "url": "https://www.coventry.ac.uk/course-structure/ug/accountancy/?term=2026-27",
+        "name": "Accountancy BSc (Hons)",
+        "key": "p0",
+        "university": {
+            "id": 99999,
+            "name": "Coventry University",
+            "scrape_url": "https://www.coventry.ac.uk/study-at-coventry/courses/",
+            "scrape_config": {},
+        },
+    }
+    patched_entry = {
+        "key": "p0",
+        "values": {"international_fee": 17600.0},
+        "evidence": {
+            "international_fee": {
+                "grounded": True,
+                "method": "yaml_declarative:table_row",
+                "snippet": "£17,600 per year",
+            }
+        },
+    }
+    base_box = sandbox_mod.create()
+    patched_box = sandbox_mod.create()
+    try:
+        cov_yaml = patched_box.root / "scraper_config" / "unis" / "coventry.yaml"
+        orig = cov_yaml.read_text(encoding="utf-8")
+        # Append declarative rule only inside the throwaway sandbox
+        patched_yaml = orig.rstrip() + (
+            "\n\nextraction:\n"
+            "  declarative_rules:\n"
+            "    - field: international_fee\n"
+            "      type: table_row\n"
+            "      row_label_regex: '^International$'\n"
+            "      column_header_regex: 'Full-time'\n"
+            "      override: true\n"
+        )
+        # If extraction: already exists in coventry.yaml, merge cleanly via yaml
+        import yaml
+        data = yaml.safe_load(orig) or {}
+        data.setdefault("extraction", {})["declarative_rules"] = [{
+            "field": "international_fee",
+            "type": "table_row",
+            "row_label_regex": "^International$",
+            "column_header_regex": "Full-time",
+            "override": True,
+        }]
+        header_lines = [ln for ln in orig.splitlines() if ln.startswith("#")]
+        cov_yaml.write_text("\n".join(header_lines) + "\n" + yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+        # 1. Exact code pattern that failed on production (load_uni_config_for("coventry"))
+        code_legacy = (
+            "from pathlib import Path\n"
+            "from app.services.scraper.config.loader import load_uni_config_for\n"
+            "from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules\n\n"
+            "def test_coventry_fee_legacy_loader():\n"
+            "    html = (Path(__file__).resolve().parent / '_assistant_replay_fixture.html').read_text(encoding='utf-8')\n"
+            "    cfg = load_uni_config_for('coventry')\n"
+            "    payload, evidence = {}, []\n"
+            "    apply_declarative_rules(html, 'https://www.coventry.ac.uk/course-structure/ug/accountancy/?term=2026-27', payload, evidence, cfg.extraction.declarative_rules)\n"
+            "    assert payload.get('international_fee') == 17600.0\n"
+        )
+        res1 = workflow._verify_generated_test(
+            base_box, patched_box, code_legacy,
+            fixture_html=html, fixture_meta=fixture_meta,
+            patched_entry=patched_entry, check_fields=["international_fee"],
+        )
+        assert res1["passed"] is True, res1
+        assert not res1.get("harnessBug")
+
+        # 2. New unified helper (load_replay_fixture)
+        code_unified = (
+            "from app.services.code_repair.harness import load_replay_fixture\n"
+            "from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules\n\n"
+            "def test_coventry_fee_unified_loader():\n"
+            "    html, url, cfg = load_replay_fixture()\n"
+            "    payload, evidence = {}, []\n"
+            "    apply_declarative_rules(html, url, payload, evidence, cfg.extraction.declarative_rules)\n"
+            "    assert payload.get('international_fee') == 17600.0\n"
+        )
+        res2 = workflow._verify_generated_test(
+            base_box, patched_box, code_unified,
+            fixture_html=html, fixture_meta=fixture_meta,
+            patched_entry=patched_entry, check_fields=["international_fee"],
+        )
+        assert res2["passed"] is True, res2
+        assert not res2.get("harnessBug")
+
+        # 3. Forced replay-vs-test disagreement must trigger harnessBug instead of rejecting the fix
+        mismatched_entry = {
+            **patched_entry,
+            "values": {"international_fee": 99999.0},
+        }
+        res3 = workflow._verify_generated_test(
+            base_box, patched_box, code_unified,
+            fixture_html=html, fixture_meta=fixture_meta,
+            patched_entry=mismatched_entry, check_fields=["international_fee"],
+        )
+        assert res3.get("harnessBug") is True, res3
+        assert "Harness bug" in res3.get("harnessBugDetail", "")
+    finally:
+        base_box.cleanup()
+        patched_box.cleanup()
+
+

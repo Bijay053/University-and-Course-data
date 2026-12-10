@@ -159,6 +159,64 @@ async def _cross_replay(spec: dict) -> dict:
     return {"universities": results}
 
 
+def load_replay_fixture(tests_dir: str | os.PathLike | None = None):
+    """Load the exact (html, url, cfg) used by ``_replay`` for generated tests.
+
+    Reads ``tests/_assistant_replay_fixture.html`` and ``tests/_assistant_replay_fixture.json``
+    and builds ``cfg`` with the exact same ``get_config_for_host(...)`` call as ``_replay``.
+    """
+    from pathlib import Path
+    from urllib.parse import urlparse
+    from app.services.scraper.config import get_config_for_host
+
+    base_tests = Path(tests_dir) if tests_dir is not None else (
+        Path(__file__).resolve().parents[3] / "tests"
+    )
+    html_path = base_tests / "_assistant_replay_fixture.html"
+    meta_path = base_tests / "_assistant_replay_fixture.json"
+    html = html_path.read_text(encoding="utf-8", errors="replace")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    uni = meta["university"]
+    cfg = get_config_for_host(
+        hostname=(urlparse(uni["scrape_url"]).netloc or "").lower(),
+        name=uni["name"],
+        scrape_url=uni["scrape_url"],
+        university_id=uni.get("id"),
+        db_scrape_config=uni.get("scrape_config"),
+        create_missing_stub=False,
+    )
+    return html, str(meta["url"]), cfg
+
+
+def _selfcheck() -> dict:
+    """Run ``apply_declarative_rules`` via ``load_replay_fixture()`` inside the sandbox."""
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+
+    try:
+        html, url, cfg = load_replay_fixture()
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:500], "values": {}, "ruleCount": 0}
+    rules = list(getattr(getattr(cfg, "extraction", None), "declarative_rules", None) or [])
+    payload: dict = {}
+    evidence: list = []
+    try:
+        apply_declarative_rules(html, url, payload, evidence, rules)
+    except Exception as exc:
+        return {
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+            "url": url,
+            "ruleCount": len(rules),
+            "values": {},
+        }
+    return {
+        "error": None,
+        "url": url,
+        "ruleCount": len(rules),
+        "values": {k: _jsonable(v) for k, v in payload.items()},
+        "evidenceFields": sorted({str(e.get("field_key") or "") for e in evidence if isinstance(e, dict)}),
+    }
+
+
 def main(argv: list[str]) -> int:
     install_network_guard()
     mode = argv[1]
@@ -176,6 +234,11 @@ def main(argv: list[str]) -> int:
             spec = json.load(handle)
         result = asyncio.run(_cross_replay(spec))
         with open(argv[3], "w", encoding="utf-8") as handle:
+            json.dump(result, handle)
+        return 0
+    if mode == "selfcheck":
+        result = _selfcheck()
+        with open(argv[2], "w", encoding="utf-8") as handle:
             json.dump(result, handle)
         return 0
     if mode == "test":

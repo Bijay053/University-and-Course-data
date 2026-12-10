@@ -558,26 +558,106 @@ def _extract_admin_config(db_cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in admin_cfg.items() if not k.startswith("_")}
 
 
+def _declared_or_guard_hostname(path: Path) -> str:
+    """Return ``hostname_guard`` or header ``# Hostname:`` declared in *path*."""
+    data = _load_yaml_file(path)
+    if isinstance(data, dict):
+        guard = str(data.get("hostname_guard") or "").strip()
+        if guard:
+            return guard
+    return _declared_yaml_hostname(path)
+
+
+def _sandbox_replay_fixture_university(slug_or_id: str | int) -> dict[str, Any] | None:
+    """When running inside a code-repair sandbox, reuse the exact university spec
+    written alongside ``tests/_assistant_replay_fixture.html`` if it matches *slug_or_id*.
+    """
+    import json
+    meta_path = _CONFIGS_ROOT.parent / "tests" / "_assistant_replay_fixture.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    uni = meta.get("university")
+    if not isinstance(uni, dict):
+        return None
+    uni_id = uni.get("id")
+    uni_scrape_url = str(uni.get("scrape_url") or "")
+    uni_host = (urlparse(uni_scrape_url).hostname or "").lower()
+    uni_slug = _hostname_to_slug(uni_host) if uni_host else ""
+    if isinstance(slug_or_id, int):
+        return uni if uni_id == slug_or_id else None
+    wanted = str(slug_or_id).strip().lower()
+    if wanted and (wanted == uni_slug or wanted == f"{uni_slug}_{uni_id}"):
+        return uni
+    return None
+
+
 def load_uni_config_for(
     slug_or_id: str | int,
     *,
     scrape_url: str = "",
     name: str = "",
 ) -> UniConfig:
-    """Convenience helper to load a tracked per-university YAML config by slug or university_id."""
+    """Convenience helper to load a tracked per-university YAML config by slug or university_id.
+
+    Resolves the YAML's declared hostname (or sandbox replay fixture metadata) when
+    *scrape_url* is omitted so ``hostname_guard`` / ``# Hostname:`` never silently
+    discards the university's YAML recipe.
+    """
+    if not scrape_url:
+        fixture_uni = _sandbox_replay_fixture_university(slug_or_id)
+        if fixture_uni and fixture_uni.get("scrape_url"):
+            return get_config_for_host(
+                hostname=(urlparse(str(fixture_uni["scrape_url"])).netloc or "").lower(),
+                name=name or str(fixture_uni.get("name") or ""),
+                scrape_url=str(fixture_uni["scrape_url"]),
+                university_id=fixture_uni.get("id"),
+                db_scrape_config=fixture_uni.get("scrape_config"),
+                create_missing_stub=False,
+            )
+
     if isinstance(slug_or_id, int):
+        slug = f"uni_{slug_or_id}"
+        resolved_url = scrape_url
+        if not resolved_url:
+            id_matches = sorted(_UNIS_DIR.glob(f"*_{slug_or_id}.yaml"))
+            if id_matches:
+                slug = id_matches[0].stem.rsplit("_", 1)[0]
+                host = _declared_or_guard_hostname(id_matches[0])
+                if host:
+                    resolved_url = f"https://{host}/"
         return load_uni_config(
-            slug=f"uni_{slug_or_id}",
+            slug=slug,
             name=name or f"University {slug_or_id}",
-            scrape_url=scrape_url or f"https://uni-{slug_or_id}.example/",
+            scrape_url=resolved_url or f"https://uni-{slug_or_id}.example/",
             university_id=slug_or_id,
             create_missing_stub=False,
         )
+
     slug = str(slug_or_id).strip().lower()
+    resolved_url = scrape_url
+    university_id: int | None = None
+    if not resolved_url:
+        candidate = _UNIS_DIR / f"{slug}.yaml"
+        if not candidate.exists():
+            id_matches = sorted(_UNIS_DIR.glob(f"{slug}_*.yaml"))
+            if id_matches:
+                candidate = id_matches[0]
+                suffix = candidate.stem[len(slug) + 1:]
+                if suffix.isdigit():
+                    university_id = int(suffix)
+        if candidate.exists():
+            host = _declared_or_guard_hostname(candidate)
+            if host:
+                resolved_url = f"https://{host}/"
     return load_uni_config(
         slug=slug,
         name=name or slug,
-        scrape_url=scrape_url or f"https://www.{slug}.example/",
+        scrape_url=resolved_url or f"https://www.{slug}.example/",
+        university_id=university_id,
         create_missing_stub=False,
     )
 

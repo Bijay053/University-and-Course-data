@@ -734,12 +734,17 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         reasons.append(f"{len(new_failures)} regression test(s) newly fail: " + ", ".join(new_failures[:5]))
     if new_tests["total"] < base_tests["total"]:
         reasons.append("Fewer regression tests ran after the change")
-    if generated_test is not None and not generated_test.get("passed"):
+    harness_bug = bool(generated_test and generated_test.get("harnessBug"))
+    harness_bug_detail = (
+        (generated_test.get("harnessBugDetail") or generated_test.get("reason") or "Harness disagreement between replay and generated test")
+        if harness_bug else None
+    )
+    if generated_test is not None and not generated_test.get("passed") and not harness_bug:
         reasons.append(generated_test.get("reason") or "Generated regression test did not fail before and pass after the fix")
     if cross_university is not None and not cross_university.get("passed"):
         reasons.extend((cross_university.get("regressions") or ["Cross-university replay gate failed"])[:5])
     return {
-        "passed": not reasons,
+        "passed": (not reasons) and (not harness_bug),
         "reasons": reasons[:20],
         "fixed": fixed,
         "stillMalformed": still_broken,
@@ -747,6 +752,7 @@ def evaluate(field: str, pages: list[dict], baseline: dict, patched: dict,
         "controls": sum(1 for p in pages if p["role"] == "control"),
         "tests": {"suites": new_tests.get("suites", []), "total": new_tests["total"],
                   "newFailures": new_failures, "preexistingFailures": base_tests["failed"]},
+        **({"harnessBug": True, "harnessBugDetail": harness_bug_detail} if harness_bug else {}),
         **({"generatedTest": generated_test} if generated_test is not None else {}),
         **({"crossUniversity": cross_university} if cross_university is not None else {}),
     }
@@ -819,16 +825,149 @@ def _precheck_and_normalize_generated_test(code: str, root: Path) -> tuple[str, 
     return normalized, None
 
 
-def _verify_generated_test(base_box, patched_box, code: str, *, fixture_html: str | None = None) -> dict:
+def _values_equivalent(a, b) -> bool:
+    """Compare replay vs declarative self-check values tolerating int/float/numeric-string formatting."""
+    if a == b:
+        return True
+    if a is None or b is None:
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return [str(x).strip().lower() for x in a] == [str(x).strip().lower() for x in b]
+    try:
+        return abs(float(str(a).replace(",", "").strip()) - float(str(b).replace(",", "").strip())) < 1e-6
+    except (TypeError, ValueError):
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _select_fixture_page(
+    pages: list[dict],
+    reproduced: list[dict],
+    patched: dict,
+    check_fields: list[str],
+) -> tuple[dict | None, dict | None]:
+    """Pick the exact affected page that replay marked fixed (falling back to reproduced[0])."""
+    by_key = {p["key"]: p for p in (patched.get("pages") or []) if isinstance(p, dict) and p.get("key")}
+    candidates = [p for p in reproduced if p.get("role", "affected") == "affected"] or [
+        p for p in pages if p.get("role") == "affected"
+    ]
+    for page in candidates:
+        entry = by_key.get(page["key"])
+        if not entry or entry.get("error"):
+            continue
+        vals = entry.get("values") or {}
+        evs = entry.get("evidence") or {}
+        for f in check_fields:
+            method = str((evs.get(f) or {}).get("method") or "")
+            if vals.get(f) not in (None, "", []) and method.startswith("yaml_declarative"):
+                return page, entry
+    for page in candidates:
+        entry = by_key.get(page["key"])
+        if entry and not entry.get("error"):
+            vals = entry.get("values") or {}
+            if any(vals.get(f) not in (None, "", []) for f in check_fields):
+                return page, entry
+    first = candidates[0] if candidates else None
+    return first, (by_key.get(first["key"]) if first else None)
+
+
+def _run_harness_selfcheck(
+    patched_box,
+    fixture_meta: dict,
+    patched_entry: dict,
+    check_fields: list[str],
+) -> dict:
+    """Verify the generated-test path agrees with ``_replay`` on the same fixed row."""
+    res = sandbox_mod.run(
+        patched_box,
+        ["selfcheck", "{scratch}/selfcheck.json"],
+        timeout=120,
+        outputs=("selfcheck.json",),
+    )
+    raw = res["files"].get("selfcheck.json")
+    if res["code"] != 0 or raw is None:
+        return {
+            "ok": False,
+            "harnessBug": True,
+            "detail": f"Harness bug: self-check subprocess failed (exit={res['code']}): {res['output'][-600:]}",
+            "selfcheck": None,
+        }
+    sc = json.loads(raw)
+    if sc.get("error"):
+        return {
+            "ok": False,
+            "harnessBug": True,
+            "detail": (
+                f"Harness bug: replay fixed {fixture_meta.get('name')}, "
+                f"but generated-test loader raised {sc['error']}"
+            ),
+            "selfcheck": sc,
+        }
+    replay_vals = patched_entry.get("values") or {}
+    replay_ev = patched_entry.get("evidence") or {}
+    sc_vals = sc.get("values") or {}
+    for f in check_fields:
+        ev_method = str((replay_ev.get(f) or {}).get("method") or "")
+        expected = replay_vals.get(f)
+        if expected in (None, "", []) or not ev_method.startswith("yaml_declarative"):
+            continue
+        actual = sc_vals.get(f)
+        if not _values_equivalent(expected, actual):
+            return {
+                "ok": False,
+                "harnessBug": True,
+                "detail": (
+                    f"Harness bug: replay marked {fixture_meta.get('name')} fixed "
+                    f"({f}={expected!r} via {ev_method}), but the generated-test path "
+                    f"returned {actual!r} on the same fixture and patched config "
+                    f"(ruleCount={sc.get('ruleCount')}, url={sc.get('url')!r})."
+                ),
+                "selfcheck": sc,
+            }
+    return {"ok": True, "harnessBug": False, "selfcheck": sc}
+
+
+def _verify_generated_test(
+    base_box,
+    patched_box,
+    code: str,
+    *,
+    fixture_html: str | None = None,
+    fixture_meta: dict | None = None,
+    patched_entry: dict | None = None,
+    check_fields: list[str] | None = None,
+) -> dict:
     """Confirm a generated regression test FAILS on baseline and PASSES on patched."""
     if not code or not code.strip():
         return {"present": False, "passed": True, "reason": "No standalone generated test provided"}
     code, pre_err = _precheck_and_normalize_generated_test(code, patched_box.root)
     if pre_err:
         return {"present": True, "passed": False, "precheckFailed": True, "reason": pre_err}
-    if fixture_html:
+    if fixture_html is not None:
         for box_root in (base_box.root, patched_box.root):
-            (box_root / "tests" / "_assistant_replay_fixture.html").write_text(fixture_html, encoding="utf-8")
+            f_html = box_root / "tests" / "_assistant_replay_fixture.html"
+            f_html.write_text(fixture_html, encoding="utf-8")
+            os.chmod(f_html, 0o644)
+    if fixture_meta is not None:
+        meta_json = json.dumps(fixture_meta, default=str)
+        for box_root in (base_box.root, patched_box.root):
+            f_meta = box_root / "tests" / "_assistant_replay_fixture.json"
+            f_meta.write_text(meta_json, encoding="utf-8")
+            os.chmod(f_meta, 0o644)
+
+    selfcheck_data = None
+    if fixture_html is not None and fixture_meta is not None and patched_entry and check_fields:
+        sc = _run_harness_selfcheck(patched_box, fixture_meta, patched_entry, check_fields)
+        selfcheck_data = sc.get("selfcheck")
+        if sc.get("harnessBug"):
+            return {
+                "present": True,
+                "passed": False,
+                "harnessBug": True,
+                "harnessBugDetail": sc["detail"],
+                "selfcheck": selfcheck_data,
+                "reason": sc["detail"],
+            }
+
     try:
         rel_path = sandbox_mod.write_generated_test(base_box.root, code)
         sandbox_mod.write_generated_test(patched_box.root, code)
@@ -857,6 +996,7 @@ def _verify_generated_test(base_box, patched_box, code: str, *, fixture_html: st
         "passedAfter": passed_after,
         "total": patch_res["total"],
         "reason": reason,
+        **({"selfcheck": selfcheck_data} if selfcheck_data is not None else {}),
     }
 
 
@@ -1181,10 +1321,26 @@ async def run(repair_id: str) -> None:
                 if draft_result.get("regression_test"):
                     gen_base_box = await asyncio.to_thread(sandbox_mod.create)
                     boxes.append(gen_base_box)
-                    first_fixture_html = (reproduced[0].get("html") if reproduced else None)
+                    check_fields = list(target_fields or [repair.field])
+                    fix_page, fix_entry = _select_fixture_page(pages, reproduced, patched, check_fields)
+                    first_fixture_html = None
+                    fixture_meta = None
+                    if fix_page is not None:
+                        first_fixture_html = fix_page.get("html")
+                        if first_fixture_html is None and fix_page.get("html_path"):
+                            first_fixture_html = Path(fix_page["html_path"]).read_text(encoding="utf-8", errors="replace")
+                        fixture_meta = {
+                            "url": fix_page["url"],
+                            "name": fix_page["name"],
+                            "key": fix_page["key"],
+                            "university": spec["university"],
+                        }
                     gen_result = await asyncio.to_thread(
                         _verify_generated_test, gen_base_box, box, draft_result["regression_test"],
                         fixture_html=first_fixture_html,
+                        fixture_meta=fixture_meta,
+                        patched_entry=fix_entry,
+                        check_fields=check_fields,
                     )
 
                 cross_eval = None
@@ -1206,6 +1362,11 @@ async def run(repair_id: str) -> None:
                 outcome["isolation"] = patched.get("isolation")
                 if outcome["passed"]:
                     diagnosis["checkpoint"] = _make_checkpoint(attempt, "passed")
+                    break
+                if outcome.get("harnessBug"):
+                    stop_reason = "harness_bug"
+                    diagnosis["harnessBug"] = outcome.get("harnessBugDetail")
+                    diagnosis["checkpoint"] = _make_checkpoint(attempt, stop_reason)
                     break
                 fb_parts = list(outcome["reasons"])
                 if new_tests.get("failed"):
@@ -1251,6 +1412,11 @@ async def run(repair_id: str) -> None:
             elif outcome and outcome.get("passed"):
                 await _update(db, repair, status="passed", error=None,
                               phase="Fix passed sandbox & cross-university replay; awaiting admin/owner release approval",
+                              **values)
+            elif outcome and outcome.get("harnessBug"):
+                await _update(db, repair, status="failed",
+                              phase="Sandbox test harness bug detected (replay fixed the course, but generated-test path disagreed)",
+                              error=str(outcome.get("harnessBugDetail") or "Harness bug detected")[:1000],
                               **values)
             else:
                 await _update(db, repair, status="failed",
