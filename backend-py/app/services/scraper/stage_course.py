@@ -1088,6 +1088,67 @@ async def stage_course(
     payload = mode_guard
     validate_payload_keys("stage_course final payload", payload.keys())
 
+    # Cross-run automatic replacement dedupe (generic):
+    # Maintain one unapproved row per (course page + campus + year) by replacing
+    # older unapproved/held rows from earlier scrape runs automatically (no
+    # manual reject required). Never touches approved or published rows.
+    if not reuse_pending and not preserve_existing:
+        try:
+            from urllib.parse import parse_qsl as _pqsl, urlsplit as _usplit
+            from sqlalchemy import delete as _sqldelete
+
+            _new_url = (payload.get("course_website") or source_url or "").strip()
+            _new_canon = canonical_course_url_key(_new_url)
+            _new_campus = (payload.get("course_location") or "").strip().casefold()
+            _new_year = str(payload.get("fee_year") or "").strip().removesuffix(".0")
+            _TERM_QKEYS = {"term", "year", "entry", "session", "year-of-entry", "entry-year"}
+
+            def _base_page_key(u: str) -> str:
+                if not u:
+                    return ""
+                p = _usplit(u)
+                path = re.sub(r"/20\d{2}(?:[-/]\d{2})?(?=/|$)", "/<term>", p.path.rstrip("/"))
+                q = sorted((k, v) for k, v in _pqsl(p.query) if k.lower() not in _TERM_QKEYS)
+                return f"{(p.hostname or '').lower()}{path}?{q}"
+
+            _new_base = _base_page_key(_new_url)
+            if _new_canon or _new_base:
+                _old_rows = (await db.execute(
+                    select(
+                        ScrapedCourse.id,
+                        ScrapedCourse.course_website,
+                        ScrapedCourse.canonical_course_url,
+                        ScrapedCourse.course_location,
+                        ScrapedCourse.fee_year,
+                    ).where(
+                        ScrapedCourse.university_id == university_id,
+                        ScrapedCourse.scrape_job_id != scrape_job_id,
+                        ScrapedCourse.status.in_(("pending", "review", "review_ready", "needs_confirmation", "held")),
+                    )
+                )).all()
+                _superseded_ids: list[int] = []
+                for _oid, _ourl, _ocanon, _ocampus, _oyear in _old_rows:
+                    _same_exact = bool(_new_canon and _ocanon and _ocanon == _new_canon)
+                    _same_base = bool(_new_base and _ourl and _base_page_key(_ourl) == _new_base)
+                    if not (_same_exact or _same_base):
+                        continue
+                    _old_campus = (_ocampus or "").strip().casefold()
+                    _old_year = str(_oyear or "").strip().removesuffix(".0")
+                    if _old_campus == _new_campus and (
+                        _old_year == _new_year or not _old_year or not _new_year or _same_base
+                    ):
+                        _superseded_ids.append(_oid)
+                if _superseded_ids:
+                    await db.execute(
+                        _sqldelete(ScrapedCourse).where(ScrapedCourse.id.in_(_superseded_ids))
+                    )
+                    log.info(
+                        "stage_course: replaced %d older unapproved row(s) for %r (uni=%s)",
+                        len(_superseded_ids), name, university_id,
+                    )
+        except Exception as _xdedup_exc:  # noqa: BLE001 — never abort staging
+            log.warning("stage_course: cross-run dedupe failed for %r: %s", name, _xdedup_exc)
+
     sc = ScrapedCourse(
         scrape_job_id=scrape_job_id,
         university_id=university_id,

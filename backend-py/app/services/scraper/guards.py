@@ -1377,6 +1377,16 @@ def should_stage_course(
                 effective_name,
             )
             return (True, "accepted")
+        # Generic TBC / unpublished tuition rule: an eligible international
+        # full-time on-campus course whose fee is TBC / not yet published
+        # (and NOT confirmed domestic-only) is staged with fee blank and
+        # fee_term="TBC by university".
+        if (payload.get("fee_term") or "").strip().lower() == "tbc by university":
+            log.info(
+                "[STAGE-OK] course=%r — staged with fee_term='TBC by university'",
+                effective_name,
+            )
+            return (True, "accepted")
         return (False, "no_international_fee")
 
     return (True, "accepted")

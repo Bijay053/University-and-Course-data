@@ -43,9 +43,23 @@ def url_term(url):
     return next(iter(terms), None)
 
 
+_PATH_TERM_RE = re.compile(r"/(20\d{2}(?:[-/]\d{2})?)(?=/|$)")
+
+
+def _path_term(url):
+    parts = urlsplit(url)
+    matches = _PATH_TERM_RE.findall(parts.path or "")
+    for raw in reversed(matches):
+        t = academic_term(raw)
+        if t:
+            return t
+    return None
+
+
 def _course_identity(url):
     parts = urlsplit(url)
-    return (parts.hostname, parts.path.rstrip("/"),
+    norm_path = _PATH_TERM_RE.sub("/<term>", parts.path.rstrip("/"))
+    return (parts.hostname, norm_path,
             sorted((k, v) for k, v in parse_qsl(parts.query) if k.lower() not in _TERM_KEYS))
 
 
@@ -116,16 +130,24 @@ def term_context(html, url):
     variants = {}
     selected = set()
     has_selector = False
-    for node in soup.select("input[type=radio], select option, a[href]"):
+    for node in soup.select("input[type=radio], select option, a[href], button[data-href], button[data-url], [data-term], [data-year]"):
         owner = node.parent if node.name == "option" else node
-        owner_id = " ".join(str(owner.get(k) or "") for k in ("id", "name", "aria-label"))
+        owner_id = " ".join(str(owner.get(k) or "") for k in ("id", "name", "aria-label", "class"))
         label = soup.find("label", attrs={"for": owner.get("id")}) if owner.get("id") else None
         is_selector = bool(_ENTRY_LABEL.search(owner_id + " " + (label.get_text(" ", strip=True) if label else "")))
         has_selector = has_selector or is_selector
-        raw = node.get("href") if node.name == "a" else node.get("value")
-        raw = str(raw or "")
-        target = urljoin(url, raw)
-        term = url_term(target)
+        raw = (
+            node.get("href") if node.name == "a"
+            else (node.get("data-href") or node.get("data-url") or node.get("value"))
+        )
+        raw = str(raw or "").strip()
+        raw_is_url = bool(raw) and (
+            node.name == "a"
+            or raw.startswith(("http://", "https://", "/", "?"))
+            or "?" in raw
+        )
+        target = urljoin(url, raw) if raw_is_url else url
+        term = (url_term(target) or _path_term(target)) if raw_is_url else None
         if node.name == "option" and is_selector and not term:
             term = academic_term(node.get_text(" ", strip=True)) or academic_term(raw)
             if term and owner.get("name") and owner.get("name").lower() in _TERM_KEYS:
@@ -135,12 +157,17 @@ def term_context(html, url):
                 target = urlunsplit(parts._replace(query=urlencode(pairs + [(owner["name"], raw)])))
         if not term or _course_identity(target) != _course_identity(url):
             continue
-        # URL-bearing term radios need no provider-specific selector ID.
+        # URL-bearing term radios/tabs/links need no provider-specific selector ID.
         has_selector = True
         variants.setdefault(term, set()).add(target.split("#", 1)[0])
-        if node.has_attr("checked") or node.has_attr("selected"):
+        if (
+            node.has_attr("checked")
+            or node.has_attr("selected")
+            or str(node.get("aria-selected") or "").lower() == "true"
+            or str(node.get("aria-current") or "").lower() in {"page", "true"}
+        ):
             selected.add(term)
-    requested = url_term(url)
+    requested = url_term(url) or _path_term(url)
     if requested:
         has_selector = True
         if selected and selected != {requested}:
@@ -276,3 +303,39 @@ async def select_latest_term_source(html, url, read):
     if candidate_context["selected"] != latest_term:
         raise TermConflict("entry_term_redirect_conflict")
     return candidate, resolved, candidate_context
+
+
+async def select_latest_term_source_safe(html, url, read):
+    """Best-effort latest-term upgrade for general scraping; falls back to current page."""
+    try:
+        context = term_context(html, url)
+    except TermConflict:
+        return html, url, {"offered": {}, "selected": None, "has_terms": False, "starts": set()}
+    if not context["has_terms"] or not context["offered"]:
+        return html, url, context
+    # Try offered terms from latest to oldest; only switch when a later term succeeds.
+    ordered_terms = sorted(context["offered"].keys(), key=lambda t: (int(t[:4]), t), reverse=True)
+    for term in ordered_terms:
+        if context["selected"] == term:
+            return html, url, context
+        urls = context["offered"].get(term) or set()
+        if len(urls) != 1:
+            continue
+        target_url = next(iter(urls))
+        if target_url.rstrip("/") == url.rstrip("/"):
+            return html, url, context
+        try:
+            raw, resolved, _ = await read(target_url)
+            if not raw or _course_identity(resolved) != _course_identity(url):
+                continue
+            cand_html = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            if len(cand_html.strip()) < 200:
+                continue
+            cand_ctx = term_context(cand_html, resolved)
+            if cand_ctx["selected"] and cand_ctx["selected"] != term:
+                continue
+            cand_ctx["selected"] = cand_ctx["selected"] or term
+            return cand_html, resolved, cand_ctx
+        except Exception:
+            continue
+    return html, url, context

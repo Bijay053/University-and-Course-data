@@ -3085,6 +3085,8 @@ async def extract_course(
     if html is None and _fetch_host in {"excelsia.edu.au", "www.excelsia.edu.au"}:
         from app.services.scraper.excelsia_source import fetch_course as _fetch_excelsia
         html = await _fetch_excelsia(url)
+    _html_was_preprovided: bool = html is not None
+    _latest_term_ctx: dict[str, Any] = {}
     if html is None:
         # ── skip_initial_http_fetch gate ──────────────────────────────────────
         # For 100%-Cloudflare-protected universities (e.g. UEL), every plain
@@ -3373,6 +3375,36 @@ async def extract_course(
                     kind="cqu_shell_bare_missing",
                     url=url,
                 )
+
+    # ── Generic latest intake-year / entry-term upgrade ─────────────────────
+    # For any university worldwide that advertises multiple entry-year / term
+    # variants on a course page (e.g. ?term=2027-28, year tabs, "Year of entry"
+    # switch, or /2027-28/ path variants), switch to the latest available year
+    # before running extractors so fee_year, fees, and intakes come from that
+    # same latest term. Falls back cleanly to the current page when no later
+    # year is published or the variant fetch fails.
+    if html and not _html_was_preprovided:
+        try:
+            from app.services.scraper.application_terms import select_latest_term_source_safe
+
+            async def _read_latest_term(target_url: str):
+                fetched = await fetch_html(target_url)
+                if not fetched:
+                    return b"", target_url, {}
+                return fetched.encode("utf-8", errors="replace"), target_url, {}
+
+            _new_html, _new_url, _latest_term_ctx = await select_latest_term_source_safe(
+                html, url, _read_latest_term
+            )
+            if _new_html and _new_url != url:
+                log.info(
+                    "[LATEST-TERM] upgraded %s -> %s (term=%s)",
+                    url, _new_url, _latest_term_ctx.get("selected"),
+                )
+                html = _new_html
+                url = _new_url
+        except Exception as _lt_exc:  # noqa: BLE001 — never fail extraction on term upgrade
+            log.debug("[LATEST-TERM] skipped for %s: %s", url, _lt_exc)
     if not html:
         _static_retry_cfg = get_uni_config()
         if bool(
@@ -11991,6 +12023,77 @@ async def extract_course(
             "evidence": [],
             "_perf": _perf_flags,
         }
+
+    # ── Latest-term fee_year + intake alignment (generic) ───────────────────
+    if _latest_term_ctx.get("selected"):
+        _sel_term = str(_latest_term_ctx["selected"])
+        if len(_sel_term) >= 4 and _sel_term[:4].isdigit():
+            payload["fee_year"] = int(_sel_term[:4])
+            payload["course_website"] = url
+        _term_starts = sorted(_latest_term_ctx.get("starts") or set())
+        if _term_starts:
+            import calendar as _cal
+            _term_months = list(dict.fromkeys(_cal.month_name[d.month] for d in _term_starts if 1 <= d.month <= 12))
+            if _term_months and not payload.get("intake_months"):
+                payload["intake_months"] = _term_months
+
+    # ── Generic row-oriented International / Full-time fee-table fill + TBC rule ──
+    # Handles any university table where "International" is a row label and
+    # "Full-time" is a column header (so body <tr> text does not repeat "Full-time"),
+    # attaches real HTML quote evidence even when gemini_primary populated the fee
+    # with a synthetic snippet (so validate_fields keeps it), and applies the
+    # generic TBC/unpublished tuition rule when the cell says TBC.
+    _has_real_fee_ev = any(
+        ev.get("field_key") == "international_fee"
+        and ev.get("value") is not None
+        and ev.get("snippet")
+        and not str(ev.get("snippet")).lower().startswith(("gemini_primary:", "ai_fallback:", "ai_rule:"))
+        for ev in evidence
+    )
+    if (
+        (payload.get("international_fee") is None or not _has_real_fee_ev)
+        and not payload.get("fee_table_confirmed_no_international")
+        and not payload.get("domestic_only")
+        and not payload.get("online_only")
+        and not payload.get("parttime_only")
+        and html
+    ):
+        _tbc_detected = bool(payload.get("fee_status_intl_unpublished"))
+        try:
+            from bs4 import BeautifulSoup as _TbcBS
+            from app.services.scraper.application_source import (
+                _NO_INTL_OFFERING_CELL_RE,
+                _UNPUBLISHED_FEE_RE,
+                _extract_intl_fulltime_table_row,
+            )
+            _ft_row = _extract_intl_fulltime_table_row(
+                _TbcBS(html, "html.parser"),
+                target_year=payload.get("fee_year"),
+                course_name=payload.get("course_name") or "",
+            )
+            if _ft_row is not None:
+                _r_label, _r_cell, _r_amt, _r_cur, _r_term = _ft_row
+                if _r_amt is not None:
+                    payload["international_fee"] = _r_amt
+                    if _r_cur:
+                        payload["currency"] = _r_cur
+                    if _r_term:
+                        payload["fee_term"] = _r_term
+                    evidence.append({
+                        "field_key": "international_fee",
+                        "value": _r_amt,
+                        "confidence": 0.95,
+                        "method": "intl_fulltime_table_row",
+                        "source_url": url,
+                        "snippet": f"{_r_label} Full-time: {_r_cell}"[:300],
+                    })
+                elif not _NO_INTL_OFFERING_CELL_RE.match(_r_cell) and _UNPUBLISHED_FEE_RE.search(_r_cell):
+                    _tbc_detected = True
+        except Exception:
+            pass
+        if payload.get("international_fee") is None and _tbc_detected:
+            payload["international_fee"] = None
+            payload["fee_term"] = "TBC by university"
 
     from app.services.scraper.field_validation import validate_fields
     payload, _ = validate_fields(payload, evidence)

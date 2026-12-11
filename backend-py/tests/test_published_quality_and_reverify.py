@@ -577,3 +577,104 @@ def test_term_table_row_fee_evidence_staff_verified_fee_and_unpublished_tbc_rule
         university_id=77,
     )
     assert proof3["bucket"] == "staged", proof3
+
+
+def test_generic_multi_amount_fee_table_selection_and_ielts_band_phrases():
+    from app.services.scraper.extractors.fee import select_main_tuition_from_cell
+    from app.services.scraper.extractors.english_test import _ielts
+    from app.services.scraper.application_source import verify_html
+    from app.services.scraper.guards import should_stage_course
+
+    # Multi-amount cell with placement fee + main tuition
+    amt, cur, term = select_main_tuition_from_cell(
+        "Placement year £1,800; Full-time tuition £18,300 per year",
+        course_name="BSc (Hons) Computer Science",
+    )
+    assert amt == 18300.0 and cur == "GBP" and term == "Annual"
+
+    # Multi-amount cell with MBA / PGDip / PGCert list
+    amt_mba, cur_mba, _ = select_main_tuition_from_cell(
+        "PGCert £6,660 | PGDip £13,320 | MBA £19,980 full-time",
+        course_name="Global Business MBA",
+    )
+    assert amt_mba == 19980.0 and cur_mba == "GBP"
+
+    amt_pgdip, _, _ = select_main_tuition_from_cell(
+        "MBA £19,980 | PGDip £13,320 | PGCert £6,660",
+        course_name="Global Business PGDip",
+    )
+    assert amt_pgdip == 13320.0
+
+    # Generic IELTS band phrases
+    for phrase in (
+        "IELTS 6.0 overall with no component lower than 5.5",
+        "IELTS 6.5 overall with at least 6.0 in each",
+        "IELTS 6.5 overall with a minimum of 5.5 in each element",
+    ):
+        res = _ielts(phrase)
+        assert res is not None, phrase
+        assert res["listening"] == res["reading"] == res["writing"] == res["speaking"]
+        assert res["listening"] in (5.5, 6.0), (phrase, res)
+
+    # Verification accepts "no component lower than 5.5" and "at least 5.5 in each"
+    for eng_text in (
+        "IELTS 6.5 overall with no component lower than 5.5",
+        "IELTS 6.5 overall with at least 5.5 in each",
+        "IELTS 6.5 overall with a minimum of 5.5 in each component",
+    ):
+        p = verify_html(
+            page(IELTS=eng_text), URL, HOME,
+            {**VALUES, "ielts_overall": 6.5, "ielts_listening": 5.5, "ielts_reading": 5.5,
+             "ielts_writing": 5.5, "ielts_speaking": 5.5,
+             "degree_level": "Master's", "category": "Computer Science & IT"},
+            university_id=113,
+        )
+        assert p["bucket"] == "staged", (eng_text, p)
+
+    # TBC rule in staging guard (should_stage_course)
+    ok, reason = should_stage_course(
+        "BSc (Hons) Cyber Security",
+        {"course_name": "BSc (Hons) Cyber Security", "international_fee": None,
+         "fee_term": "TBC by university", "study_mode": "On Campus", "study_load": "Full Time"},
+        source_url="https://www.example.ac.uk/courses/cyber-security",
+    )
+    assert ok is True and reason == "accepted"
+
+    # Domestic-only fee table still rejected even if fee_term is TBC
+    ok2, reason2 = should_stage_course(
+        "BSc (Hons) Cyber Security",
+        {"course_name": "BSc (Hons) Cyber Security", "international_fee": None,
+         "fee_term": "TBC by university", "fee_table_confirmed_no_international": True},
+        source_url="https://www.example.ac.uk/courses/cyber-security",
+    )
+    assert ok2 is False and reason2 == "no_international_fee"
+
+
+@pytest.mark.asyncio
+async def test_latest_term_source_safe_upgrades_query_and_path_variants():
+    from app.services.scraper.application_terms import select_latest_term_source_safe
+
+    html_2026 = (
+        '<html><body><main><h1>Computing BSc</h1>'
+        '<select name="term"><option value="2026-27" selected>2026-27</option>'
+        '<option value="2027-28">2027-28</option></select>'
+        '<dl><dt>Start dates</dt><dd>September 2026</dd></dl></main></body></html>'
+    )
+    html_2027 = (
+        '<html><body><main><h1>Computing BSc</h1>'
+        '<select name="term"><option value="2026-27">2026-27</option>'
+        '<option value="2027-28" selected>2027-28</option></select>'
+        '<dl><dt>Start dates</dt><dd>September 2027, January 2028</dd></dl>'
+        + (" " * 200) + '</main></body></html>'
+    )
+
+    async def fake_read(target_url: str):
+        assert "term=2027-28" in target_url
+        return html_2027.encode("utf-8"), target_url, {}
+
+    out_html, out_url, ctx = await select_latest_term_source_safe(
+        html_2026, "https://www.example.ac.uk/courses/computing?term=2026-27", fake_read
+    )
+    assert "term=2027-28" in out_url
+    assert ctx["selected"] == "2027-28"
+    assert "September 2027" in out_html

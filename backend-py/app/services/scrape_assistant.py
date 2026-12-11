@@ -27,7 +27,7 @@ from app.services.assistant_short_requests import EXTRA_FIELDS
 
 FIELDS = EXTRA_FIELDS | {"international_fee", "ielts_overall", "duration", "course_location", "study_mode", "intake_months"}
 IELTS_COMPONENTS = {"ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"}
-REVIEW_STATUSES = {"pending", "review", "review_ready", "needs_confirmation"}
+REVIEW_STATUSES = {"pending", "review", "review_ready", "needs_confirmation", "held"}
 SOURCE_ACCESS_REGISTRY = True
 ACTIVE = {"queued", "researching"}
 RESEARCH_TIMEOUT = 75
@@ -146,7 +146,7 @@ class ReviewRowLimitError(ValueError):
     """Raised when a review exceeds the single-action pending-row safety limit."""
 
 
-async def context(job_id: str, *, provider_wide: bool = False) -> dict:
+async def context(job_id: str, *, provider_wide: bool = True) -> dict:
     from app.services.scraper.requirement_status import effective_requirement_status
     async with AsyncSessionLocal() as db:
         job = await db.get(ScrapeRuntimeJob, job_id)
@@ -189,7 +189,8 @@ async def context(job_id: str, *, provider_wide: bool = False) -> dict:
             "ieltsBands": {key: getattr(row, "ielts_" + key) for key in ("reading", "writing", "speaking", "listening")},
         } for row in rows for requirements in [effective_requirement_status(row)]]
         counts = (await db.execute(select(ScrapedCourse.status, func.count()).where(
-            ScrapedCourse.scrape_job_id == job_id, ScrapedCourse.university_id == uni.id,
+            True if provider_wide else ScrapedCourse.scrape_job_id == job_id,
+            ScrapedCourse.university_id == uni.id,
         ).group_by(ScrapedCourse.status))).all()
         return {
             "job": {"id": job_id, "status": job.status, "found": job.total_found,

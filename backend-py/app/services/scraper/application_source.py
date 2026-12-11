@@ -263,7 +263,7 @@ _NO_INTL_OFFERING_CELL_RE = re.compile(
 
 
 def _extract_intl_fulltime_table_row(
-    root: BeautifulSoup, target_year: Any = None
+    root: BeautifulSoup, target_year: Any = None, course_name: str = ""
 ) -> tuple[str, str, float | None, str | None, str | None] | None:
     """Find a row-oriented International / Full-time fee cell in a course page table."""
     from app.services.scraper.extractors.declarative_yaml import _parse_fee, select_year_fee_segment
@@ -302,15 +302,13 @@ def _extract_intl_fulltime_table_row(
             cell_text = ft_cell.get_text(" ", strip=True)
             if not cell_text:
                 continue
-            seg = select_year_fee_segment(cell_text, target_year=target_year) or cell_text
-            amt, cur, fterm = _parse_fee(seg, f"{row_label} Full-time {seg}")
+            from app.services.scraper.extractors.fee import select_main_tuition_from_cell
+            amt, cur, fterm = select_main_tuition_from_cell(
+                cell_text, course_name=course_name, target_year=target_year
+            )
             if amt is None:
-                m_cur = re.search(r"(£|GBP|AUD|USD|EUR|CAD|NZD|\$)\s*(\d[\d,]*(?:\.\d+)?)", seg, re.I)
-                if m_cur:
-                    sym = m_cur.group(1).upper()
-                    cur = {"£": "GBP", "€": "EUR", "$": "AUD"}.get(sym, sym)
-                    amt = float(m_cur.group(2).replace(",", ""))
-                    fterm = "Annual"
+                seg = select_year_fee_segment(cell_text, target_year=target_year) or cell_text
+                amt, cur, fterm = _parse_fee(seg, f"{row_label} Full-time {seg}")
             return (row_label, cell_text, amt, cur, fterm)
     return None
 
@@ -447,7 +445,9 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # (preferred over broad prose matching so discounted/wrong-row/ambiguous figures are never used).
     has_intl_tbl = has_international_fee_table(root) if amount else False
     tbl_ev = extract_table_fee_evidence(root, url, values, is_central=False) if has_intl_tbl else None
-    intl_ft_row = _extract_intl_fulltime_table_row(root, target_year=values.get("fee_year"))
+    intl_ft_row = _extract_intl_fulltime_table_row(
+        root, target_year=values.get("fee_year"), course_name=values.get("course_name") or name or title_name
+    )
     if tbl_ev is not None:
         fee = tbl_ev["value"]
         evidence["international_fee"] = [tbl_ev]
@@ -660,11 +660,14 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
         if published_scores - {float(ov_val)}:
             if "ielts_overall" not in promoted:
+                _b_pat = re.escape(f"{float(bands[0] or 0):g}")
                 if (any(b is None for b in bands)
                         or not re.search(
-                            r"\b(?:no (?:element|band|component|sub[- ]?score).*?(?:below|less than)"
-                            r"|minimum (?:element|band|component|of)?)\s*"
-                            + re.escape(f"{float(bands[0] or 0):g}") + r"(?![\d.])",
+                            rf"(?:\bno\s+(?:individual\s+)?(?:element|band|component|skill|section|sub[- ]?(?:score|test)).*?"
+                            rf"(?:below|less\s+than|lower\s+than|under)\s*{_b_pat}(?![\d.])"
+                            rf"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than)\s*"
+                            rf"{_b_pat}(?![\d.])\s*(?:in\s+(?:each|every|all)\b)?"
+                            rf"|\bminimum\s+(?:element|band|component)\s*{_b_pat}(?![\d.]))",
                             english, re.I,
                         )
                         or len(set(bands)) != 1

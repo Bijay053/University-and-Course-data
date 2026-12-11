@@ -1207,6 +1207,110 @@ def _fee_status_year_table(
     return best if best is not None else _FEE_STATUS_INTL_UNPUBLISHED
 
 
+_CELL_ANCILLARY_RE = re.compile(
+    r"\b(?:placement|sandwich|study\s+abroad|year\s+abroad|optional\s+year|"
+    r"deposit|bench\s+fee|application\s+fee|resit|retake|per\s+credit|"
+    r"per\s+module|single\s+module|registration\s+fee|admin(?:istration)?\s+fee|"
+    r"additional\s+cost|field\s+trip|materials?\s+fee|kit\s+fee)\b",
+    re.I,
+)
+_CELL_SUB_AWARD_RE = re.compile(
+    r"\b(?:pg\s*dip|pgdip|postgraduate\s+diploma|pg\s*cert|pgcert|"
+    r"postgraduate\s+certificate|dip\s*he|diphe|cert\s*he|certhe|"
+    r"graduate\s+diploma|graduate\s+certificate)\b",
+    re.I,
+)
+_CELL_AWARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("mba", re.compile(r"\bmba\b", re.I)),
+    ("msc", re.compile(r"\bmsc\b", re.I)),
+    ("ma", re.compile(r"\bma\b", re.I)),
+    ("meng", re.compile(r"\bmeng\b", re.I)),
+    ("llm", re.compile(r"\bllm\b", re.I)),
+    ("mres", re.compile(r"\bmres\b", re.I)),
+    ("mphil", re.compile(r"\bmphil\b", re.I)),
+    ("phd", re.compile(r"\b(?:phd|dphil|doctorate)\b", re.I)),
+    ("pgce", re.compile(r"\bpgce\b", re.I)),
+    ("pgdip", re.compile(r"\b(?:pg\s*dip|pgdip|postgraduate\s+diploma)\b", re.I)),
+    ("pgcert", re.compile(r"\b(?:pg\s*cert|pgcert|postgraduate\s+certificate)\b", re.I)),
+    ("bsc", re.compile(r"\bbsc\b", re.I)),
+    ("ba", re.compile(r"\bba\b", re.I)),
+    ("beng", re.compile(r"\bbeng\b", re.I)),
+    ("llb", re.compile(r"\bllb\b", re.I)),
+    ("bba", re.compile(r"\bbba\b", re.I)),
+    ("fda", re.compile(r"\b(?:fda|fdsc|foundation\s+degree)\b", re.I)),
+)
+_CELL_CURRENCY_AMOUNT_RE = re.compile(
+    r"(£|GBP|A\$|AUD|US\$|USD|C\$|CAD|NZ\$|NZD|€|EUR|RM|MYR|\$)\s*(\d[\d,]*(?:\.\d+)?)",
+    re.I,
+)
+
+
+def select_main_tuition_from_cell(
+    cell_text: str,
+    course_name: str = "",
+    target_year: Any = None,
+) -> tuple[float | None, str | None, str | None]:
+    """Select the main international full-time tuition from a multi-amount cell.
+
+    Skips placement/sandwich/ancillary fees and, when a cell lists multiple
+    award tiers (e.g. MBA / PGDip / PGCert), prefers the course's own award
+    or the primary full-degree tuition.
+    """
+    if not cell_text:
+        return (None, None, None)
+    try:
+        from app.services.scraper.extractors.declarative_yaml import select_year_fee_segment
+        seg = select_year_fee_segment(cell_text, target_year=target_year) or cell_text
+    except Exception:
+        seg = cell_text
+
+    course_awards = {
+        key for key, pat in _CELL_AWARD_PATTERNS if course_name and pat.search(course_name)
+    }
+    candidates: list[tuple[int, int, float, str, str]] = []
+    for idx, m in enumerate(_CELL_CURRENCY_AMOUNT_RE.finditer(seg)):
+        sym = m.group(1).upper()
+        cur = {
+            "£": "GBP", "€": "EUR", "$": "AUD",
+            "A$": "AUD", "US$": "USD", "C$": "CAD", "NZ$": "NZD", "RM": "MYR",
+        }.get(sym, sym)
+        try:
+            amt = float(m.group(2).replace(",", ""))
+        except ValueError:
+            continue
+        if amt < 2_500 or amt > 250_000:
+            continue
+        pre_raw = seg[max(0, m.start() - 55):m.start()]
+        post_raw = seg[m.end():min(len(seg), m.end() + 55)]
+        # Keep ancillary/award checks within the same clause so an earlier
+        # "Placement year £1,800;" never taints "Full-time tuition £18,300".
+        pre = re.split(r"[;|\n]|(?<!\d)\.(?!\d)", pre_raw)[-1]
+        post = re.split(r"[;|\n]|(?<!\d)\.(?!\d)", post_raw)[0]
+        local = f"{pre} {post}"
+        if _CELL_ANCILLARY_RE.search(local):
+            continue
+        if re.search(r"\bpart[- ]?time\b", local, re.I) and not re.search(r"\bfull[- ]?time\b", local, re.I):
+            continue
+        fterm = "Full Course" if re.search(r"\b(?:total|full\s+course|entire\s+course|programme\s+fee)\b", post, re.I) else "Annual"
+        local_awards = {key for key, pat in _CELL_AWARD_PATTERNS if pat.search(local)}
+        score = 0
+        if course_awards and (course_awards & local_awards):
+            score += 40
+        elif course_awards and local_awards and not (course_awards & local_awards):
+            score -= 25
+        if _CELL_SUB_AWARD_RE.search(local) and not (course_awards & {"pgdip", "pgcert"}):
+            score -= 20
+        if re.search(r"\b(?:full[- ]?time|per\s+year|annual|year\s*1)\b", local, re.I):
+            score += 10
+        candidates.append((score, -idx, amt, cur, fterm))
+
+    if not candidates:
+        return (None, None, None)
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, _, amt, cur, fterm = candidates[0]
+    return (amt, cur, fterm)
+
+
 def _extract_fee_table_row(
     html: str,
 ) -> "tuple[int, str] | object | None":
@@ -1400,25 +1504,70 @@ def _extract_fee_table_row(
 
         found_fee_table = True
 
+        # Detect column-header Full-time index (e.g. <thead><th>Student</th><th>Full-time</th><th>Part-time</th></thead>)
+        # so tables where "Full-time" is in the header rather than repeated in each <tr> are parsed accurately.
+        header_ft_col: int | None = None
+        if rows:
+            for ci, hcell in enumerate(rows[0]):
+                if ci == 0:
+                    continue
+                if _ROW_PARTTIME_RE.search(hcell):
+                    continue
+                if _ROW_FULLTIME_RE.search(hcell):
+                    header_ft_col = ci
+                    break
+
         # Scan rows for International + Full-time entries.
         for cells in rows:
             row_text = " | ".join(cells)
             if not _ROW_INTL_RE.search(row_text):
                 continue
+            # Column-header Full-time layout: row 0 has "International", column header_ft_col has the Full-time cell.
+            if (
+                header_ft_col is not None
+                and len(cells) > header_ft_col
+                and _ROW_INTL_RE.search(cells[0])
+                and not _ROW_PARTTIME_RE.search(cells[0])
+            ):
+                ft_cell_text = cells[header_ft_col]
+                sel_amt, _sel_cur, _sel_term = select_main_tuition_from_cell(ft_cell_text)
+                if sel_amt is not None and sel_amt >= 5_000:
+                    amount = int(round(sel_amt))
+                    yr = -1
+                    ym = _ROW_YEAR_RE.search(ft_cell_text) or _ROW_YEAR_RE.search(row_text)
+                    if ym:
+                        yr = int("20" + ym.group(1))
+                    if yr > best_year or (yr == best_year and amount > (best_amount or 0)):
+                        best_year = yr
+                        best_amount = amount
+                        best_ctx = f"{cells[0]} | Full-time | {ft_cell_text}"
+                    continue
+                if re.search(
+                    r"\b(?:tbc|tba|to\s+be\s+confirmed|to\s+be\s+announced|not\s+yet\s+(?:confirmed|published|available)|not\s+published|available\s+soon|coming\s+soon)\b",
+                    ft_cell_text,
+                    re.I,
+                ):
+                    fee_status_unpublished = True
+                    continue
             if not _ROW_FULLTIME_RE.search(row_text):
                 continue
             # Guard: skip rows that contain BOTH Full-time and Part-time tokens
             # (typically a combined header cell — not a data row).
             if _ROW_PARTTIME_RE.search(row_text):
                 continue
-            # Extract the fee amount from this row.
-            am = _AMOUNT_RE.search(row_text)
-            if not am:
-                continue
-            raw = am.group(2) or am.group(3) or ""
-            amount = _parse_amount(raw)
-            if amount is None or amount < 5_000:
-                continue
+            # Extract the main tuition fee amount from this row, skipping
+            # placement/ancillary fees and preferring primary degree over PGDip/PGCert.
+            sel_amt, _sel_cur, _sel_term = select_main_tuition_from_cell(row_text)
+            if sel_amt is not None and sel_amt >= 5_000:
+                amount = int(round(sel_amt))
+            else:
+                am = _AMOUNT_RE.search(row_text)
+                if not am:
+                    continue
+                raw = am.group(2) or am.group(3) or ""
+                amount = _parse_amount(raw)
+                if amount is None or amount < 5_000:
+                    continue
             # Extract year (start year of range), e.g. "2026 to 27" → 2026.
             yr = -1
             ym = _ROW_YEAR_RE.search(row_text)
