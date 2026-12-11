@@ -494,3 +494,38 @@ def test_ielts_band_extractor_declarative_rules_ladder_and_bulk_edit():
     assert b2 is not None and not b2.error
     assert b2.values == {"ielts_overall": 6.5}
     assert b2.match_old_values == {"ielts_overall": 6.0}
+
+
+def test_data_quality_penalizes_empty_ielts_bands_null_study_load_mode_and_category_other():
+    from app.routers.scrape import _score_quality_rows
+
+    base = {
+        "id": 1, "course_name": "BSc (Hons) Psychology", "international_fee": 18300,
+        "fee_term": "Annual", "currency": "GBP", "fee_year": "2027-28",
+        "ielts_overall": 6.0, "ielts_listening": 5.5, "ielts_reading": 5.5,
+        "ielts_writing": 5.5, "ielts_speaking": 5.5,
+        "pte_overall": None, "toefl_overall": None, "cambridge_overall": None, "duolingo_overall": None,
+        "study_mode": "On Campus", "study_load": "Full Time", "degree_level": "Bachelor",
+        "category": "Health & Medicine", "course_location": "Coventry",
+        "intake_months": ["September"], "duration": 3, "duration_term": "Years",
+        "course_website": URL, "extraction_method": {},
+    }
+    perfect = _score_quality_rows([base])["courses"][0]
+    assert perfect["score"] == 100 and perfect["tier"] == "good"
+
+    # Empty IELTS bands lowers score below 100.
+    no_bands = {**base, "id": 2, "ielts_listening": None, "ielts_reading": None, "ielts_writing": None, "ielts_speaking": None}
+    q_bands = _score_quality_rows([no_bands])["courses"][0]
+    assert q_bands["score"] < 100
+    assert any(i["code"] == "missing_ielts_bands" for i in q_bands["issues"])
+
+    # Null study_load and study_mode drops score to Needs Review (<85).
+    no_load_mode = {**base, "id": 3, "study_mode": None, "study_load": None}
+    q_lm = _score_quality_rows([no_load_mode])["courses"][0]
+    assert q_lm["score"] < 85 and q_lm["tier"] == "review"
+
+    # Category "Other" lowers score below 100.
+    cat_other = {**base, "id": 4, "category": "Other"}
+    q_cat = _score_quality_rows([cat_other])["courses"][0]
+    assert q_cat["score"] < 100
+    assert any(i["code"] == "generic_or_missing_category" for i in q_cat["issues"])

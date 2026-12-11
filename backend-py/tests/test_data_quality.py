@@ -168,10 +168,10 @@ class TestMissingFields:
         issues = _run_check(payload)
         assert any(i.code == "missing_location" and i.severity == "info" for i in issues)
 
-    def test_missing_study_mode_is_info(self):
+    def test_missing_study_mode_is_warning(self):
         payload = _good_payload(study_mode=None)
         issues = _run_check(payload)
-        assert any(i.code == "missing_study_mode" and i.severity == "info" for i in issues)
+        assert any(i.code == "missing_study_mode" and i.severity == "warning" for i in issues)
 
     def test_missing_degree_level_is_warning(self):
         payload = _good_payload(degree_level=None)

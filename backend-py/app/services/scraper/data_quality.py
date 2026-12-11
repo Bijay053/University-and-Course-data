@@ -671,6 +671,21 @@ def _check_course(
             add("warning", "missing_english_requirement",
                 "No English language test score found (IELTS / PTE / TOEFL / CAE).")
 
+    # ── 3a. Missing IELTS component bands when overall is populated ──────
+    if payload.get("ielts_overall") is not None and any(
+        k in payload for k in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+    ):
+        missing_bands = [
+            k for k in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+            if payload.get(k) is None
+        ]
+        if missing_bands:
+            add(
+                "warning",
+                "missing_ielts_bands",
+                "IELTS overall score is present but component band score(s) are empty.",
+            )
+
     # ── 3a. Test-accepted flag violations ────────────────────────────────
     # If a university explicitly does not accept a test (*_accepted=False)
     # but the pipeline wrote a score for it anyway (from vision, sibling cache,
@@ -789,15 +804,26 @@ def _check_course(
                     f"the correct page element.",
                 )
 
-    # ── 7. Study mode ────────────────────────────────────────────────────
+    # ── 7. Study mode & study load ───────────────────────────────────────
     study_mode = payload.get("study_mode") or ""
     if not study_mode.strip():
-        add("info", "missing_study_mode",
+        add("warning", "missing_study_mode",
             "Study mode not extracted — will show blank in Review UI.")
+    if "study_load" in payload and not (payload.get("study_load") or "").strip():
+        add("warning", "missing_study_load",
+            "Study load not extracted — will show blank in Review UI.")
 
-    # ── 8. Degree level ───────────────────────────────────────────────────
+    # ── 8. Degree level & category ───────────────────────────────────────
     if not payload.get("degree_level"):
         add("warning", "missing_degree_level", "Degree level not extracted.")
+    if "category" in payload:
+        cat_val = (payload.get("category") or "").strip()
+        if not cat_val or cat_val.lower() == "other":
+            add(
+                "warning",
+                "generic_or_missing_category",
+                "Category is missing or set to generic 'Other' — needs specific subject classification.",
+            )
 
     return issues
 

@@ -6872,7 +6872,7 @@ async def get_course_quality_scores(
                 ielts_overall, ielts_reading, ielts_writing,
                 ielts_listening, ielts_speaking,
                 pte_overall, toefl_overall, cambridge_overall, duolingo_overall,
-                study_mode, degree_level, course_location, intake_months,
+                study_mode, study_load, degree_level, category, course_location, intake_months,
                 duration, duration_term, course_website, fee_year, extraction_method
             FROM scraped_courses
             WHERE university_id = :uni_id
@@ -6908,6 +6908,7 @@ def _score_quality_rows(rows) -> dict:
         "annual_fee_too_high_critical":          "Fee Too High",
         "annual_fee_too_high_warning":           "Fee Above Max",
         "missing_english_requirement":           "Missing IELTS",
+        "missing_ielts_bands":                   "Missing IELTS Bands",
         "english_coherence_toefl":               "IELTS/TOEFL Mismatch",
         "english_coherence_pte":                 "IELTS/PTE Mismatch",
         "english_coherence_duolingo":            "IELTS/DET Mismatch",
@@ -6921,7 +6922,9 @@ def _score_quality_rows(rows) -> dict:
         "suspicious_location":                   "Suspicious Location",
         "campus_not_in_allowlist":               "Invalid Campus",
         "missing_study_mode":                    "No Study Mode",
+        "missing_study_load":                    "No Study Load",
         "missing_degree_level":                  "No Degree Level",
+        "generic_or_missing_category":           "Category: Other",
         "missing_duration":                      "No Duration",
         "suspicious_duration":                   "Bad Duration",
     }
@@ -6946,6 +6949,7 @@ def _score_quality_rows(rows) -> dict:
         },
         "ielts": {
             "missing_english_requirement",
+            "missing_ielts_bands",
             "english_coherence_toefl", "english_coherence_pte",
             "english_coherence_duolingo", "english_coherence_cambridge",
         },
@@ -6953,8 +6957,8 @@ def _score_quality_rows(rows) -> dict:
             "nav_text_location", "location_too_long",
             "suspicious_location", "missing_location", "campus_not_in_allowlist",
         },
-        "study_mode":   {"missing_study_mode"},
-        "degree_level": {"missing_degree_level"},
+        "study_mode":   {"missing_study_mode", "missing_study_load"},
+        "degree_level": {"missing_degree_level", "generic_or_missing_category"},
         "course_name":  {
             "university_name_in_course_title", "generic_course_title",
             "suspiciously_short_title", "missing_course_name",
@@ -6988,7 +6992,9 @@ def _score_quality_rows(rows) -> dict:
             "cambridge_accepted":None,
             "duolingo_accepted": None,
             "study_mode":        row["study_mode"],
+            "study_load":        row["study_load"] if "study_load" in row else row.get("studyLoad"),
             "degree_level":      row["degree_level"],
+            "category":          row.get("category"),
             "course_location":   row["course_location"],
             "intake_months":     row["intake_months"],
             "duration":          row["duration"],
