@@ -31,9 +31,9 @@ def _load_live_uni_config(uni, home: str = ""):
         return None
 
 
-async def check_candidate(db, university_id, name, payload, source_url, *, evidence=None):
+async def check_candidate(db, university_id, name, payload, source_url, *, evidence=None, fetched_html: str | None = None):
     from app.models import University
-    from .application_source import verify_current_source
+    from .application_source import verify_current_source, verify_html
     methods = {k: v for k, v in (payload.get("extraction_method") or {}).items()
                if not k.startswith("application_")}
     candidate = SimpleNamespace(**{
@@ -48,16 +48,45 @@ async def check_candidate(db, university_id, name, payload, source_url, *, evide
     try:
         if not uni or not source_url:
             raise ValueError("Current official source missing")
-        proof = await asyncio.wait_for(
-            verify_current_source(
-                candidate,
-                uni.scrape_url,
-                candidate_evidence=evidence,
-                uni_config=uni_cfg,
-                declarative_out=decl_out,
-            ),
-            20,
-        )
+        if fetched_html and len(fetched_html.strip()) >= 200:
+            # Verify the exact same latest-term HTML page that extraction just
+            # fetched (no redundant live HTTP re-fetch or term-URL drift).
+            verify_payload = {
+                **values_of(candidate),
+                "extraction_method": candidate.extraction_method,
+                "degree_level": payload.get("degree_level"),
+                "category": payload.get("category"),
+            }
+            merged_ev = list(evidence or [])
+            decl_rules = getattr(getattr(uni_cfg, "extraction", None), "declarative_rules", None) if uni_cfg is not None else None
+            if decl_rules:
+                from .extractors.declarative_yaml import apply_declarative_rules
+                d_pay: dict = {}
+                d_ev: list[dict] = []
+                if apply_declarative_rules(fetched_html, source_url, d_pay, d_ev, decl_rules):
+                    verify_payload.update(d_pay)
+                    merged_ev.extend(d_ev)
+                    decl_out["payload"] = d_pay
+            proof = verify_html(
+                fetched_html,
+                source_url,
+                uni.scrape_url or uni.website or source_url,
+                verify_payload,
+                university_id=university_id,
+                candidate_evidence=merged_ev,
+                staff_verified_fee=(methods.get("international_fee") == "staff_verified"),
+            )
+        else:
+            proof = await asyncio.wait_for(
+                verify_current_source(
+                    candidate,
+                    uni.scrape_url,
+                    candidate_evidence=evidence,
+                    uni_config=uni_cfg,
+                    declarative_out=decl_out,
+                ),
+                20,
+            )
         # Sync any values extracted by freshly loaded declarative YAML rules on live HTML
         # so candidate values match proof["values"] and never trigger offering_changed_since_verification.
         for k, v in (decl_out.get("payload") or {}).items():
@@ -81,7 +110,19 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
         ScrapedCourse.university_id == candidate.university_id,
         ScrapedCourse.canonical_course_url == key,
         ScrapedCourse.status.in_(("pending", "review", "review_ready", HOLD, EXCLUDED)),
-    ).order_by(ScrapedCourse.id).with_for_update())) .scalars().all()
+    ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
+    cand_decision = apply_policy(candidate)
+    # Never let a lower-confidence held candidate overwrite or downgrade an
+    # already-confirmed pending/review_ready row for the same course URL.
+    if cand_decision.get("bucket") == "held":
+        confirmed_existing = [r for r in existing if r.status in ("pending", "review_ready")]
+        if confirmed_existing:
+            return confirmed_existing[0], {
+                "bucket": "staged",
+                "reason_codes": [],
+                "preserved_confirmed_pending": True,
+            }
+        existing = [r for r in existing if r.status not in ("pending", "review_ready")]
     rows = existing or [ScrapedCourse(
         scrape_job_id=scrape_job_id, university_id=candidate.university_id,
         course_name=candidate.course_name or "Unconfirmed course",

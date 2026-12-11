@@ -668,7 +668,11 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
     else:
-        published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", english)}
+        _ielts_m = re.search(r"\bielts\b", english, re.I)
+        _ielts_clause = english[_ielts_m.start():] if _ielts_m else english
+        published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", _ielts_clause)}
+        if not published_scores:
+            published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", english)}
         bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
         if published_scores - {float(ov_val)}:
             if "ielts_overall" not in promoted:
@@ -702,7 +706,14 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         extra_val = values.get(extra_key)
         if extra_val is not None:
             num_pat = rf"(?<![\d.]){re.escape(f'{float(extra_val):g}')}(?![\d.])"
-            if not (re.search(extra_kw, extra_eng_haystack, re.I) and re.search(num_pat, extra_eng_haystack)):
+            has_ev_for_extra = any(
+                isinstance(it, dict)
+                and (it.get("field_key") or it.get("fieldKey")) == extra_key
+                and it.get("snippet")
+                and not str(it.get("snippet")).lower().startswith(("gemini_primary:", "ai_fallback:", "ai_rule:"))
+                for it in (candidate_evidence or ())
+            )
+            if not has_ev_for_extra and not (re.search(extra_kw, extra_eng_haystack, re.I) and re.search(num_pat, extra_eng_haystack)):
                 reasons.append("english_unconfirmed")
 
     # Preserve every confirmed/promoted source candidate (including official central page URLs).

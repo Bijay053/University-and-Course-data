@@ -329,12 +329,14 @@ async def stage_runtime_extraction(db, *, scrape_job_id: str, university_id: int
     reuse_pending = "autonomousVerification" not in request and bool(
         targeted_retry or request.get("fullCatalogueReviewOnly")
     )
+    effective_url = (extracted.get("url") or source_url or "").strip() or source_url
     return await stage_course(
         db, scrape_job_id=scrape_job_id, university_id=university_id,
-        course_name=course_name, source_url=source_url, payload=payload,
+        course_name=course_name, source_url=effective_url, payload=payload,
         evidence=evidence, targeted_retry=targeted_retry,
         preserve_existing=preserve_existing,
         reuse_pending=reuse_pending,
+        fetched_html=extracted.get("_fetched_html"),
     )
 
 _PER_COURSE_EXTRACTION_TIMEOUT_SECONDS = float(

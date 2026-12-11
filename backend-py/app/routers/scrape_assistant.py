@@ -943,6 +943,34 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 forceDiscovery=True,
             ), db)
             action["jobId"] = result.job_id
+        elif action["kind"] == "recheck_held":
+            from app.services.scraper.application_persistence import verify_row
+            ids = list(action.get("_ids") or [])[:150]
+            home_url = uni.scrape_url or uni.website or ""
+            actor_label = str(actor.get("email") or actor.get("id") or "assistant")
+            promoted = 0
+            still_held = 0
+            errors = 0
+            for rid in ids:
+                try:
+                    row_obj = await db.get(ScrapedCourse, rid)
+                    if not row_obj or row_obj.university_id != job.university_id:
+                        continue
+                    res = await verify_row(db, row_obj, home_url, actor=actor_label)
+                    if getattr(row_obj, "status", None) == "pending" or (isinstance(res, dict) and res.get("bucket") == "staged"):
+                        promoted += 1
+                    else:
+                        still_held += 1
+                except Exception:
+                    errors += 1
+            action["state"] = "completed"
+            action["resultSummary"] = (
+                f"Rechecked {len(ids)} held course(s): {promoted} promoted to pending, "
+                f"{still_held} still held{f', {errors} error(s)' if errors else ''}. Nothing was published."
+            )
+            for message in messages:
+                if len(message.get("actions", [])) == 1 and message["actions"][0]["id"] == action_id:
+                    message["content"] = action["resultSummary"]
         elif action["kind"] == "repair_catalogue":
             from app.routers.scrape import start_ai_repair
             evidence_urls = action.get("_evidenceUrls") or []

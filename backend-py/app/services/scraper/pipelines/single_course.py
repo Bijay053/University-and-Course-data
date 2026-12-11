@@ -12102,6 +12102,7 @@ async def extract_course(
         "url": url,
         "payload": payload,
         "evidence": evidence,
+        "_fetched_html": html,
         "provenance_footer": footer,
         "gemini_primary_cost_usd": _gemini_primary_cost,
         "gemini_calls": _gcl_get(),

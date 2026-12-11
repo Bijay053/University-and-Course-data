@@ -61,8 +61,17 @@ const STATUS_TEXT: Record<string, string> = {
   reextracting: "Re-extracting pending rows", completed: "Completed",
 };
 
-const show = (value: unknown) =>
-  Array.isArray(value) ? (value.length ? value.join(", ") : "blank") : value === null || value === undefined || value === "" ? "blank" : String(value);
+const show = (value: unknown): string => {
+  if (value === null || value === undefined || value === "") return "blank";
+  if (Array.isArray(value)) return value.length ? value.map(show).join(", ") : "blank";
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).filter(
+      ([, v]) => v !== null && v !== undefined && v !== "",
+    );
+    return entries.length ? entries.map(([k, v]) => `${k}: ${show(v)}`).join(", ") : "blank";
+  }
+  return String(value);
+};
 
 /** Live status of one sandbox-validated scraper repair. Release is owner-only and explicit. */
 export function AssistantCodeRepair({ jobId, repairRef }: { jobId: string; repairRef: CodeRepairRef }) {
