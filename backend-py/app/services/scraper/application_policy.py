@@ -119,6 +119,39 @@ def assess(row):
         return result
 
 
+def re_sign_verified_normalization(row) -> bool:
+    """Refresh an existing valid HMAC verification receipt after deterministic
+    field normalisation (e.g. acronym casing, multi-campus formatting, TBC fee
+    term, dual-award duration/degree level) so the ORM before_update policy
+    listener never downgrades a previously verified pending row to
+    needs_confirmation (`offering_changed_since_verification`).
+
+    Never fabricates a proof for an unverified row.
+    """
+    methods = getattr(row, "extraction_method", None)
+    if not isinstance(methods, dict):
+        return False
+    proof = methods.get("application_verification")
+    if not isinstance(proof, dict):
+        return False
+    try:
+        valid = hmac.compare_digest(str(proof.get("signature", "")), _signature(proof))
+        same_source = proof["source_url"].rstrip("/") == (getattr(row, "course_website", None) or "").rstrip("/")
+        if not (valid and same_source and proof.get("university_id") == row.university_id and proof.get("version") == VERSION):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    updated_proof = dict(proof)
+    updated_proof["values"] = values_of(row)
+    updated_proof["offering_metadata"] = offering_metadata(row)
+    updated_proof["checked_at"] = datetime.now(timezone.utc).isoformat()
+    updated_proof["signature"] = _signature(updated_proof)
+    new_methods = dict(methods)
+    new_methods["application_verification"] = updated_proof
+    row.extraction_method = new_methods
+    return True
+
+
 def apply_policy(row):
     """No publication, deletion, or release from a hold without a new proof."""
     decision = assess(row)

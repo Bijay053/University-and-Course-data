@@ -40,6 +40,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "supply chain", "logistics", "project management",
             "entrepreneurship", "international business", "banking",
             "actuarial", "financial planning", "wealth management",
+            "aviation management", "leadership and management", "risk management",
         ),
     ),
     (
@@ -57,9 +58,10 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "engineering", "mechatronic", "mechatronics", "mechanical",
             "electrical", "civil engineering", "chemical engineering",
-            "aerospace", "robotics", "biomedical engineering", "automotive",
+            "aerospace", "aviation", "robotics", "biomedical engineering", "automotive",
             "telecommunication", "transport systems", "power electronics",
-            "electronics",
+            "electronics", "hydrogen", "metrology", "process control",
+            "measurement", "dimensioning",
         ),
     ),
     (
@@ -67,12 +69,14 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "medicine", "nursing", "pharmacy", "dentistry", "physiotherapy",
             "occupational therapy", "public health", "health science",
-            "biomedical science", "midwifery", "paramedic",
+            "biomedical science", "bioscience", "biosciences", "midwifery", "paramedic",
             # Note: bare "psychology" lives under Arts, Humanities & Social
             # Sciences (matches the live DB taxonomy). Only the clinical
             # variant belongs to Medicine & Health — caught by the multi-word
             # phrase below.
-            "clinical psychology", "clinical",
+            "clinical psychology", "clinical", "cognitive behavioural",
+            "psychotherapy", "musculoskeletal", "neurology", "prescribing",
+            "minor illness", "health assessment", "health care",
             "radiography", "medical", "healthcare", "podiatry",
             "optometry", "chiropractic", "veterinary",
         ),
@@ -87,7 +91,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "creative writing", "music",
             "performing arts", "theatre", "fine arts", "fine art",
             "emergency management", "disaster management", "disaster",
-            "emergency",
+            "emergency", "public safety", "crowded places", "counter terrorism",
             # Psychology lives here per the live DB taxonomy
             # ("course_sub_categories" has Psychology under
             # Arts, Humanities & Social Sciences, and Clinical Psychology

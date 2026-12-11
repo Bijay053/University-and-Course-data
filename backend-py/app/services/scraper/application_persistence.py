@@ -223,6 +223,9 @@ async def verify_row(db, row, home, *, actor):
     from app.models import CourseAuditLog, ScrapedFieldEvidence, University
     from .application_source import verify_current_source
     old_status = row.status
+    # Hard safety guard: never resurrect a retired/rejected row during recheck.
+    if old_status == "rejected":
+        return {"bucket": "rejected", "reason_codes": [row.rejection_reason or "rejected"], "skipped": True}
     methods = dict(row.extraction_method or {})
     uni = await db.get(University, row.university_id) if getattr(row, "university_id", None) else None
     uni_cfg = _load_live_uni_config(uni, home=home)

@@ -107,7 +107,12 @@ async def retire_superseded_placeholders(db, university_id: int) -> int:
 
             # Case 1: Empty placeholder superseded by any populated row.
             should_retire = row_empty and has_populated
-            # Case 2: Older-term or bare-URL duplicate superseded by a newer-term row
+            # Case 2: Any held/needs_confirmation row on the same base course page
+            # as an already-pending/approved/published row is a duplicate and must
+            # be retired so staff confirmation never creates duplicate pending rows.
+            if not should_retire and best_conf >= 2 and row_conf <= 1:
+                should_retire = True
+            # Case 3: Older-term or bare-URL duplicate superseded by a newer-term row
             # of equal or higher confidence (never retire pending in favor of held).
             if not should_retire and best_conf >= row_conf and best_conf >= 1:
                 if best_yr > row_yr and best_yr >= 2026:

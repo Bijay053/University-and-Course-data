@@ -601,7 +601,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         )
         if (not amount or float(amount) <= 0 or float(amount) not in numbers
                 or not period_ok
-                or re.search(r"\b(?:part[ -]*time|deposit)\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
+                or re.search(r"\b(?:part[ -]*time|deposit|bursary|payment\s+from\s+the\s+government|government\s+payment|nhs\s+learning\s+support|stipend|minimum\s+payment)\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
                 or not currency_proven or (amounts and float(amount) not in amounts)):
             reasons.append("fee_unconfirmed")
         elif "international_fee" not in promoted and amounts != {float(amount or 0)}:

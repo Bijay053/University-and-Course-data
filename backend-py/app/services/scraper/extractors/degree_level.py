@@ -79,11 +79,11 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"|\b(?:m\.?sci|m\.?eng)\b[^/\n]{0,12}/\s*(?:b\.?sc|b\.?eng)\b)",
         re.IGNORECASE,
     ), "Bachelor's"),
-    # ── Combined Master's + PGCert/PGDip (e.g. "MSc/PGCert", "MA/PGDip", "LLM/PGDip") ──
-    # Master's is the primary award when paired with exit/intermediate PG awards.
+    # ── Combined Master's + PGCert/PGDip (e.g. "MSc/PGCert", "MSc ... / PGCert ...", "PGDip/... LLM") ──
+    # Master's is the primary award when paired with exit/intermediate PG awards in either order.
     (re.compile(
-        r"\b(?:m\.?sc|m\.?a|ll\.?m|mba|m\.?eng|m\.?res|m\.?arch)\b"
-        r"(?:[^/\n]{0,15}(?:/|,|\band\b|\bor\b)\s*(?:pg\s*(?:cert|dip)|postgraduate\s+(?:certificate|diploma)|graduate\s+(?:certificate|diploma))\b)",
+        r"(?:\b(?:m\.?sc|m\.?a|ll\.?m|mba|m\.?eng|m\.?res|m\.?arch)\b[^\n]{0,120}\b(?:pg\s*(?:cert|dip)|postgraduate\s+(?:certificate|diploma)|graduate\s+(?:certificate|diploma))\b"
+        r"|\b(?:pg\s*(?:cert|dip)|postgraduate\s+(?:certificate|diploma)|graduate\s+(?:certificate|diploma))\b[^\n]{0,120}\b(?:m\.?sc|m\.?a|ll\.?m|mba|m\.?eng|m\.?res|m\.?arch)\b)",
         re.IGNORECASE,
     ), "Master's"),
     # ── Graduate Diploma / Certificate ───────────────────────────────────────

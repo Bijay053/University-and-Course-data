@@ -150,6 +150,10 @@ def normalize_course_name_casing(name: str | None) -> str:
     out = name
     for pat, repl in _ACRONYM_FIXES:
         out = pat.sub(repl, out)
+    # Capitalize lowercase word immediately following a slash (e.g. "PGDip/professional" -> "PGDip/Professional").
+    out = re.sub(r"/([a-z])", lambda m: "/" + m.group(1).upper(), out)
+    # Remove duplicated trailing "(BSc Hons)" / "(BA Hons)" when already preceded by "BSc (Hons)" / "BA (Hons)".
+    out = re.sub(r"\b(BSc|BA|BEng|LLB)\s+\(Hons\)\s+\(\1\s+Hons\)\s*$", r"\1 (Hons)", out, flags=re.IGNORECASE)
     return out
 
 

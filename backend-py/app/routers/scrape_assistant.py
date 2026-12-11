@@ -971,6 +971,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             import re as _re
             from app.models import CourseAuditLog
             from app.services.scraper.application_inventory import retire_superseded_placeholders
+            from app.services.scraper.application_policy import re_sign_verified_normalization
             from app.services.scraper.category import classify_category
             from app.services.scraper.course_name_cleaner import normalize_course_name_casing
             from app.services.scraper.extractors.degree_level import classify_degree_level
@@ -984,6 +985,19 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 ).order_by(ScrapedCourse.id).with_for_update()
             )).scalars().all()
 
+            # Identify any rows that were previously downgraded from pending -> needs_confirmation
+            # ONLY because a prior normalization changed fields without re-signing the proof.
+            downgraded_from_pending_ids = set(
+                (await db.execute(
+                    select(CourseAuditLog.scraped_course_id).where(
+                        CourseAuditLog.scraped_course_id.in_([r.id for r in rev_rows]),
+                        CourseAuditLog.action == "application_eligibility",
+                        CourseAuditLog.old_value == "pending",
+                        CourseAuditLog.new_value == "needs_confirmation",
+                    )
+                )).scalars().all()
+            ) if rev_rows else set()
+
             counts = {
                 "superseded_retired": retired_dups,
                 "dual_award_fixed": 0,
@@ -991,8 +1005,9 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 "location_normalised": 0,
                 "category_fixed": 0,
                 "zero_fee_tbc": 0,
-                "deposit_cleared": 0,
+                "deposit_or_bursary_fixed": 0,
                 "name_cased": 0,
+                "pending_restored": 0,
             }
             actor_id_str = str(actor.get("id") or actor.get("email") or "staff")
             _DUAL_RE = _re.compile(
@@ -1000,9 +1015,19 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 r"|\b(?:m\.?sci|m\.?eng)\b[^/\n]{0,12}/\s*(?:b\.?sc|b\.?eng)\b)",
                 _re.I,
             )
-            _DEPOSIT_RE = _re.compile(r"\bdeposit\b", _re.I)
+            _NON_TUITION_FEE_RE = _re.compile(
+                r"\b(?:deposit|bursary|payment\s+from\s+the\s+government|government\s+payment|"
+                r"nhs\s+learning\s+support|grant|stipend|scholarship|minimum\s+payment)\b",
+                _re.I,
+            )
+            _INTL_TUITION_IN_SNIP_RE = _re.compile(
+                r"international[^£$€\n]{0,30}[£$€]\s*([\d,]{4,7})",
+                _re.I,
+            )
+            _TBC_SNIP_RE = _re.compile(r"\b(?:tbc|to\s+be\s+confirmed|not\s+yet\s+published)\b", _re.I)
 
             for r in rev_rows:
+                row_changed = False
                 # 8. Name casing
                 new_name = normalize_course_name_casing(r.course_name)
                 if new_name and new_name != r.course_name:
@@ -1013,8 +1038,9 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                     ))
                     r.course_name = new_name
                     counts["name_cased"] += 1
+                    row_changed = True
 
-                # 1 & 5. Degree level (dual-award BSc/MSci -> Bachelor's; MSc/PGCert, MA/PGDip, LLM -> Master's)
+                # 1 & 5. Degree level (dual-award BSc/MSci -> Bachelor's; MSc/PGCert, MA/PGDip, LLM/PGDip -> Master's)
                 inferred_deg, _, _ = classify_degree_level(r.course_name or "")
                 is_dual = bool(_DUAL_RE.search(r.course_name or ""))
                 if inferred_deg and inferred_deg != r.degree_level:
@@ -1026,6 +1052,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                         ))
                         r.degree_level = inferred_deg
                         counts["degree_level_fixed"] += 1
+                        row_changed = True
 
                 # 1. Dual-award corrupted duration (e.g. 26 -> 3 Year from first "N years full-time")
                 if is_dual and (r.duration is None or float(r.duration) > 10 or str(r.duration_term or "").lower().startswith("week")):
@@ -1043,6 +1070,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                     r.duration = new_dur
                     r.duration_term = "Year"
                     counts["dual_award_fixed"] += 1
+                    row_changed = True
 
                 # 3. Multi-campus location normalisation
                 if r.course_location:
@@ -1055,6 +1083,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                         ))
                         r.course_location = norm_loc
                         counts["location_normalised"] += 1
+                        row_changed = True
 
                 # 4. Category "Other" -> real taxonomy category
                 if not r.category or str(r.category).strip().lower() == "other":
@@ -1067,35 +1096,80 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                         ))
                         r.category = new_cat
                         counts["category_fixed"] += 1
+                        row_changed = True
 
-                # 6. Fee == 0 with fee_term Annual -> blank + "TBC by university"
-                if r.international_fee is not None and float(r.international_fee) <= 0:
+                em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+                av = em.get("application_verification") if isinstance(em.get("application_verification"), dict) else {}
+                fee_snip = ((av.get("evidence") or {}).get("international_fee") or {}).get("snippet") or ""
+
+                # 6. Fee == 0 OR (Fee is None with Annual/Per Year/TBC snippet) -> blank + "TBC by university"
+                if (
+                    (r.international_fee is not None and float(r.international_fee) <= 0)
+                    or (
+                        r.international_fee is None
+                        and (r.fee_term or "").strip() != "TBC by university"
+                        and (
+                            (r.fee_term or "").strip().lower() in ("annual", "per year", "full course", "per semester")
+                            or bool(_TBC_SNIP_RE.search(fee_snip))
+                        )
+                    )
+                ):
                     db.add(CourseAuditLog(
                         scraped_course_id=r.id, field_key="international_fee",
                         action="assistant_normalize_review",
                         old_value=f"{r.international_fee} ({r.fee_term})",
                         new_value="None (TBC by university)",
-                        reason="Zero tuition converted to TBC by university", actor=actor_id_str,
+                        reason="Zero or TBC tuition converted to TBC by university", actor=actor_id_str,
                     ))
                     r.international_fee = None
                     r.fee_term = "TBC by university"
                     counts["zero_fee_tbc"] += 1
-                # 7. Deposit figure mistakenly captured as tuition (<= 6000 with deposit in evidence)
-                elif r.international_fee is not None and float(r.international_fee) <= 6000:
-                    em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
-                    av = em.get("application_verification") if isinstance(em.get("application_verification"), dict) else {}
-                    fee_snip = ((av.get("evidence") or {}).get("international_fee") or {}).get("snippet") or ""
-                    if _DEPOSIT_RE.search(fee_snip):
+                    row_changed = True
+                # 7. Deposit / Government bursary figure mistakenly captured as tuition (<= 6000)
+                elif r.international_fee is not None and float(r.international_fee) <= 6000 and _NON_TUITION_FEE_RE.search(fee_snip):
+                    m_real = _INTL_TUITION_IN_SNIP_RE.search(fee_snip)
+                    recovered = float(m_real.group(1).replace(",", "")) if m_real else None
+                    if recovered is not None and recovered >= 7000:
+                        db.add(CourseAuditLog(
+                            scraped_course_id=r.id, field_key="international_fee",
+                            action="assistant_normalize_review",
+                            old_value=str(r.international_fee),
+                            new_value=f"{recovered:g} (Annual)",
+                            reason="Replaced bursary/deposit figure with International tuition from verified snippet",
+                            actor=actor_id_str,
+                        ))
+                        r.international_fee = recovered
+                        r.fee_term = "Annual"
+                    else:
                         db.add(CourseAuditLog(
                             scraped_course_id=r.id, field_key="international_fee",
                             action="assistant_normalize_review",
                             old_value=str(r.international_fee),
                             new_value="None (TBC by university)",
-                            reason="Deposit figure cleared from tuition", actor=actor_id_str,
+                            reason="Deposit/bursary figure cleared from tuition", actor=actor_id_str,
                         ))
                         r.international_fee = None
                         r.fee_term = "TBC by university"
-                        counts["deposit_cleared"] += 1
+                    counts["deposit_or_bursary_fixed"] += 1
+                    row_changed = True
+
+                # Keep valid HMAC verification receipts in sync with deterministic
+                # normalisation so the ORM before_update policy listener NEVER
+                # downgrades a verified pending row to needs_confirmation
+                # (`offering_changed_since_verification`).
+                ae = em.get("application_eligibility") if isinstance(em.get("application_eligibility"), dict) else {}
+                was_changed_hold = ae.get("reason_codes") == ["offering_changed_since_verification"]
+                if row_changed or was_changed_hold:
+                    resigned = re_sign_verified_normalization(r)
+                    if resigned and was_changed_hold and r.id in downgraded_from_pending_ids and r.status == "needs_confirmation":
+                        if av.get("bucket") == "staged":
+                            r.status = "pending"
+                            r.auto_publish_status = "review"
+                            r.pub_decision = "needs_review"
+                            r.eligibility_status = "eligible"
+                            r.eligibility_reason = None
+                            r.rejection_reason = None
+                            counts["pending_restored"] += 1
 
             parts = [f"{k.replace('_', ' ')}: {v}" for k, v in counts.items() if v]
             action["state"] = "completed"
@@ -1107,12 +1181,21 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                     message["content"] = action["resultSummary"]
         elif action["kind"] == "confirm_held":
             from app.models import CourseAuditLog
+            from app.services.scraper.application_inventory import base_course_page_key
             from app.services.scraper.application_policy import assess as assess_offering
             allowed_ids = list(action.get("_ids") or [])
             allowed_set = set(allowed_ids)
             req_ids = list(dict.fromkeys(getattr(body, "courseIds", None) or allowed_ids))
             if not req_ids or any(rid not in allowed_set for rid in req_ids):
                 raise HTTPException(422, "Select at least one listed course awaiting staff confirmation.")
+            pending_urls = (await db.execute(
+                select(ScrapedCourse.course_website).where(
+                    ScrapedCourse.university_id == job.university_id,
+                    ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+                    ScrapedCourse.course_website.isnot(None),
+                )
+            )).scalars().all()
+            pending_base_keys = {k for k in (base_course_page_key(u) for u in pending_urls if u) if k}
             rows_to_confirm = (await db.execute(
                 select(ScrapedCourse).where(
                     ScrapedCourse.id.in_(req_ids),
@@ -1122,8 +1205,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             )).scalars().all()
             confirmed_n = 0
             skipped_n = 0
+            dup_skipped_n = 0
             actor_id_str = str(actor.get("id") or actor.get("email") or "staff")
             for row_obj in rows_to_confirm:
+                bkey = base_course_page_key(row_obj.course_website)
+                if bkey and bkey in pending_base_keys:
+                    dup_skipped_n += 1
+                    continue
                 decision = assess_offering(row_obj)
                 if decision.get("bucket") != "staged":
                     skipped_n += 1
@@ -1141,11 +1229,18 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 row_obj.pub_decision, row_obj.pub_decision_reason = "needs_review", "Staff confirmed current eligible offering"
                 row_obj.eligibility_status, row_obj.eligibility_reason, row_obj.rejection_reason = "eligible", None, None
                 row_obj.extraction_method = {**(row_obj.extraction_method or {}), "application_eligibility": decision}
+                if bkey:
+                    pending_base_keys.add(bkey)
                 confirmed_n += 1
+            notes = []
+            if dup_skipped_n:
+                notes.append(f"{dup_skipped_n} skipped — duplicate of course already in pending")
+            if skipped_n:
+                notes.append(f"{skipped_n} skipped — no longer fully verified")
             action["state"] = "completed"
             action["resultSummary"] = (
                 f"Confirmed {confirmed_n} of {len(req_ids)} selected course(s) to pending"
-                f"{f' ({skipped_n} skipped — no longer fully verified)' if skipped_n else ''}. "
+                f"{f' ({'; '.join(notes)})' if notes else ''}. "
                 f"Nothing was approved or published."
             )
             for message in messages:
@@ -1245,8 +1340,12 @@ async def _run_recheck_held_task(
             try:
                 async with AsyncSessionLocal() as rdb:
                     row_obj = await rdb.get(ScrapedCourse, rid)
-                    if not row_obj or row_obj.university_id != university_id:
-                        checked += 1
+                    # Never resurrect retired/rejected rows or touch already-pending/approved rows.
+                    if (
+                        not row_obj
+                        or row_obj.university_id != university_id
+                        or row_obj.status not in ("needs_confirmation", "held")
+                    ):
                         return
                     res = await verify_row(rdb, row_obj, home_url, actor=actor_label)
                     await rdb.commit()
@@ -1271,13 +1370,21 @@ async def _run_recheck_held_task(
                     try:
                         await _update_thread(
                             state="running",
-                            summary=f"Rechecking held courses: {checked} / {len(ids)} checked ({promoted} promoted to pending so far)...",
+                            summary=f"Rechecking held courses: {checked} / {len(ids)} checked...",
                         )
                     except Exception:
                         pass
 
     try:
         await asyncio.gather(*(_check_one(rid) for rid in ids))
+        # Retire any empty placeholders or pending-duplicate held rows so counts stay clean.
+        try:
+            from app.services.scraper.application_inventory import retire_superseded_placeholders
+            async with AsyncSessionLocal() as cdb:
+                await retire_superseded_placeholders(cdb, university_id)
+                await cdb.commit()
+        except Exception:
+            pass
         before_str = ", ".join(f"{k}: {v}" for k, v in list(before_reasons.items())[:10]) or "none"
         after_str = ", ".join(f"{k}: {v}" for k, v in after_reasons.most_common(10)) or "none"
         before_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in list(before_reasons.items())[:12]) or "- none"

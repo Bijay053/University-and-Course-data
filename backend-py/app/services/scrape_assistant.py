@@ -406,12 +406,21 @@ async def investigate(thread_id: str, turn_id: str):
                 uni_id = ctx["university_id"]
                 uni_name = ctx["name"]
                 async with AsyncSessionLocal() as db:
+                    from app.services.scraper.application_inventory import base_course_page_key
                     held_rows = (await db.execute(
                         select(ScrapedCourse).where(
                             ScrapedCourse.university_id == uni_id,
                             ScrapedCourse.status.in_(("needs_confirmation", "held")),
                         ).order_by(ScrapedCourse.id)
                     )).scalars().all()
+                    pending_urls = (await db.execute(
+                        select(ScrapedCourse.course_website).where(
+                            ScrapedCourse.university_id == uni_id,
+                            ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+                            ScrapedCourse.course_website.isnot(None),
+                        )
+                    )).scalars().all()
+                    pending_base_keys = {k for k in (base_course_page_key(u) for u in pending_urls if u) if k}
                 if not held_rows:
                     reply = {
                         "role": "assistant",
@@ -428,6 +437,7 @@ async def investigate(thread_id: str, turn_id: str):
                     return
                 reason_counts: Counter[str] = Counter()
                 confirm_only_rows: list[ScrapedCourse] = []
+                dup_pending_skipped = 0
                 for hr in held_rows:
                     em = hr.extraction_method if isinstance(hr.extraction_method, dict) else {}
                     ae = em.get("application_eligibility") or em.get("application_verification") or {}
@@ -438,7 +448,11 @@ async def investigate(thread_id: str, turn_id: str):
                     for code in norm_codes:
                         reason_counts[code] += 1
                     if norm_codes == ["staff_confirmation_required"]:
-                        confirm_only_rows.append(hr)
+                        bkey = base_course_page_key(hr.course_website)
+                        if bkey and bkey in pending_base_keys:
+                            dup_pending_skipped += 1
+                        else:
+                            confirm_only_rows.append(hr)
 
                 def _confirm_candidate(r: ScrapedCourse) -> dict:
                     em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
