@@ -3856,6 +3856,7 @@ class DeclarativeFieldRule(BaseModel):
     filter: Optional[Literal["date>=today", "current_academic_year"]] = None
     prefer_span: Optional[str] = None
     reject_span: Optional[str] = None
+    normalize_campus: bool = False
     override: bool = True
 
 

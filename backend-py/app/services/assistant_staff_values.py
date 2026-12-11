@@ -49,6 +49,74 @@ class StaffRequest:
     append_fields: set = dataclass_field(default_factory=set)
     review_only: bool = False
     remove_parts: tuple = ()
+    match_old_values: dict = dataclass_field(default_factory=dict)
+
+
+_BULK_REPLACE_FIELDS = {
+    "location": "course_location",
+    "locations": "course_location",
+    "course location": "course_location",
+    "course locations": "course_location",
+    "campus": "course_location",
+    "degree level": "degree_level",
+    "category": "category",
+    "fee term": "fee_term",
+    "currency": "currency",
+    "study mode": "study_mode",
+    "study load": "study_load",
+    "course name": "course_name",
+    "name": "course_name",
+}
+_FIELD_ALT = "|".join(sorted((re.escape(k) for k in _BULK_REPLACE_FIELDS), key=len, reverse=True))
+_QUOTED_OR_PLAIN = r'(?:"([^"]+)"|\'([^\']+)\'|([^\n;.!?]+?))'
+_SET_WHERE_RE = re.compile(
+    rf"\b(?:set|change|update|edit)\s+(?:the\s+)?({_FIELD_ALT})\s*(?:=|to|as)\s*"
+    rf"{_QUOTED_OR_PLAIN}\s+"
+    r"(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?)\s+"
+    r"(?:that|which|where(?:\s+(?:it|the\s+[\w ]+?))?)\s+"
+    r"(?:say|says|have|has|are|is|match|matches|equal|equals|=)\s*"
+    rf"{_QUOTED_OR_PLAIN}\s*[.!]?\s*$",
+    re.I,
+)
+_REPLACE_WITH_RE = re.compile(
+    rf"\breplace\s+{_QUOTED_OR_PLAIN}\s+with\s+{_QUOTED_OR_PLAIN}\s+"
+    rf"(?:in|for|on)\s+(?:the\s+)?({_FIELD_ALT})"
+    r"(?:\s+(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?))?\s*[.!]?\s*$",
+    re.I,
+)
+
+
+def _first_group(*vals):
+    for v in vals:
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    return ""
+
+
+def bulk_value_replace(prompt):
+    """Parse explicit bulk pending-row value replacement (field + old_value -> new_value)."""
+    p = prompt.replace("“", '"').replace("”", '"').replace("’", "'").replace("‘", "'").strip()
+    m = _SET_WHERE_RE.search(p)
+    if m:
+        field = _BULK_REPLACE_FIELDS.get(m.group(1).strip().lower())
+        new_val = _first_group(m.group(2), m.group(3), m.group(4))
+        old_val = _first_group(m.group(5), m.group(6), m.group(7))
+        if field and new_val and old_val and new_val != old_val:
+            return StaffRequest(
+                {field: new_val}, True, prompt,
+                review_only=True, match_old_values={field: old_val},
+            )
+    m2 = _REPLACE_WITH_RE.search(p)
+    if m2:
+        old_val = _first_group(m2.group(1), m2.group(2), m2.group(3))
+        new_val = _first_group(m2.group(4), m2.group(5), m2.group(6))
+        field = _BULK_REPLACE_FIELDS.get(m2.group(7).strip().lower())
+        if field and new_val and old_val and new_val != old_val:
+            return StaffRequest(
+                {field: new_val}, True, prompt,
+                review_only=True, match_old_values={field: old_val},
+            )
+    return None
 
 
 _REMOVE_LOCATION = re.compile(
@@ -114,6 +182,9 @@ def parse(prompt, messages=()):
             if messages[index].get("role") == "user" and text != prompt and EDIT.search(text):
                 return parse(text, messages[:index])
         return StaffRequest({}, False, prompt, "There is no earlier explicit field edit to apply.")
+    replace_req = bulk_value_replace(prompt)
+    if replace_req:
+        return replace_req
     clauses = [c.strip(" ,.") for c in re.split(r"\n+|\balso\b", prompt, flags=re.I) if c.strip(" ,.")]
     if len(clauses) > 1 and all(EDIT.search(c) for c in clauses):
         parts = [parse(c, ()) for c in clauses]

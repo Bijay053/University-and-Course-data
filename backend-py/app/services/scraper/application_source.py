@@ -375,6 +375,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             evidence["intake_months"] = [{"value": ", ".join(expected_months), "snippet": ", ".join(expected_months), "source_url": url, "promoted": True}]
 
     # ── 6. International tuition fee ─────────────────────────────────────────
+    from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
     fee = text("international_fee")
     amount = values.get("international_fee")
     # Check structured multi-row scholarship/fee tables on the course page first
@@ -408,31 +409,74 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             # the course page itself did not mark the course domestic-only.
             if "eligibility_unconfirmed" in reasons and "domestic_only" not in excluded:
                 reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
-    numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
-    amounts = {float(x.replace(",", "")) for x in re.findall(
-        r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
-    currency = str(values.get("currency") or "")
-    currency_proven = (
-        currency in fee
-        or (currency == "GBP" and "£" in fee)
-        or (currency == "EUR" and "€" in fee)
-        or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
-    )
-    period_pattern = {
-        "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
-        "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
-        "Per Semester": r"\bper semester\b",
-    }.get(values.get("fee_term") or "Annual", r"(?!)")
-    if (not amount or float(amount) not in numbers
-            or not re.search(period_pattern, fee, re.I)
-            or re.search(r"\bpart[ -]*time\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
-            or not currency_proven or (amounts and float(amount) not in amounts)):
-        reasons.append("fee_unconfirmed")
-    elif "international_fee" not in promoted and amounts != {float(amount or 0)}:
-        reasons.append("fee_unconfirmed")
-    fee_years = set(re.findall(r"\b20\d{2}\b", fee))
-    if values.get("fee_year") is not None and fee_years and str(int(values["fee_year"])) not in fee_years:
-        reasons.append("fee_unconfirmed")
+
+    # Policy: an active course whose official international fee cell explicitly says
+    # "TBC" / "to be confirmed" is publishable with fee blank and marked "TBC by university".
+    tbc_fee_confirmed = False
+    if amount is None:
+        tbc_snippet = fee if is_tbc_fee_text(fee) else ""
+        if not tbc_snippet:
+            for tr in root.find_all("tr"):
+                cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+                if len(cells) >= 2 and re.search(r"\b(?:international|overseas)\b", cells[0], re.I):
+                    cell_cand = cells[1]
+                    if is_tbc_fee_text(cell_cand):
+                        tbc_snippet = f"{cells[0]} {cell_cand}".strip()
+                        break
+        if tbc_snippet and str(values.get("fee_term") or "").strip().lower() == "tbc by university":
+            tbc_fee_confirmed = True
+            if not evidence.get("international_fee"):
+                evidence["international_fee"] = [{
+                    "value": "TBC by university",
+                    "snippet": tbc_snippet,
+                    "source_url": url,
+                    "promoted": True,
+                }]
+            promoted.add("international_fee")
+
+    if not tbc_fee_confirmed:
+        numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
+        amounts = {float(x.replace(",", "")) for x in re.findall(
+            r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
+        currency = str(values.get("currency") or "")
+        currency_proven = (
+            currency in fee
+            or (currency == "GBP" and "£" in fee)
+            or (currency == "EUR" and "€" in fee)
+            or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
+        )
+        period_pattern = {
+            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
+            "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
+            "Per Semester": r"\bper semester\b",
+        }.get(values.get("fee_term") or "Annual", r"(?!)")
+        _dur_v = values.get("duration")
+        _dur_t = _key(values.get("duration_term")).rstrip("s")
+        one_year_course = bool(
+            _dur_v is not None and (
+                (float(_dur_v) == 1.0 and _dur_t == "year")
+                or (float(_dur_v) == 12.0 and _dur_t == "month")
+            )
+        )
+        # On a 1-year full-time course, a single-amount international full-time cell
+        # (e.g. "International £21,300" with no "per year" text) is the course fee.
+        period_ok = bool(re.search(period_pattern, fee, re.I)) or (
+            one_year_course
+            and values.get("fee_term") in (None, "", "Annual", "Full Course")
+            and bool(amounts)
+            and amount is not None
+            and float(amount) in amounts
+        )
+        if (not amount or float(amount) not in numbers
+                or not period_ok
+                or re.search(r"\bpart[ -]*time\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
+                or not currency_proven or (amounts and float(amount) not in amounts)):
+            reasons.append("fee_unconfirmed")
+        elif "international_fee" not in promoted and amounts != {float(amount or 0)}:
+            reasons.append("fee_unconfirmed")
+        fee_years = set(re.findall(r"\b20\d{2}\b", fee))
+        if values.get("fee_year") is not None and fee_years and str(int(values["fee_year"])) not in fee_years:
+            reasons.append("fee_unconfirmed")
 
     # ── 7. Duration ──────────────────────────────────────────────────────────
     _NUM_WORDS = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six"}
@@ -692,6 +736,28 @@ async def _verify_current_source(
             "method": "application.entry_term", "selected": True,
             "decision_status": "selected",
         })
+
+    # Auto-mark official TBC international fees as "TBC by university" when fee is blank
+    # (even on universities without a declarative fee rule).
+    if payload.get("international_fee") is None and "international_fee" not in decl_payload and not decl_payload.get("fee_term"):
+        from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
+        _soup_tbc = BeautifulSoup(html, "html.parser")
+        for _tr in _soup_tbc.find_all("tr"):
+            _cells = [_c.get_text(" ", strip=True) for _c in _tr.find_all(["th", "td"])]
+            if len(_cells) >= 2 and re.search(r"\b(?:international|overseas)\b", _cells[0], re.I) and is_tbc_fee_text(_cells[1]):
+                decl_payload["fee_term"] = "TBC by university"
+                if "fee_term" not in updated_fields:
+                    updated_fields.append("fee_term")
+                decl_evidence.append({
+                    "field_key": "international_fee",
+                    "value": "TBC by university",
+                    "snippet": f"{_cells[0]} {_cells[1]}".strip(),
+                    "source_url": url,
+                    "method": "application.tbc_fee",
+                    "selected": True,
+                    "decision_status": "selected",
+                })
+                break
 
     # Derive missing degree_level / category from the course name and verified page
     # so rows with classifiable titles (e.g. BSc, MLaw, HTQ) are populated cleanly,

@@ -214,3 +214,118 @@ async def test_reverify_published_courses_upgrades_to_latest_term_normalizes_loc
             select(CourseAuditLog).where(CourseAuditLog.course_id == cid, CourseAuditLog.action == "published_reverify_latest_term")
         )).scalars().all()
         assert {a.field_key for a in audits} >= {"course_location", "degree_level", "category", "international_fee", "intakes"}
+
+
+def test_one_year_pg_single_amount_international_cell_passes_fee_gate():
+    from app.services.scraper.application_source import verify_html
+
+    pg_html = page(**{
+        "Duration": "1 year full-time",
+        "International tuition fee": "",
+    }) + (
+        '<table><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr>'
+        '<tr><td>International</td><td class="Fees-International-FullTime">£21,300</td><td>Not available</td></tr></table>'
+    )
+    ev = [{
+        "field_key": "international_fee",
+        "value": 21300.0,
+        "snippet": "International £21,300",
+        "source_url": URL,
+        "method": "yaml_declarative:table_row",
+        "selected": True,
+        "decision_status": "selected",
+    }]
+    proof = verify_html(
+        pg_html, URL, HOME,
+        {**VALUES, "international_fee": 21300.0, "currency": "GBP", "fee_term": "Annual",
+         "duration": 1.0, "duration_term": "Years",
+         "degree_level": "Master's", "category": "Business & Management"},
+        university_id=113, candidate_evidence=ev,
+    )
+    assert proof["bucket"] == "staged", proof
+
+
+def test_parse_fee_ignores_academic_year_and_extracts_currency_anchored_amount():
+    from app.services.scraper.extractors.declarative_yaml import _parse_fee, is_tbc_fee_text
+
+    cell = "2027/28 fees TBC 2026/27 fees: £20,800 per year £21,300 per year"
+    amt, cur, term = _parse_fee(cell, f"International {cell}")
+    assert amt == 20800.0 and cur == "GBP" and term == "Annual"
+    assert not is_tbc_fee_text(cell)
+
+    tbc_only = "2027/28 fees TBC"
+    assert _parse_fee(tbc_only, f"International {tbc_only}") == (None, None, None)
+    assert is_tbc_fee_text(tbc_only)
+    assert is_tbc_fee_text("TBC per year")
+    assert not is_tbc_fee_text("Not available")
+
+
+def test_tbc_official_fee_is_publishable_with_blank_fee_while_other_fields_stay_strict():
+    from app.services.scraper.application_source import verify_html
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+
+    tbc_html = page(**{"International tuition fee": ""}) + (
+        '<table><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr>'
+        '<tr><td>International</td><td class="Fees-International-FullTime">TBC per year</td><td>Not available</td></tr></table>'
+    )
+    payload, ev = {}, []
+    updated = apply_declarative_rules(tbc_html, URL, payload, ev, [
+        DeclarativeFieldRule(field="international_fee", type="table_row",
+                             row_label_regex="^International$", column_header_regex="Full-time", override=True),
+    ])
+    assert "international_fee" in updated
+    assert payload["international_fee"] is None
+    assert payload["fee_term"] == "TBC by university"
+
+    proof = verify_html(
+        tbc_html, URL, HOME,
+        {**VALUES, "international_fee": None, "fee_term": "TBC by university",
+         "degree_level": "Master's", "category": "Arts & Humanities"},
+        university_id=113, candidate_evidence=ev,
+    )
+    assert proof["bucket"] == "staged", proof
+
+    # Other required fields stay strict even when fee is TBC.
+    strict_proof = verify_html(
+        tbc_html, URL, HOME,
+        {**VALUES, "international_fee": None, "fee_term": "TBC by university",
+         "ielts_overall": None, "degree_level": "Master's", "category": "Arts & Humanities"},
+        university_id=113, candidate_evidence=ev,
+    )
+    assert strict_proof["bucket"] == "held"
+    assert "english_unconfirmed" in strict_proof["reason_codes"]
+
+
+def test_assistant_bulk_value_replace_yaml_normalize_campus_and_no_multi_issue_misroute():
+    from app.services import assistant_name_cleanup, assistant_staff_values
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+
+    req1 = assistant_staff_values.parse(
+        'Set course location to "Coventry" for the pending rows that say "Coventry University (Coventry)"'
+    )
+    assert req1 is not None and not req1.error
+    assert req1.values == {"course_location": "Coventry"}
+    assert req1.match_old_values == {"course_location": "Coventry University (Coventry)"}
+    assert req1.review_only is True and req1.all_courses is True
+
+    req2 = assistant_staff_values.parse(
+        'Replace "Coventry University (Coventry)" with "Coventry" in course location for all pending rows'
+    )
+    assert req2 is not None and not req2.error
+    assert req2.values == {"course_location": "Coventry"}
+    assert req2.match_old_values == {"course_location": "Coventry University (Coventry)"}
+
+    # Multi-issue prompt mentioning names/intakes alongside location/fees must NOT route to intake-suffix cleanup.
+    assert not assistant_name_cleanup.requested(
+        "Remove the university name from course location, fix the 2027-28 fees and intakes, and update the YAML rule"
+    )
+    # Pure intake-date suffix cleanup prompt still routes normally.
+    assert assistant_name_cleanup.requested(
+        "Remove intake dates from all pending course names"
+    )
+
+    rule = DeclarativeFieldRule(
+        field="course_location", type="key_value", label_regex="^Location", normalize_campus=True,
+    )
+    assert rule.normalize_campus is True

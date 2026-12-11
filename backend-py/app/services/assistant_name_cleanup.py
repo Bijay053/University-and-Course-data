@@ -14,11 +14,17 @@ from app.services.assistant_staff_edits import permissions, state, version
 
 
 def requested(prompt):
+    # Never hijack multi-issue prompts that also ask about other fields or YAML rules.
+    if re.search(
+        r"\b(?:fees?|tuition|ielts|pte|toefl|english|locations?|campuses?|"
+        r"degree\s+levels?|categor(?:y|ies)|durations?|yaml|rules?|configs?|re-?extract)\b",
+        prompt, re.I,
+    ):
+        return False
     return bool(
         not re.search(r"\b(?:merge|consolidate|combine)\b|\bmake\b.*\bmultiple\s+intakes?\b", prompt, re.I)
-        and not re.search(r"\bonly\s+(?:fix\s+)?(?:ielts|fees?|delivery|location)\b", prompt, re.I)
         and re.search(r"\bcourses?\s+(?:names?|titles?)\b|\b(?:names?|titles?)\s+of\b", prompt, re.I)
-        and re.search(r"\b(?:intakes?|dates?|jan(?:uary)?|sep(?:tember)?|apr(?:il)?)\b", prompt, re.I)
+        and re.search(r"\b(?:intakes?|dates?|suffix(?:es)?|jan(?:uary)?|sep(?:tember)?|apr(?:il)?)\b", prompt, re.I)
         # Generic "fix this all" retains the existing consolidation workflow.
         # Name-only cleanup is an explicit remove/clean/strip operation.
         and re.search(r"\b(?:clean|remove|strip|correct)\b", prompt, re.I)

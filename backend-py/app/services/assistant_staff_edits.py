@@ -137,7 +137,11 @@ async def apply(service, db, action, university_id, actor_id, *, confirmed=False
                     and any(str(w).startswith("english_source_gap:alternatives_not_published|")
                             for w in (row.scrape_warnings or []))
                 )
-                if not equal and not unsupported_clear:
+                explicit_old_match = (
+                    proof.field_key in (action.get("_matchOldValues") or {})
+                    and str(actual).strip().casefold() == str(action["_matchOldValues"][proof.field_key]).strip().casefold()
+                )
+                if not equal and not unsupported_clear and not explicit_old_match:
                     raise ValueError(f"Official {proof.field_key} evidence for row {row.id} conflicts; review the conflict")
         elif "intake_months" in values and any(r.intake_year or r.intake_day or not r.is_open for r in related["intakes"]):
             raise ValueError("Dated or closed published intakes require explicit entry selection; no dates or availability were changed")
@@ -246,7 +250,7 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                     continue
                 query = select(model).where(model.university_id == ctx["university_id"],
                     model.status.in_(service.REVIEW_STATUSES if kind == "pending" else ["active"]))
-                if request.review_only:
+                if request.review_only and not request.match_old_values:
                     query = query.where(ScrapedCourse.scrape_job_id == thread.job_id)
                 for row in (await db.execute(query.order_by(model.id))).scalars():
                     name = row.course_name if kind == "pending" else row.name
@@ -257,6 +261,11 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                     if not name or "://" in name or ".edu" in name:
                         raise ValueError("A selected row needs course-identity review")
                     before, related = await state(db, row, kind, request.values)
+                    if request.match_old_values and any(
+                        str(before.get(k) or "").strip().casefold() != str(old_v).strip().casefold()
+                        for k, old_v in request.match_old_values.items()
+                    ):
+                        continue
                     values = {k:v for k,v in request.values.items()
                               if k not in request.missing_only or before.get(k) in (None, "", [])}
                     for key in request.append_fields:
@@ -283,6 +292,7 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                 requiresConfirmation=len(targets) > 10 or any(t["kind"] == "published" for t in targets),
                 _targets=targets, _values=request.values, _instruction=request.instruction,
                 _appendFields=list(request.append_fields),
+                _matchOldValues=dict(request.match_old_values),
                 _counts={"inspected": inspected, "updated": 0, "skipped": inspected - len(targets), "failed": 0},
                 _turnId=turn_id, _universityId=ctx["university_id"])
             content = f"Inspected: {inspected}; updated: 0; skipped: {inspected}; failed: 0. No matching course records need changes."

@@ -185,6 +185,38 @@ def _detect_fee_year(soup: BeautifulSoup, url: str, snippet: str) -> str | None:
     return None
 
 
+_CURRENCY_PREFIX_AMOUNT_RE = re.compile(
+    r"(?:A\$|AU\$|NZ\$|CA\$|C\$|US\$|S\$|HK\$|RM|MYR|AUD|CAD|NZD|GBP|EUR|USD|CHF|SEK|NOK|DKK|JPY|CNY|KRW|SGD|[£€$¥₹])\s*"
+    r"(\d[\d.,\s]*\d|\d+)",
+    re.I,
+)
+_CURRENCY_SUFFIX_AMOUNT_RE = re.compile(
+    r"(\d[\d.,\s]*\d|\d+)\s*(?:MYR|AUD|CAD|NZD|GBP|EUR|USD|CHF|SEK|NOK|DKK|JPY|CNY|KRW|SGD)\b",
+    re.I,
+)
+_TBC_FEE_RE = re.compile(
+    r"\b(?:tbc|tba|to\s+be\s+confirmed|to\s+be\s+announced)\b",
+    re.I,
+)
+_NOT_AVAILABLE_FEE_RE = re.compile(
+    r"\b(?:not\s+available|n/a|not\s+offered|closed\s+to\s+international)\b",
+    re.I,
+)
+
+
+def is_tbc_fee_text(text: str) -> bool:
+    """True when an official international fee cell explicitly says TBC/TBA with no currency amount."""
+    s = _norm_ws(text)
+    if not s or not _TBC_FEE_RE.search(s) or _NOT_AVAILABLE_FEE_RE.search(s):
+        return False
+    # If an explicit currency-anchored tuition amount is also present, it is a priced fee, not blank TBC.
+    for m in (*_CURRENCY_PREFIX_AMOUNT_RE.finditer(s), *_CURRENCY_SUFFIX_AMOUNT_RE.finditer(s)):
+        val = parse_locale_number(m.group(1))
+        if val is not None and 1_000 <= val <= 500_000:
+            return False
+    return True
+
+
 def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None) -> tuple[float | None, str | None, str | None]:
     # Require explicit currency marker so UCAS points ("120") / credit counts ("80") never parse as tuition.
     if not _EXPLICIT_CURRENCY_RE.search(span) and not _EXPLICIT_CURRENCY_RE.search(full_snippet):
@@ -192,8 +224,21 @@ def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None)
     # Reject domestic/EU/bursary-discounted text when parsing international tuition
     if re.search(r"\bwith\s+eu\s+support\s+bursary\b|\bucas\s+points?\b|\bcredits?\b", span, re.I):
         return None, None, None
-    amount = parse_locale_number(span)
-    if amount is None or amount < 1_000 or amount > 500_000:
+    # Always extract currency-anchored amounts first so academic years like "2027/28 fees TBC"
+    # or "2026/27 fees: £20,800" NEVER parse the year (2027) as tuition.
+    amount = None
+    for candidate_text in (span, full_snippet):
+        for pat in (_CURRENCY_PREFIX_AMOUNT_RE, _CURRENCY_SUFFIX_AMOUNT_RE):
+            for m in pat.finditer(candidate_text):
+                parsed = parse_locale_number(m.group(1))
+                if parsed is not None and 1_000 <= parsed <= 500_000:
+                    amount = parsed
+                    break
+            if amount is not None:
+                break
+        if amount is not None:
+            break
+    if amount is None:
         return None, None, None
     currency = detect_currency(span, country_code=country_code) or detect_currency(full_snippet, country_code=country_code)
     fee_term = detect_fee_term(span) or detect_fee_term(full_snippet)
@@ -656,17 +701,31 @@ def apply_declarative_rules(
         if field == "international_fee":
             amount, currency, fee_term = _parse_fee(span or "", snippet, country_code=country_code)
             if amount is None:
-                continue
-            payload["international_fee"] = amount
-            if currency:
-                payload["currency"] = currency
-            if fee_term:
-                payload["fee_term"] = fee_term
-            detected_fy = _detect_fee_year(soup, url, snippet)
-            if detected_fy:
-                payload["fee_year"] = detected_fy
-            payload["international_eligible"] = True
-            ev_val: Any = amount
+                if is_tbc_fee_text(span or "") or is_tbc_fee_text(snippet):
+                    payload["international_fee"] = None
+                    payload["fee_term"] = "TBC by university"
+                    if currency:
+                        payload["currency"] = currency
+                    detected_fy = _detect_fee_year(soup, url, snippet)
+                    if detected_fy:
+                        payload["fee_year"] = detected_fy
+                    payload["international_eligible"] = True
+                    ev_val = "TBC by university"
+                else:
+                    continue
+            else:
+                payload["international_fee"] = amount
+                if currency:
+                    payload["currency"] = currency
+                if fee_term:
+                    payload["fee_term"] = fee_term
+                elif rtype == "table_row":
+                    payload["fee_term"] = "Annual"
+                detected_fy = _detect_fee_year(soup, url, snippet)
+                if detected_fy:
+                    payload["fee_year"] = detected_fy
+                payload["international_eligible"] = True
+                ev_val = amount
         elif field == "duration":
             val, term = _parse_duration(span or "")
             if not val:

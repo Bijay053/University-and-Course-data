@@ -632,7 +632,11 @@ async def approve_scraped_course(
                 )
             )
 
-    if scope or _uel_variant or sc.international_fee is not None:
+    _is_tbc_fee = (
+        sc.international_fee is None
+        and (getattr(sc, "fee_term", None) or "").strip().lower() == "tbc by university"
+    )
+    if scope or _uel_variant or sc.international_fee is not None or _is_tbc_fee:
         await db.execute(Fee.__table__.delete().where(Fee.course_id == course.id))
     if intake_schedule:
         import json
@@ -650,12 +654,12 @@ async def approve_scraped_course(
     elif scope:
         from app.services.scraper.published_offerings import persist_offerings
         await persist_offerings(db, course, sc, scope, cohort=offering_cohort)
-    elif sc.international_fee is not None:
+    elif sc.international_fee is not None or _is_tbc_fee:
         db.add(
             Fee(
                 course_id=course.id,
                 international_fee=sc.international_fee,
-                fee_term=sc.fee_term,
+                fee_term="TBC by university" if _is_tbc_fee else sc.fee_term,
                 fee_year=sc.fee_year,
                 currency=sc.currency,
             )

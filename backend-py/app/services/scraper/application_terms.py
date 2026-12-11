@@ -214,6 +214,22 @@ async def select_term_source(html, url, values, evidence, read, *, today=None):
     target = next_intake(values, evidence, today=today)
     explicit = _has_explicit_intake_dates(values, evidence)
     if context["selected"] and _term_covers_intakes(context, target, values, has_explicit_date=explicit):
+        # When staged intakes are month-only (not pinned to an older year) and a newer
+        # entry term is advertised, prefer the latest term if it also covers those intakes.
+        if not explicit and context["offered"] and len(context["offered"]) <= 4:
+            for newer_term, urls in sorted(context["offered"].items(), reverse=True):
+                if newer_term <= context["selected"] or len(urls) != 1:
+                    continue
+                target_url = next(iter(urls))
+                if target_url.rstrip("/") == url.rstrip("/"):
+                    continue
+                raw, resolved, _ = await read(target_url)
+                if _course_identity(resolved) != _course_identity(url):
+                    continue
+                cand_html = raw.decode("utf-8", errors="replace")
+                cand_ctx = term_context(cand_html, resolved)
+                if cand_ctx["selected"] == newer_term and _term_covers_intakes(cand_ctx, target, values, has_explicit_date=False):
+                    return cand_html, resolved, cand_ctx
         return html, url, context
     if len(context["offered"]) > 4:
         raise TermConflict("entry_term_probe_limit")
