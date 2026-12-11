@@ -455,6 +455,8 @@ def test_ielts_band_extractor_declarative_rules_ladder_and_bulk_edit():
     #    while overall-only pages leave bands empty.
     r1 = extract_ielts("IELTS of 6.0 overall (with no component part lower than 5.5)")
     assert r1 == {"overall": 6.0, "listening": 5.5, "reading": 5.5, "writing": 5.5, "speaking": 5.5}
+    r1b = extract_ielts("IELTS: 6.0 overall (with no component part lower than 5.5)")
+    assert r1b == {"overall": 6.0, "listening": 5.5, "reading": 5.5, "writing": 5.5, "speaking": 5.5}
     r2 = extract_ielts("IELTS 6.5 overall with at least 6.0 in each component")
     assert r2["overall"] == 6.5 and r2["listening"] == 6.0 and r2["speaking"] == 6.0
     r3 = extract_ielts("IELTS 6.0 overall required.")

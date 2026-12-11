@@ -247,7 +247,7 @@ def _ielts(text: str) -> dict[str, float] | None:
     # "IELTS overall X no band below Y" form (with the explicit "overall"
     # keyword) wins first; Pattern 1b catches only the bare-score variant.
     m = re.search(
-        r"(?:academic\s+)?ielts(?:\s+academic)?\s+"
+        r"(?:academic\s+)?ielts(?:\s+academic)?[:\s]+"
         r"([0-9]+(?:\.[0-9]+)?)"
         r"[^0-9\n]{0,50}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+(?:part\s+|score\s+)?(?:below|less\s+than|under|lower\s+than)|"
         r"no(?:t)?\s+(?:less|lower)\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
@@ -267,7 +267,7 @@ def _ielts(text: str) -> dict[str, float] | None:
     #   Pattern 1c fails because there's no "overall" keyword at all.
     #   Bridge: [^\n0-9]{0,40}? crosses "score of a minimum of " safely.
     m = re.search(
-        r"(?:academic\s+)?ielts(?:\s+academic)?\s+[^\n0-9]{0,40}?"
+        r"(?:academic\s+)?ielts(?:\s+academic)?[:\s]+[^\n0-9]{0,40}?"
         r"([0-9]+(?:\.[0-9]+)?)"
         r"[^0-9\n]{0,60}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+"
         r"(?:part\s+|score\s+)?(?:below|less\s+than|lower\s+than|under)|"
