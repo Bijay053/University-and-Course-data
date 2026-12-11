@@ -385,3 +385,60 @@ def test_assistant_bulk_value_replace_yaml_normalize_campus_and_no_multi_issue_m
         field="course_location", type="key_value", label_regex="^Location", normalize_campus=True,
     )
     assert rule.normalize_campus is True
+
+
+@pytest.mark.asyncio
+async def test_edit_staged_course_allows_needs_confirmation_and_held_without_approving():
+    from fastapi import HTTPException
+    from app.routers.scrape import staged_update
+
+    class _FakeDB:
+        def __init__(self, row):
+            self.row = row
+            self.committed = False
+
+        async def get(self, model, pk):
+            if model.__name__ == "ScrapedCourse" and pk == self.row.id:
+                return self.row
+            return None
+
+        async def commit(self):
+            self.committed = True
+
+        async def refresh(self, obj):
+            pass
+
+    for st in ("needs_confirmation", "held"):
+        sc = ScrapedCourse(
+            id=62632,
+            university_id=77,
+            scrape_job_id="job-1",
+            course_name="BSc (Hons) Psychology",
+            course_website=URL,
+            status=st,
+            ielts_overall=6.0,
+            ielts_listening=None,
+            ielts_reading=None,
+            ielts_writing=None,
+            ielts_speaking=None,
+            extraction_method={},
+        )
+        db = _FakeDB(sc)
+        res = await staged_update(
+            62632,
+            db=db,
+            body={"ieltsListening": 5.5, "ieltsReading": 5.5, "ieltsWriting": 5.5, "ieltsSpeaking": 5.5},
+        )
+        assert res["success"] is True
+        assert db.committed is True
+        assert sc.status == st  # stays unapproved
+        assert (sc.ielts_listening, sc.ielts_reading, sc.ielts_writing, sc.ielts_speaking) == (5.5, 5.5, 5.5, 5.5)
+
+    # Excluded/rejected rows still return 400.
+    sc_ex = ScrapedCourse(
+        id=62633, university_id=77, scrape_job_id="job-1",
+        course_name="Excluded Course", course_website=URL, status="excluded",
+    )
+    with pytest.raises(HTTPException) as exc:
+        await staged_update(62633, db=_FakeDB(sc_ex), body={"ieltsListening": 5.5})
+    assert exc.value.status_code == 400

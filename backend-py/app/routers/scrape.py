@@ -46,6 +46,8 @@ from app.routers.staged_campus_preparation import router as campus_preparation_r
 router.include_router(campus_preparation_router)
 from app.routers.application_review import router as application_review_router
 router.include_router(application_review_router)
+from app.routers.university_coverage import router as university_coverage_router
+router.include_router(university_coverage_router)
 
 log = logging.getLogger(__name__)
 
@@ -6144,12 +6146,13 @@ async def staged_update(
     sc = await db.get(ScrapedCourse, sc_id)
     if sc is None:
         raise HTTPException(status_code=404, detail="Not found")
-    # Allow editing both pending and approved staged courses.
-    # Previously blocked approved edits, but the UI needs to let operators
-    # correct data in the Approved Raw Data view.
-    if sc.status not in ("pending", "approved"):
+    # Allow editing pending, review/held/needs_confirmation, and approved staged courses.
+    # Unapproved held/needs_confirmation rows stay unapproved after editing so staff
+    # and the assistant can fix missing fields (e.g. IELTS bands) before rechecking/confirming.
+    if sc.status not in ("pending", "approved", "needs_confirmation", "held", "review", "review_ready"):
         raise HTTPException(
-            status_code=400, detail="Can only edit pending or approved courses"
+            status_code=400,
+            detail="Can only edit pending, needs_confirmation, held, or approved courses",
         )
     changed = False
     original_course_website = sc.course_website
@@ -6229,7 +6232,7 @@ async def staged_update(
         "description": "description",
         "other_requirement": "other_requirement",
     }
-    if sc.course_id and changed:
+    if sc.status == "approved" and sc.course_id and changed:
         live = await db.get(Course, sc.course_id)
         if live is not None:
             for staged_col, course_col in _STAGED_TO_COURSE.items():
