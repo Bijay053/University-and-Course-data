@@ -599,9 +599,9 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             and amount is not None
             and float(amount) in amounts
         )
-        if (not amount or float(amount) not in numbers
+        if (not amount or float(amount) <= 0 or float(amount) not in numbers
                 or not period_ok
-                or re.search(r"\bpart[ -]*time\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
+                or re.search(r"\b(?:part[ -]*time|deposit)\b|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b", fee, re.I)
                 or not currency_proven or (amounts and float(amount) not in amounts)):
             reasons.append("fee_unconfirmed")
         elif "international_fee" not in promoted and amounts != {float(amount or 0)}:
@@ -890,10 +890,16 @@ async def _verify_current_source(
         })
 
     # Auto-extract labelled Duration (e.g. "Duration 3 years full-time") when
-    # duration is blank on a live official page during verification/recheck.
-    if payload.get("duration") is None and "duration" not in decl_payload:
+    # duration is blank or corrupted (e.g. > 10 years / dual-award 26) on a live official page.
+    _cur_dur = payload.get("duration")
+    if (_cur_dur is None or (isinstance(_cur_dur, (int, float)) and float(_cur_dur) > 10)) and "duration" not in decl_payload:
         _dur_soup_txt = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split())
+        # Prefer first "N years full-time" (handles dual-award "BSc: 3 years full-time 4 years sandwich MSci: 4 years...").
         _m_lbl_dur = re.search(
+            r"\bDuration\b[^.]{0,80}?(\d+(?:\.\d+)?)\s+(year)s?\s+full[- ]?time\b",
+            _dur_soup_txt,
+            re.I,
+        ) or re.search(
             r"\bDuration\s*:?\s*(\d+(?:\.\d+)?)\s+(year|month|week)s?(?:\s+full[- ]?time)?\b",
             _dur_soup_txt,
             re.I,

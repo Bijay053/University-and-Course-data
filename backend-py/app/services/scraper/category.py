@@ -39,7 +39,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "business management", "human resource", "hr management",
             "supply chain", "logistics", "project management",
             "entrepreneurship", "international business", "banking",
-            "actuarial",
+            "actuarial", "financial planning", "wealth management",
         ),
     ),
     (
@@ -49,7 +49,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "information systems", "cyber", "software", "data science",
             "data analytics", "artificial intelligence", "machine learning",
             "ai ", "ai)", "(ai", "cloud computing", "devops", "fintech",
-            "blockchain", "computer engineering", "it management",
+            "blockchain", "computer engineering", "it management", "informatics",
         ),
     ),
     (
@@ -58,7 +58,8 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "engineering", "mechatronic", "mechatronics", "mechanical",
             "electrical", "civil engineering", "chemical engineering",
             "aerospace", "robotics", "biomedical engineering", "automotive",
-            "telecommunication",
+            "telecommunication", "transport systems", "power electronics",
+            "electronics",
         ),
     ),
     (
@@ -84,7 +85,9 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "political science", "international relations", "criminology",
             "social science", "language", "translation", "interpreting",
             "creative writing", "music",
-            "performing arts", "theatre", "fine arts",
+            "performing arts", "theatre", "fine arts", "fine art",
+            "emergency management", "disaster management", "disaster",
+            "emergency",
             # Psychology lives here per the live DB taxonomy
             # ("course_sub_categories" has Psychology under
             # Arts, Humanities & Social Sciences, and Clinical Psychology
@@ -105,7 +108,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "architecture", "interior design", "construction", "urban planning",
             "landscape", "industrial design", "graphic design", "product design",
-            "design ",
+            "design ", "fashion", "textile",
         ),
     ),
     (

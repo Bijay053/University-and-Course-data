@@ -38,47 +38,101 @@ def is_empty_placeholder_row(row) -> bool:
     )
 
 
-async def retire_superseded_placeholders(db, university_id: int) -> int:
-    """Retire empty held placeholder rows when a populated row exists for the same course page.
+def _extract_row_term_year(row) -> int:
+    """Best-effort academic start year from URL (?term=2027-28 / /2027-28/) or fee_year."""
+    url = getattr(row, "course_website", None) or ""
+    m = re.search(r"(?:[?&](?:term|year|entry|session|academic_year)=|/)(20\d{2})(?:[-/]\d{2})?", url, re.I)
+    if m:
+        return int(m.group(1))
+    fy = getattr(row, "fee_year", None)
+    if fy is not None:
+        try:
+            return int(fy)
+        except (TypeError, ValueError):
+            pass
+    return 0
 
-    Treats ?term= / year variants as the same course page across all universities.
-    Marks superseded placeholders as status='rejected' with reason 'superseded_by_newer_run'.
-    Never touches pending, approved, published, or populated held rows.
+
+def _has_explicit_term_param(url: str | None) -> bool:
+    if not url:
+        return False
+    return bool(re.search(r"[?&](?:term|year|entry|session|academic_year)=20\d{2}", url, re.I))
+
+
+async def retire_superseded_placeholders(db, university_id: int) -> int:
+    """Retire empty held placeholders AND older-term/bare-URL duplicates when a newer-term
+    populated row exists for the same course page across all universities.
+
+    Treats ?term= / year variants as the same course page.
+    Marks superseded rows as status='rejected' with reason 'superseded_by_newer_run'.
+    Never downgrades or retires a pending row in favor of a lower-confidence held row.
     """
     rows = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == university_id,
         ScrapedCourse.status.in_(REVIEW | {HOLD, "held", "approved", "published"}),
     ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
-    populated_keys: set[str] = set()
-    placeholders: list[tuple[str, ScrapedCourse]] = []
+
+    by_base: dict[str, list[ScrapedCourse]] = {}
     for row in rows:
         bkey = base_course_page_key(row.course_website)
-        if not bkey:
-            continue
-        if is_empty_placeholder_row(row):
-            placeholders.append((bkey, row))
-        else:
-            populated_keys.add(bkey)
+        if bkey:
+            by_base.setdefault(bkey, []).append(row)
+
+    def _rank(r: ScrapedCourse) -> tuple[int, int, int, int, int]:
+        # Higher tuple = stronger row. Never lets held outrank pending/approved/published.
+        st = r.status
+        conf = 3 if st in ("approved", "published") else 2 if st in REVIEW else 1 if not is_empty_placeholder_row(r) else 0
+        yr = _extract_row_term_year(r)
+        has_term = 1 if _has_explicit_term_param(r.course_website) else 0
+        return (conf, yr, has_term, 1 if r.international_fee is not None else 0, r.id)
+
     retired = 0
-    for bkey, row in placeholders:
-        if bkey not in populated_keys:
+    for bkey, group in by_base.items():
+        if len(group) < 2:
             continue
-        old_status = row.status
-        row.status = "rejected"
-        row.rejection_reason = "superseded_by_newer_run"
-        em = dict(row.extraction_method or {})
-        em["retired_reason"] = "superseded_by_newer_run"
-        row.extraction_method = em
-        db.add(CourseAuditLog(
-            scraped_course_id=row.id,
-            field_key="status",
-            action="retire_superseded_placeholder",
-            old_value=old_status,
-            new_value="rejected",
-            reason="superseded_by_newer_run",
-            actor="system",
-        ))
-        retired += 1
+        has_populated = any(not is_empty_placeholder_row(r) for r in group)
+        best = max(group, key=_rank)
+        best_conf = _rank(best)[0]
+        best_yr = _extract_row_term_year(best)
+        best_has_term = _has_explicit_term_param(best.course_website)
+        for row in group:
+            if row.id == best.id:
+                continue
+            if row.status in ("approved", "published"):
+                continue
+            row_empty = is_empty_placeholder_row(row)
+            row_conf = _rank(row)[0]
+            row_yr = _extract_row_term_year(row)
+            row_has_term = _has_explicit_term_param(row.course_website)
+
+            # Case 1: Empty placeholder superseded by any populated row.
+            should_retire = row_empty and has_populated
+            # Case 2: Older-term or bare-URL duplicate superseded by a newer-term row
+            # of equal or higher confidence (never retire pending in favor of held).
+            if not should_retire and best_conf >= row_conf and best_conf >= 1:
+                if best_yr > row_yr and best_yr >= 2026:
+                    should_retire = True
+                elif best_yr == row_yr and best_has_term and not row_has_term and best.id > row.id:
+                    should_retire = True
+            if not should_retire:
+                continue
+            old_status = row.status
+            row.status = "rejected"
+            row.rejection_reason = "superseded_by_newer_run"
+            em = dict(row.extraction_method or {})
+            em["retired_reason"] = "superseded_by_newer_run"
+            em["superseded_by_id"] = best.id
+            row.extraction_method = em
+            db.add(CourseAuditLog(
+                scraped_course_id=row.id,
+                field_key="status",
+                action="retire_superseded_placeholder",
+                old_value=old_status,
+                new_value="rejected",
+                reason="superseded_by_newer_run",
+                actor="system",
+            ))
+            retired += 1
     if retired:
         await db.flush()
     return retired

@@ -35,6 +35,40 @@ _DUR_WRITTEN = {
 }
 
 
+_MULTI_CAMPUS_INST_RE = re.compile(
+    r"(?:[A-Z][A-Za-z0-9&'.\-]*(?:\s+[A-Z][A-Za-z0-9&'.\-]*){0,5})\s*\(([^()]{2,80})\)"
+)
+
+
+def normalize_multi_campus_location(raw: str | None) -> str | None:
+    """Normalize repeated '<Institution> (<Campus>)' multi-campus strings.
+
+    Examples:
+      'Coventry University (Coventry) Coventry University (Vauxhall, London)'
+        -> 'Coventry / Vauxhall, London'
+      'CU London (Dagenham, London) CU London (Greenwich, London)'
+        -> 'Dagenham, London / Greenwich, London'
+    """
+    if not raw or not isinstance(raw, str):
+        return raw
+    text = " ".join(raw.split()).strip()
+    if not text:
+        return raw
+    matches = _MULTI_CAMPUS_INST_RE.findall(text)
+    if len(matches) >= 2:
+        # Verify the matched groups cover the bulk of the string (not a prose sentence).
+        remainder = _MULTI_CAMPUS_INST_RE.sub("", text).strip(" ,;/|-&")
+        if len(remainder) <= 12:
+            seen: list[str] = []
+            for m in matches:
+                c = " ".join(m.split()).strip()
+                if c and c.casefold() not in {x.casefold() for x in seen}:
+                    seen.append(c)
+            if seen:
+                return " / ".join(seen)
+    return text
+
+
 def normalize_duration(raw: Any) -> str | None:
     """Return duration in whole months as a string, e.g. "24".
 

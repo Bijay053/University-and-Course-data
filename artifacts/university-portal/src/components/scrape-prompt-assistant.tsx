@@ -42,7 +42,7 @@ export type ConfirmHeldCandidate = {
 };
 export type AssistantAction = {
   id: string;
-  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "recheck_held" | "confirm_held" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
+  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "recheck_held" | "confirm_held" | "normalize_review" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
   confirmCandidates?: ConfirmHeldCandidate[];
   nameCleanup?: { beforeName: string; afterName: string; intakes: string[] }[];
   requiresConfirmation?: boolean;
@@ -1124,6 +1124,8 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                     ? "This runs the live verifier across all held (needs_confirmation) courses for this university, promotes every course that passes verification to pending, and reports the before/after hold-reason breakdown. Nothing is approved or published."
                     : confirming?.kind === "confirm_held"
                     ? `This confirms the ${confirming ? selectedConfirmIds(confirming).length : 0} selected verified course(s) awaiting staff confirmation and moves them to pending review. Nothing is approved or published.`
+                    : confirming?.kind === "normalize_review"
+                    ? "This applies generic review-quality normalisations (dual-award duration/degree, older-term dedupe, multi-campus locations, category reclassification, £0 -> TBC, deposit cleanup, acronym casing) to unapproved review rows only. Nothing is approved or published."
                     : confirming?.kind === "review_courses"
                     ? "This fetches the requested official course URLs into a fresh pending review. It does not rename the course in the current review or duplicate a published course."
                     : confirming?.kind === "document_update"

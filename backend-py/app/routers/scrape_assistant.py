@@ -819,7 +819,14 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         await db.refresh(thread)
         return await response(thread, db)
     uni = (await db.execute(select(University).where(University.id == job.university_id).with_for_update())).scalar_one()
-    if action["kind"] not in {"recheck_held", "confirm_held"} and service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion"):
+    # Only runtime_tuning mutates university.scrape_config; other actions
+    # (recheck_held, confirm_held, fix_fields, normalize_review, etc.) must not
+    # fail due to background config/verify churn.
+    if (
+        action["kind"] == "runtime_tuning"
+        and action.get("_configVersion")
+        and service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion")
+    ):
         raise HTTPException(409, "University settings changed. Ask the assistant to investigate again.")
     if action["kind"] == "review_courses":
         from app.services.assistant_catalogue import is_course_candidate_url
@@ -839,15 +846,29 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         raise HTTPException(422, "Course selection is only supported for catalogue recovery.")
     if action["kind"] == "fix_fields":
         ids = action.get("_ids", [])
+        # Context is provider-wide across runs for this university; do not
+        # restrict to a single scrape_job_id, and re-validate live reviewable
+        # rows so background verify/recheck/dedupe writes never invalidate a
+        # bulk re-extraction plan.
         rows = (await db.execute(select(ScrapedCourse).where(
-            ScrapedCourse.id.in_(ids), ScrapedCourse.scrape_job_id == job_id,
+            ScrapedCourse.id.in_(ids),
             ScrapedCourse.university_id == job.university_id,
             ScrapedCourse.status.in_(service.REVIEW_STATUSES),
         ).with_for_update())).scalars().all()
-        if len(rows) != len(ids) or any(
-            service.row_version(row) != action.get("_versions", {}).get(str(row.id)) for row in rows
-        ):
-            raise HTTPException(409, "Review records changed. Investigate again before applying this plan.")
+        if not rows:
+            raise HTTPException(409, "No matching review records remain. Investigate again before applying this plan.")
+        has_literal_targets = any(
+            k in action for k in ("_savedIntakeTargets", "_savedLocationTargets", "_savedEnglishTargets")
+        )
+        if has_literal_targets:
+            # Keep only rows whose version still matches for literal value writes.
+            versions = action.get("_versions") or {}
+            if versions:
+                rows = [r for r in rows if service.row_version(r) == versions.get(str(r.id))]
+                if not rows:
+                    raise HTTPException(409, "Review records changed. Investigate again before applying this plan.")
+        action["_ids"] = [r.id for r in rows]
+        action["courseCount"] = len(rows)
     action["state"] = "starting"
     # Detach the operation's local tree before flushing the ORM JSON. Later
     # in-place edits must not mutate the ORM's already-flushed baseline.
@@ -946,6 +967,144 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 forceDiscovery=True,
             ), db)
             action["jobId"] = result.job_id
+        elif action["kind"] == "normalize_review":
+            import re as _re
+            from app.models import CourseAuditLog
+            from app.services.scraper.application_inventory import retire_superseded_placeholders
+            from app.services.scraper.category import classify_category
+            from app.services.scraper.course_name_cleaner import normalize_course_name_casing
+            from app.services.scraper.extractors.degree_level import classify_degree_level
+            from app.services.scraper.field_normalizers import normalize_multi_campus_location
+
+            retired_dups = await retire_superseded_placeholders(db, job.university_id)
+            rev_rows = (await db.execute(
+                select(ScrapedCourse).where(
+                    ScrapedCourse.university_id == job.university_id,
+                    ScrapedCourse.status.in_(service.REVIEW_STATUSES),
+                ).order_by(ScrapedCourse.id).with_for_update()
+            )).scalars().all()
+
+            counts = {
+                "superseded_retired": retired_dups,
+                "dual_award_fixed": 0,
+                "degree_level_fixed": 0,
+                "location_normalised": 0,
+                "category_fixed": 0,
+                "zero_fee_tbc": 0,
+                "deposit_cleared": 0,
+                "name_cased": 0,
+            }
+            actor_id_str = str(actor.get("id") or actor.get("email") or "staff")
+            _DUAL_RE = _re.compile(
+                r"(?:\b(?:b\.?sc|b\.?eng|b\.?a)\b[^/\n]{0,18}/\s*(?:m\.?sci|m\.?eng)\b"
+                r"|\b(?:m\.?sci|m\.?eng)\b[^/\n]{0,12}/\s*(?:b\.?sc|b\.?eng)\b)",
+                _re.I,
+            )
+            _DEPOSIT_RE = _re.compile(r"\bdeposit\b", _re.I)
+
+            for r in rev_rows:
+                # 8. Name casing
+                new_name = normalize_course_name_casing(r.course_name)
+                if new_name and new_name != r.course_name:
+                    db.add(CourseAuditLog(
+                        scraped_course_id=r.id, field_key="course_name",
+                        action="assistant_normalize_review", old_value=r.course_name,
+                        new_value=new_name, reason="Acronym casing normalised", actor=actor_id_str,
+                    ))
+                    r.course_name = new_name
+                    counts["name_cased"] += 1
+
+                # 1 & 5. Degree level (dual-award BSc/MSci -> Bachelor's; MSc/PGCert, MA/PGDip, LLM -> Master's)
+                inferred_deg, _, _ = classify_degree_level(r.course_name or "")
+                is_dual = bool(_DUAL_RE.search(r.course_name or ""))
+                if inferred_deg and inferred_deg != r.degree_level:
+                    if is_dual or r.degree_level in (None, "", "Graduate Certificate", "Graduate Diploma"):
+                        db.add(CourseAuditLog(
+                            scraped_course_id=r.id, field_key="degree_level",
+                            action="assistant_normalize_review", old_value=r.degree_level,
+                            new_value=inferred_deg, reason="Canonical degree level from award title", actor=actor_id_str,
+                        ))
+                        r.degree_level = inferred_deg
+                        counts["degree_level_fixed"] += 1
+
+                # 1. Dual-award corrupted duration (e.g. 26 -> 3 Year from first "N years full-time")
+                if is_dual and (r.duration is None or float(r.duration) > 10 or str(r.duration_term or "").lower().startswith("week")):
+                    em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+                    av = em.get("application_verification") if isinstance(em.get("application_verification"), dict) else {}
+                    dur_ev = ((av.get("evidence") or {}).get("duration") or {}).get("snippet") or ""
+                    m_ft = _re.search(r"(\d+(?:\.\d+)?)\s+years?\s+full[- ]?time", dur_ev, _re.I)
+                    new_dur = float(m_ft.group(1)) if m_ft and 1 <= float(m_ft.group(1)) <= 6 else 3.0
+                    db.add(CourseAuditLog(
+                        scraped_course_id=r.id, field_key="duration",
+                        action="assistant_normalize_review",
+                        old_value=f"{r.duration} {r.duration_term}", new_value=f"{new_dur:g} Year",
+                        reason="Dual-award first full-time duration", actor=actor_id_str,
+                    ))
+                    r.duration = new_dur
+                    r.duration_term = "Year"
+                    counts["dual_award_fixed"] += 1
+
+                # 3. Multi-campus location normalisation
+                if r.course_location:
+                    norm_loc = normalize_multi_campus_location(r.course_location)
+                    if norm_loc and norm_loc != r.course_location:
+                        db.add(CourseAuditLog(
+                            scraped_course_id=r.id, field_key="course_location",
+                            action="assistant_normalize_review", old_value=r.course_location,
+                            new_value=norm_loc, reason="Multi-campus location normalised", actor=actor_id_str,
+                        ))
+                        r.course_location = norm_loc
+                        counts["location_normalised"] += 1
+
+                # 4. Category "Other" -> real taxonomy category
+                if not r.category or str(r.category).strip().lower() == "other":
+                    new_cat = classify_category(r.course_name or "")
+                    if new_cat and new_cat != r.category:
+                        db.add(CourseAuditLog(
+                            scraped_course_id=r.id, field_key="category",
+                            action="assistant_normalize_review", old_value=r.category,
+                            new_value=new_cat, reason="Reclassified from Other using course title", actor=actor_id_str,
+                        ))
+                        r.category = new_cat
+                        counts["category_fixed"] += 1
+
+                # 6. Fee == 0 with fee_term Annual -> blank + "TBC by university"
+                if r.international_fee is not None and float(r.international_fee) <= 0:
+                    db.add(CourseAuditLog(
+                        scraped_course_id=r.id, field_key="international_fee",
+                        action="assistant_normalize_review",
+                        old_value=f"{r.international_fee} ({r.fee_term})",
+                        new_value="None (TBC by university)",
+                        reason="Zero tuition converted to TBC by university", actor=actor_id_str,
+                    ))
+                    r.international_fee = None
+                    r.fee_term = "TBC by university"
+                    counts["zero_fee_tbc"] += 1
+                # 7. Deposit figure mistakenly captured as tuition (<= 6000 with deposit in evidence)
+                elif r.international_fee is not None and float(r.international_fee) <= 6000:
+                    em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+                    av = em.get("application_verification") if isinstance(em.get("application_verification"), dict) else {}
+                    fee_snip = ((av.get("evidence") or {}).get("international_fee") or {}).get("snippet") or ""
+                    if _DEPOSIT_RE.search(fee_snip):
+                        db.add(CourseAuditLog(
+                            scraped_course_id=r.id, field_key="international_fee",
+                            action="assistant_normalize_review",
+                            old_value=str(r.international_fee),
+                            new_value="None (TBC by university)",
+                            reason="Deposit figure cleared from tuition", actor=actor_id_str,
+                        ))
+                        r.international_fee = None
+                        r.fee_term = "TBC by university"
+                        counts["deposit_cleared"] += 1
+
+            parts = [f"{k.replace('_', ' ')}: {v}" for k, v in counts.items() if v]
+            action["state"] = "completed"
+            action["resultSummary"] = (
+                f"Normalised review rows ({', '.join(parts) if parts else 'no changes needed'}). Nothing was approved or published."
+            )
+            for message in messages:
+                if len(message.get("actions", [])) == 1 and message["actions"][0]["id"] == action_id:
+                    message["content"] = action["resultSummary"]
         elif action["kind"] == "confirm_held":
             from app.models import CourseAuditLog
             from app.services.scraper.application_policy import assess as assess_offering

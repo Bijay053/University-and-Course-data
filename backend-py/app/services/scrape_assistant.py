@@ -331,6 +331,55 @@ async def investigate(thread_id: str, turn_id: str):
             # controls, not an optional agent-engine capability. Dispatch them
             # before engine selection so every authorized staff member gets
             # the same preview/acknowledgement contract, including legacy users.
+            # Generic review-quality normalisation & term-dedupe action: lets staff
+            # drive dual-award duration/degree fixes, older-term dedupe, multi-campus
+            # location normalisation, category "Other" reclassification, MSc/MA/LLM
+            # degree fixes, £0 -> TBC, deposit cleanup, and acronym casing from chat.
+            if re.search(
+                r"\b(?:normali[sz]e\s+(?:review|courses?|rows?|locations?|names?|casing)|"
+                r"dedupe\s+(?:older|term|bare|duplicate|rows?|courses?)|"
+                r"dual[- ]?award|multi[- ]?campus|name\s+casing|"
+                r"fee\s+0|tbc\s+by\s+university|deposit\s+fee|"
+                r"category\s+[\"']?other[\"']?|clean\s*up\s+(?:review|held|pending)\s+(?:rows?|courses?|issues?))\b",
+                requested["content"] or "",
+                re.I,
+            ):
+                ctx = await context(claimed_thread.job_id)
+                uni_name = ctx["name"]
+                total_rev = len(ctx.get("eligible_ids") or [])
+                action_obj = {
+                    "id": f"normalize_review_{uuid.uuid4().hex[:10]}",
+                    "kind": "normalize_review",
+                    "label": f"Normalise & dedupe {total_rev} review course(s)",
+                    "courseCount": total_rev,
+                    "fields": [],
+                    "state": "proposed",
+                    "_configVersion": ctx["config_version"],
+                }
+                reply = {
+                    "role": "assistant",
+                    "turnId": turn_id,
+                    "createdAt": now().isoformat(),
+                    "content": (
+                        f"Ready to run generic review normalisation & term-dedupe across **{total_rev} review course(s)** for **{uni_name}**:\n"
+                        f"- Dual-award `BSc/MSci` & `BEng/MEng` → `Bachelor's` and first `N years full-time` duration\n"
+                        f"- Retire older-term / bare-URL duplicates superseded by newer `?term=` rows (`rejected: superseded_by_newer_run`)\n"
+                        f"- Normalise repeated multi-campus locations (`Campus A / Campus B`)\n"
+                        f"- Reclassify `Other` categories using canonical taxonomy rules\n"
+                        f"- Fix `MSc/MA/LLM` misclassified as `Graduate Certificate`/`Graduate Diploma` → `Master's`\n"
+                        f"- Convert `0` fees → blank + `TBC by university`, and clear deposit-labeled fees\n"
+                        f"- Fix acronym casing (`HTQ`, `MSc/PGCert`, `MIM`, `MA/PGDip`, `PR`, `PGDip`, `MSci/BSc`, `MEng/BEng`, `DClinPsych`, `(BSc Hons)`)\n\n"
+                        f"Click **Run now** to apply (unapproved review rows only; nothing is approved or published)."
+                    ),
+                    "actions": [action_obj],
+                    "sources": [],
+                }
+                await save_research_reply(
+                    thread_id, turn_id, run_id, reply,
+                    detail=f"Prepared review normalisation & term-dedupe plan for {uni_name} ({total_rev} rows).",
+                )
+                return
+
             # Generic held-row diagnosis, verifier recheck & staff-confirmation review:
             # runs first so ANY phrasing about held / needs_confirmation / recheck /
             # reverify / staff_confirmation_required from either the live slot or

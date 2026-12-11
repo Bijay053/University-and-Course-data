@@ -72,6 +72,20 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\bpsy\s*d\b|\bprof\.?\s*doc\b",
         re.IGNORECASE,
     ), "Doctorate"),
+    # ── Dual-award UG/Integrated Master's (e.g. "BSc / MSci", "MEng/BEng") ──
+    # Primary undergraduate entry route is Bachelor's (3 years full-time).
+    (re.compile(
+        r"(?:\b(?:b\.?sc|b\.?eng|b\.?a)\b[^/\n]{0,18}/\s*(?:m\.?sci|m\.?eng|m\.?a)\b"
+        r"|\b(?:m\.?sci|m\.?eng)\b[^/\n]{0,12}/\s*(?:b\.?sc|b\.?eng)\b)",
+        re.IGNORECASE,
+    ), "Bachelor's"),
+    # ── Combined Master's + PGCert/PGDip (e.g. "MSc/PGCert", "MA/PGDip", "LLM/PGDip") ──
+    # Master's is the primary award when paired with exit/intermediate PG awards.
+    (re.compile(
+        r"\b(?:m\.?sc|m\.?a|ll\.?m|mba|m\.?eng|m\.?res|m\.?arch)\b"
+        r"(?:[^/\n]{0,15}(?:/|,|\band\b|\bor\b)\s*(?:pg\s*(?:cert|dip)|postgraduate\s+(?:certificate|diploma)|graduate\s+(?:certificate|diploma))\b)",
+        re.IGNORECASE,
+    ), "Master's"),
     # ── Graduate Diploma / Certificate ───────────────────────────────────────
     (re.compile(r"\bgraduate\s+diploma\b", re.IGNORECASE), "Graduate Diploma"),
     (re.compile(r"\bgraduate\s+certificate\b", re.IGNORECASE), "Graduate Certificate"),

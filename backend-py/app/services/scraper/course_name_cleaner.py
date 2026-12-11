@@ -114,6 +114,45 @@ def clean_course_name(
     return name, None
 
 
+_ACRONYM_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bD\.?\s*Clin\.?\s*Psych(?:ol)?\b", re.IGNORECASE), "DClinPsych"),
+    (re.compile(r"\bD\.?\s*Clin\.?\s*Psy\b", re.IGNORECASE), "DClinPsy"),
+    (re.compile(r"\bM\.?Sci\b", re.IGNORECASE), "MSci"),
+    (re.compile(r"\bM\.?Sc\b", re.IGNORECASE), "MSc"),
+    (re.compile(r"\bB\.?Sc\b", re.IGNORECASE), "BSc"),
+    (re.compile(r"\bM\.?Eng\b", re.IGNORECASE), "MEng"),
+    (re.compile(r"\bB\.?Eng\b", re.IGNORECASE), "BEng"),
+    (re.compile(r"\bPG\s*Cert\b", re.IGNORECASE), "PGCert"),
+    (re.compile(r"\bPG\s*Dip\b", re.IGNORECASE), "PGDip"),
+    (re.compile(r"\bPGCE\b", re.IGNORECASE), "PGCE"),
+    (re.compile(r"\bHTQ\b", re.IGNORECASE), "HTQ"),
+    (re.compile(r"\bMIM\b", re.IGNORECASE), "MIM"),
+    (re.compile(r"\bMBA\b", re.IGNORECASE), "MBA"),
+    (re.compile(r"\bLL\.?B\b", re.IGNORECASE), "LLB"),
+    (re.compile(r"\bLL\.?M\b", re.IGNORECASE), "LLM"),
+    (re.compile(r"\bPh\.?D\b", re.IGNORECASE), "PhD"),
+    (re.compile(r"\bM\.?Res\b", re.IGNORECASE), "MRes"),
+    (re.compile(r"\bM\.?Arch\b", re.IGNORECASE), "MArch"),
+    (re.compile(r"\bB\.?A\b(?=\s*(?:\(Hons\)|Hons\b|/|,|$))", re.IGNORECASE), "BA"),
+    (re.compile(r"\bM\.?A\b(?=\s*(?:/PGDip|/PGCert|/|,|$|\())", re.IGNORECASE), "MA"),
+    (re.compile(r"(?:^|\s)Ma(?=\s|$|/|,)"), lambda m: m.group(0).replace("Ma", "MA")),
+    (re.compile(r"\bPr\b"), "PR"),
+    (re.compile(r"\bHnc\b", re.IGNORECASE), "HNC"),
+    (re.compile(r"\bHnd\b", re.IGNORECASE), "HND"),
+    (re.compile(r"\(\s*Hons\s*\)", re.IGNORECASE), "(Hons)"),
+)
+
+
+def normalize_course_name_casing(name: str | None) -> str:
+    """Fix common UK/AU/NZ degree & subject acronym casing (HTQ, MSc/PGCert, BSc, etc.)."""
+    if not name or not isinstance(name, str):
+        return name or ""
+    out = name
+    for pat, repl in _ACRONYM_FIXES:
+        out = pat.sub(repl, out)
+    return out
+
+
 def clean_course_name_with_config(
     name: str,
     *,
