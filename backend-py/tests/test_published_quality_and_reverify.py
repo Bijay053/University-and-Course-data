@@ -529,3 +529,51 @@ def test_data_quality_penalizes_empty_ielts_bands_null_study_load_mode_and_categ
     q_cat = _score_quality_rows([cat_other])["courses"][0]
     assert q_cat["score"] < 100
     assert any(i["code"] == "generic_or_missing_category" for i in q_cat["issues"])
+
+
+def test_term_table_row_fee_evidence_staff_verified_fee_and_unpublished_tbc_rule():
+    from app.services.scraper.application_source import verify_html
+
+    # 1. Row-oriented International / Full-time table cell (e.g. td.Fees-International-FullTime)
+    #    satisfies the fee gate on ?term=2027-28 pages without needing a declarative rule.
+    tbl_html = page(**{"International tuition fee": ""}).replace(
+        "</main>",
+        '<table><thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>'
+        '<tbody><tr><td>UK</td><td>£9,535 per year</td><td>Not available</td></tr>'
+        '<tr><td>International</td><td class="Fees-International-FullTime">£21,300 per year</td><td>Not available</td></tr>'
+        '</tbody></table></main>',
+    )
+    proof1 = verify_html(
+        tbl_html, URL, HOME,
+        {**VALUES, "international_fee": 21300, "currency": "GBP", "fee_term": "Annual",
+         "fee_year": 2027, "degree_level": "Bachelor", "category": "Architecture & Built Environment"},
+        university_id=77,
+    )
+    assert proof1["bucket"] == "staged", proof1
+
+    # 2. Staff-verified fee (PUT by admin with official course URL) satisfies the fee gate.
+    no_fee_html = page(**{"International tuition fee": ""})
+    proof2 = verify_html(
+        no_fee_html, URL, HOME,
+        {**VALUES, "international_fee": 19980, "currency": "GBP", "fee_term": "Annual",
+         "fee_year": 2027, "degree_level": "Master's", "category": "Law"},
+        university_id=77,
+        staff_verified_fee=True,
+    )
+    assert proof2["bucket"] == "staged", proof2
+
+    # 3. BJ's rule: eligible international full-time on-campus course with TBC/unpublished fee passes
+    #    with fee blank and fee_term="TBC by university".
+    tbc_html = page(**{"International tuition fee": ""}).replace(
+        "</main>",
+        '<table><thead><tr><th>Student</th><th>Full-time</th><th>Part-time</th></tr></thead>'
+        '<tbody><tr><td>International</td><td class="Fees-International-FullTime">Not yet published</td><td>Not available</td></tr>'
+        '</tbody></table></main>',
+    )
+    proof3 = verify_html(
+        tbc_html, URL, HOME,
+        {**VALUES, "international_fee": None, "fee_term": "TBC by university",
+         "fee_year": 2027, "degree_level": "Bachelor", "category": "Business & Management"},
+        university_id=77,
+    )
+    assert proof3["bucket"] == "staged", proof3

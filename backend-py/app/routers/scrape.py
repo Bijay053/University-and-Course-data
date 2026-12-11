@@ -2603,15 +2603,14 @@ async def re_extract_staged(
         sanitize_intake_months_payload,
     )
 
-    if len(body.ids) > 5:
+    if len(body.ids) > 25:
         raise HTTPException(
             status_code=400,
-            detail="Re-extraction accepts at most 5 courses per request",
+            detail="Re-extraction accepts at most 25 courses per request",
         )
 
     uni = await db.get(University, body.university_id)
     if uni is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=404, detail=f"University {body.university_id} not found")
 
     scrape_url = uni.scrape_url or uni.website or ""
@@ -6195,6 +6194,11 @@ async def staged_update(
                 "decidedAt": None,
             }
             sc.extraction_method = metadata
+    if changed and any(k in body for k in ("internationalFee", "feeTerm", "currency", "feeYear")) and (sc.course_website or "").strip():
+        _meta = dict(sc.extraction_method) if isinstance(sc.extraction_method, dict) else {}
+        _meta["international_fee"] = "staff_verified"
+        sc.extraction_method = _meta
+
     if changed:
         # Recompute completeness so the UI badge updates after save.
         try:

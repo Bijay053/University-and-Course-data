@@ -250,7 +250,72 @@ def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = 
     return False
 
 
-def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = "", central_sources=None, home: str = ""):
+_UNPUBLISHED_FEE_RE = re.compile(
+    r"\b(?:tbc|tba|to\s+be\s+confirmed|to\s+be\s+announced|to\s+be\s+advised|"
+    r"not\s+yet\s+(?:confirmed|published|available|set|finalised|finalized)|"
+    r"not\s+published|available\s+soon|coming\s+soon|pending\s+confirmation)\b",
+    re.I,
+)
+_NO_INTL_OFFERING_CELL_RE = re.compile(
+    r"^\s*(?:not\s+available|n/?a|unavailable|closed|none|—|-)\s*$",
+    re.I,
+)
+
+
+def _extract_intl_fulltime_table_row(
+    root: BeautifulSoup, target_year: Any = None
+) -> tuple[str, str, float | None, str | None, str | None] | None:
+    """Find a row-oriented International / Full-time fee cell in a course page table."""
+    from app.services.scraper.extractors.declarative_yaml import _parse_fee, select_year_fee_segment
+
+    for table in root.select("table"):
+        rows = table.select("tr")
+        if not rows:
+            continue
+        thead_tr = table.select_one("thead tr")
+        header_tr = thead_tr or rows[0]
+        headers = [c.get_text(" ", strip=True) for c in header_tr.find_all(["th", "td"], recursive=False)]
+        ft_col: int | None = None
+        for idx, h in enumerate(headers):
+            if idx == 0:
+                continue
+            if re.search(r"\bpart[- ]?time\b", h, re.I):
+                continue
+            if re.search(r"\bfull[- ]?time\b", h, re.I):
+                ft_col = idx
+                break
+        if ft_col is None and len(headers) >= 2 and not re.search(r"\bpart[- ]?time\b", headers[1], re.I):
+            ft_col = 1
+        if ft_col is None:
+            continue
+
+        for tr in rows:
+            cells = tr.find_all(["th", "td"], recursive=False)
+            if len(cells) <= ft_col:
+                continue
+            row_label = cells[0].get_text(" ", strip=True)
+            if not re.search(r"\b(?:international|overseas)\b", row_label, re.I):
+                continue
+            if re.search(r"\bpart[- ]?time\b", row_label, re.I):
+                continue
+            ft_cell = tr.select_one("td.Fees-International-FullTime") or cells[ft_col]
+            cell_text = ft_cell.get_text(" ", strip=True)
+            if not cell_text:
+                continue
+            seg = select_year_fee_segment(cell_text, target_year=target_year) or cell_text
+            amt, cur, fterm = _parse_fee(seg, f"{row_label} Full-time {seg}")
+            if amt is None:
+                m_cur = re.search(r"(£|GBP|AUD|USD|EUR|CAD|NZD|\$)\s*(\d[\d,]*(?:\.\d+)?)", seg, re.I)
+                if m_cur:
+                    sym = m_cur.group(1).upper()
+                    cur = {"£": "GBP", "€": "EUR", "$": "AUD"}.get(sym, sym)
+                    amt = float(m_cur.group(2).replace(",", ""))
+                    fterm = "Annual"
+            return (row_label, cell_text, amt, cur, fterm)
+    return None
+
+
+def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = "", central_sources=None, home: str = "", staff_verified_fee: bool = False):
     page_text = _norm_ws(root.get_text(" ", strip=True))
     page_text_lc = page_text.casefold()
     raw_text_lc = raw_text.casefold() if raw_text else ""
@@ -382,10 +447,25 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # (preferred over broad prose matching so discounted/wrong-row/ambiguous figures are never used).
     has_intl_tbl = has_international_fee_table(root) if amount else False
     tbl_ev = extract_table_fee_evidence(root, url, values, is_central=False) if has_intl_tbl else None
+    intl_ft_row = _extract_intl_fulltime_table_row(root, target_year=values.get("fee_year"))
     if tbl_ev is not None:
         fee = tbl_ev["value"]
         evidence["international_fee"] = [tbl_ev]
         promoted.add("international_fee")
+    elif amount and intl_ft_row is not None:
+        _r_label, _r_cell, _r_amt, _r_cur, _r_term = intl_ft_row
+        _r_nums = {float(x.replace(",", "")) for x in re.findall(
+            r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", _r_cell, re.I
+        )}
+        if (_r_amt is not None and float(_r_amt) == float(amount)) or float(amount) in _r_nums:
+            fee = f"{_r_label} Full-time {_r_cell}".strip()
+            evidence["international_fee"] = [{
+                "value": fee,
+                "snippet": fee,
+                "source_url": url,
+                "promoted": True,
+            }]
+            promoted.add("international_fee")
     elif not fee and amount and not has_intl_tbl:
         # Bounded page-text verification when extractor didn't emit a snippet AND
         # the course page does not have an unresolvable/ambiguous multi-row fee table.
@@ -410,32 +490,71 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             if "eligibility_unconfirmed" in reasons and "domestic_only" not in excluded:
                 reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
 
-    # Policy: an active course whose official international fee cell explicitly says
-    # "TBC" / "to be confirmed" is publishable with fee blank and marked "TBC by university".
+    # Staff-verified fee (PUT by admin on a row with an official course URL) satisfies the fee gate.
+    staff_fee_confirmed = False
+    if staff_verified_fee and amount is not None and url:
+        staff_fee_confirmed = True
+        if not evidence.get("international_fee"):
+            evidence["international_fee"] = [{
+                "value": f"{values.get('currency') or ''} {amount}".strip(),
+                "snippet": "Staff-verified fee from official course page",
+                "source_url": url,
+                "method": "staff_verified",
+                "promoted": True,
+            }]
+        promoted.add("international_fee")
+
+    # Policy (BJ's rule): an eligible course open to international students full-time on campus
+    # whose official fee is TBC or not yet published must NOT be blocked; it passes with fee blank
+    # and fee_term="TBC by university".
     tbc_fee_confirmed = False
-    if amount is None:
+    if amount is None and not staff_fee_confirmed:
         _tgt_fy = values.get("fee_year")
-        tbc_snippet = fee if is_tbc_fee_text(fee, target_year=_tgt_fy) else ""
+        tbc_snippet = fee if (is_tbc_fee_text(fee, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(fee or "")) else ""
+        if not tbc_snippet and intl_ft_row is not None:
+            _r_label, _r_cell, _r_amt, _, _ = intl_ft_row
+            if _r_amt is None and not _NO_INTL_OFFERING_CELL_RE.match(_r_cell) and (
+                is_tbc_fee_text(_r_cell, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(_r_cell)
+            ):
+                tbc_snippet = f"{_r_label} {_r_cell}".strip()
         if not tbc_snippet:
             for tr in root.find_all("tr"):
                 cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
                 if len(cells) >= 2 and re.search(r"\b(?:international|overseas)\b", cells[0], re.I):
                     cell_cand = cells[1]
-                    if is_tbc_fee_text(cell_cand, target_year=_tgt_fy):
+                    if is_tbc_fee_text(cell_cand, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(cell_cand):
                         tbc_snippet = f"{cells[0]} {cell_cand}".strip()
                         break
-        if tbc_snippet and str(values.get("fee_term") or "").strip().lower() == "tbc by university":
+        _fee_term_tbc = str(values.get("fee_term") or "").strip().lower() == "tbc by university"
+        _eligible_intl_ft_campus = (
+            not excluded
+            and "eligibility_unconfirmed" not in reasons
+            and _key(values.get("study_mode")) not in ("online", "distance", "online only")
+            and _key(values.get("study_load")) not in ("part time", "part-time", "part time only")
+        )
+        _intl_cell_not_closed = not (
+            intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1])
+        )
+        if (tbc_snippet and _fee_term_tbc) or (
+            _eligible_intl_ft_campus
+            and _intl_cell_not_closed
+            and (
+                _fee_term_tbc
+                or bool(tbc_snippet)
+                or (intl_ft_row is not None and intl_ft_row[2] is None)
+            )
+        ):
             tbc_fee_confirmed = True
             if not evidence.get("international_fee"):
                 evidence["international_fee"] = [{
                     "value": "TBC by university",
-                    "snippet": tbc_snippet,
+                    "snippet": tbc_snippet or "International tuition fee TBC / not yet published by university",
                     "source_url": url,
                     "promoted": True,
                 }]
             promoted.add("international_fee")
 
-    if not tbc_fee_confirmed:
+    if not tbc_fee_confirmed and not staff_fee_confirmed:
         numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
         amounts = {float(x.replace(",", "")) for x in re.findall(
             r"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(\d[\d,]*(?:\.\d+)?)", fee, re.I)}
@@ -580,7 +699,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             "reason_codes": codes, "evidence": flat}
 
 
-def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None, central_sources=None):
+def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None, central_sources=None, staff_verified_fee: bool = False):
     from app.services.scrape_assistant_tools import official_url
     values = values_of(payload)
     base = {"version": VERSION, "university_id": university_id, "source_url": url,
@@ -621,6 +740,7 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
             option, name, url, values,
             candidate_evidence=candidate_evidence, title_name=title_name,
             raw_text=raw_text, central_sources=central_sources, home=home,
+            staff_verified_fee=staff_verified_fee,
         )
         for option in options
     ]
@@ -738,27 +858,46 @@ async def _verify_current_source(
             "decision_status": "selected",
         })
 
-    # Auto-mark official TBC international fees as "TBC by university" when fee is blank
-    # (even on universities without a declarative fee rule).
-    if payload.get("international_fee") is None and "international_fee" not in decl_payload and not decl_payload.get("fee_term"):
+    # Auto-extract row-oriented International / Full-time fee (or TBC by university)
+    # on live term pages when international_fee is blank and no declarative rule populated it.
+    if payload.get("international_fee") is None and "international_fee" not in decl_payload:
         from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
         _soup_tbc = BeautifulSoup(html, "html.parser")
-        for _tr in _soup_tbc.find_all("tr"):
-            _cells = [_c.get_text(" ", strip=True) for _c in _tr.find_all(["th", "td"])]
-            if len(_cells) >= 2 and re.search(r"\b(?:international|overseas)\b", _cells[0], re.I) and is_tbc_fee_text(_cells[1]):
+        _tgt_yr = decl_payload.get("fee_year") or payload.get("fee_year")
+        _ft_row = _extract_intl_fulltime_table_row(_soup_tbc, target_year=_tgt_yr)
+        if _ft_row is not None:
+            _rl, _rc, _ra, _rcur, _rterm = _ft_row
+            if _ra is not None:
+                decl_payload["international_fee"] = _ra
+                if _rcur:
+                    decl_payload["currency"] = _rcur
+                decl_payload["fee_term"] = _rterm or "Annual"
+                if "international_fee" not in updated_fields:
+                    updated_fields.append("international_fee")
+                decl_evidence.append({
+                    "field_key": "international_fee",
+                    "value": _ra,
+                    "snippet": f"{_rl} Full-time {_rc}".strip(),
+                    "source_url": url,
+                    "method": "application.table_row_fee",
+                    "selected": True,
+                    "decision_status": "selected",
+                })
+            elif not _NO_INTL_OFFERING_CELL_RE.match(_rc) and (
+                is_tbc_fee_text(_rc, target_year=_tgt_yr) or _UNPUBLISHED_FEE_RE.search(_rc)
+            ):
                 decl_payload["fee_term"] = "TBC by university"
                 if "fee_term" not in updated_fields:
                     updated_fields.append("fee_term")
                 decl_evidence.append({
                     "field_key": "international_fee",
                     "value": "TBC by university",
-                    "snippet": f"{_cells[0]} {_cells[1]}".strip(),
+                    "snippet": f"{_rl} {_rc}".strip(),
                     "source_url": url,
                     "method": "application.tbc_fee",
                     "selected": True,
                     "decision_status": "selected",
                 })
-                break
 
     # Derive missing degree_level / category from the course name and verified page
     # so rows with classifiable titles (e.g. BSc, MLaw, HTQ) are populated cleanly,
@@ -789,6 +928,16 @@ async def _verify_current_source(
                                    payload=dict(decl_payload),
                                    evidence=list(decl_evidence), url=url)
 
+    _row_methods = getattr(row, "extraction_method", None) or {}
+    _staff_verified_fee = bool(
+        isinstance(_row_methods, dict)
+        and _row_methods.get("international_fee") in ("staff_verified", "staff-provided", "manual")
+        and bool(getattr(row, "course_website", None))
+        and (
+            payload.get("international_fee") is not None
+            or str(payload.get("fee_term") or "").strip().lower() == "tbc by university"
+        )
+    )
     proof = verify_html(
         html,
         url,
@@ -797,6 +946,7 @@ async def _verify_current_source(
         university_id=row.university_id,
         candidate_evidence=merged_evidence,
         central_sources=central_sources,
+        staff_verified_fee=_staff_verified_fee,
     )
     if url != row.course_website:
         # Bind the receipt to the reviewed record's stable URL for policy checks,
