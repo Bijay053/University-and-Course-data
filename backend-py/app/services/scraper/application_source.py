@@ -414,13 +414,14 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # "TBC" / "to be confirmed" is publishable with fee blank and marked "TBC by university".
     tbc_fee_confirmed = False
     if amount is None:
-        tbc_snippet = fee if is_tbc_fee_text(fee) else ""
+        _tgt_fy = values.get("fee_year")
+        tbc_snippet = fee if is_tbc_fee_text(fee, target_year=_tgt_fy) else ""
         if not tbc_snippet:
             for tr in root.find_all("tr"):
                 cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
                 if len(cells) >= 2 and re.search(r"\b(?:international|overseas)\b", cells[0], re.I):
                     cell_cand = cells[1]
-                    if is_tbc_fee_text(cell_cand):
+                    if is_tbc_fee_text(cell_cand, target_year=_tgt_fy):
                         tbc_snippet = f"{cells[0]} {cell_cand}".strip()
                         break
         if tbc_snippet and str(values.get("fee_term") or "").strip().lower() == "tbc by university":

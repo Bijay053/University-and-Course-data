@@ -204,9 +204,39 @@ _NOT_AVAILABLE_FEE_RE = re.compile(
 )
 
 
-def is_tbc_fee_text(text: str) -> bool:
-    """True when an official international fee cell explicitly says TBC/TBA with no currency amount."""
+_YEAR_LABEL_RE = re.compile(
+    r"\b(20\d{2})\s*[-/]\s*(?:20)?(\d{2})\b(?:\s*(?:fees?|tuition|entry))?\s*:?",
+    re.I,
+)
+
+
+def select_year_fee_segment(text: str, target_year: str | int | None) -> str:
+    """When a fee cell labels amounts by academic year, return ONLY the target year's segment.
+
+    Never lets an amount labelled for another year (e.g. '2026/27 fees: £20,800')
+    leak into a different target term (e.g. '2027/28 fees TBC').
+    """
     s = _norm_ws(text)
+    if not s or target_year is None:
+        return s
+    m_tgt = re.search(r"\b(20\d{2})\b", str(target_year))
+    if not m_tgt:
+        return s
+    tgt = m_tgt.group(1)
+    matches = list(_YEAR_LABEL_RE.finditer(s))
+    if not matches:
+        return s
+    for idx, m in enumerate(matches):
+        if m.group(1) == tgt:
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(s)
+            return s[m.start():end].strip()
+    # Cell explicitly labels other year(s) only — never pair another year's amount with target_year.
+    return ""
+
+
+def is_tbc_fee_text(text: str, *, target_year: str | int | None = None) -> bool:
+    """True when an official international fee cell explicitly says TBC/TBA with no currency amount."""
+    s = select_year_fee_segment(text, target_year) if target_year is not None else _norm_ws(text)
     if not s or not _TBC_FEE_RE.search(s) or _NOT_AVAILABLE_FEE_RE.search(s):
         return False
     # If an explicit currency-anchored tuition amount is also present, it is a priced fee, not blank TBC.
@@ -217,17 +247,27 @@ def is_tbc_fee_text(text: str) -> bool:
     return True
 
 
-def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None) -> tuple[float | None, str | None, str | None]:
+def _parse_fee(
+    span: str,
+    full_snippet: str,
+    *,
+    country_code: str | None = None,
+    target_year: str | int | None = None,
+) -> tuple[float | None, str | None, str | None]:
+    scoped_span = select_year_fee_segment(span, target_year) if target_year is not None else span
+    scoped_full = select_year_fee_segment(full_snippet, target_year) if target_year is not None else full_snippet
+    if not scoped_span and not scoped_full:
+        return None, None, None
     # Require explicit currency marker so UCAS points ("120") / credit counts ("80") never parse as tuition.
-    if not _EXPLICIT_CURRENCY_RE.search(span) and not _EXPLICIT_CURRENCY_RE.search(full_snippet):
+    if not _EXPLICIT_CURRENCY_RE.search(scoped_span) and not _EXPLICIT_CURRENCY_RE.search(scoped_full):
         return None, None, None
     # Reject domestic/EU/bursary-discounted text when parsing international tuition
-    if re.search(r"\bwith\s+eu\s+support\s+bursary\b|\bucas\s+points?\b|\bcredits?\b", span, re.I):
+    if re.search(r"\bwith\s+eu\s+support\s+bursary\b|\bucas\s+points?\b|\bcredits?\b", scoped_span, re.I):
         return None, None, None
     # Always extract currency-anchored amounts first so academic years like "2027/28 fees TBC"
     # or "2026/27 fees: £20,800" NEVER parse the year (2027) as tuition.
     amount = None
-    for candidate_text in (span, full_snippet):
+    for candidate_text in (scoped_span, scoped_full):
         for pat in (_CURRENCY_PREFIX_AMOUNT_RE, _CURRENCY_SUFFIX_AMOUNT_RE):
             for m in pat.finditer(candidate_text):
                 parsed = parse_locale_number(m.group(1))
@@ -240,8 +280,8 @@ def _parse_fee(span: str, full_snippet: str, *, country_code: str | None = None)
             break
     if amount is None:
         return None, None, None
-    currency = detect_currency(span, country_code=country_code) or detect_currency(full_snippet, country_code=country_code)
-    fee_term = detect_fee_term(span) or detect_fee_term(full_snippet)
+    currency = detect_currency(scoped_span, country_code=country_code) or detect_currency(scoped_full, country_code=country_code)
+    fee_term = detect_fee_term(scoped_span) or detect_fee_term(scoped_full)
     return amount, currency, fee_term
 
 
@@ -699,14 +739,16 @@ def apply_declarative_rules(
             continue
 
         if field == "international_fee":
-            amount, currency, fee_term = _parse_fee(span or "", snippet, country_code=country_code)
+            detected_fy = _detect_fee_year(soup, url, snippet)
+            amount, currency, fee_term = _parse_fee(
+                span or "", snippet, country_code=country_code, target_year=detected_fy,
+            )
             if amount is None:
-                if is_tbc_fee_text(span or "") or is_tbc_fee_text(snippet):
+                if is_tbc_fee_text(span or "", target_year=detected_fy) or is_tbc_fee_text(snippet, target_year=detected_fy):
                     payload["international_fee"] = None
                     payload["fee_term"] = "TBC by university"
                     if currency:
                         payload["currency"] = currency
-                    detected_fy = _detect_fee_year(soup, url, snippet)
                     if detected_fy:
                         payload["fee_year"] = detected_fy
                     payload["international_eligible"] = True
@@ -721,7 +763,6 @@ def apply_declarative_rules(
                     payload["fee_term"] = fee_term
                 elif rtype == "table_row":
                     payload["fee_term"] = "Annual"
-                detected_fy = _detect_fee_year(soup, url, snippet)
                 if detected_fy:
                     payload["fee_year"] = detected_fy
                 payload["international_eligible"] = True

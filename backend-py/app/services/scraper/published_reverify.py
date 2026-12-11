@@ -241,13 +241,18 @@ async def reverify_published_courses(
             or int(new_fy) >= int(existing_max_year)
         )
 
-        if new_fee is not None and allow_term_update:
+        is_tbc_fee = (
+            new_fee is None
+            and (res.get("fee_term") or "").strip().lower() == "tbc by university"
+        )
+        if (new_fee is not None or is_tbc_fee) and allow_term_update:
             old_fee_summary = [
                 (f.international_fee, f.fee_year, f.currency, f.fee_term) for f in existing_fees
             ]
             new_currency = res.get("currency") or (existing_fees[0].currency if existing_fees else "GBP")
-            new_fee_term = res.get("fee_term") or (existing_fees[0].fee_term if existing_fees else "Annual")
-            target_summary = [(float(new_fee), new_fy, new_currency, new_fee_term)]
+            new_fee_term = "TBC by university" if is_tbc_fee else (res.get("fee_term") or (existing_fees[0].fee_term if existing_fees else "Annual"))
+            target_amount = None if is_tbc_fee else float(new_fee)
+            target_summary = [(target_amount, new_fy, new_currency, new_fee_term)]
             if old_fee_summary != target_summary:
                 changes.append(("international_fee", str(old_fee_summary), str(target_summary)))
                 if not dry_run:
@@ -255,7 +260,7 @@ async def reverify_published_courses(
                     db.add(
                         Fee(
                             course_id=course.id,
-                            international_fee=float(new_fee),
+                            international_fee=target_amount,
                             fee_term=new_fee_term,
                             fee_year=new_fy,
                             currency=new_currency,

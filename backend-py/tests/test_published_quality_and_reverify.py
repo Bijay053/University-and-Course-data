@@ -245,14 +245,40 @@ def test_one_year_pg_single_amount_international_cell_passes_fee_gate():
     assert proof["bucket"] == "staged", proof
 
 
-def test_parse_fee_ignores_academic_year_and_extracts_currency_anchored_amount():
-    from app.services.scraper.extractors.declarative_yaml import _parse_fee, is_tbc_fee_text
+def test_parse_fee_ignores_academic_year_and_respects_year_labels_in_cell():
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+    from app.services.scraper.extractors.declarative_yaml import (
+        _parse_fee,
+        apply_declarative_rules,
+        is_tbc_fee_text,
+    )
 
+    # Exact Coventry course 15533 cell text on ?term=2027-28:
     cell = "2027/28 fees TBC 2026/27 fees: £20,800 per year £21,300 per year"
-    amt, cur, term = _parse_fee(cell, f"International {cell}")
-    assert amt == 20800.0 and cur == "GBP" and term == "Annual"
-    assert not is_tbc_fee_text(cell)
 
+    # For target 2027-28, the 2027/28 segment says TBC -> MUST NOT borrow 2026/27's £20,800!
+    assert _parse_fee(cell, f"International {cell}", target_year="2027-28") == (None, None, None)
+    assert is_tbc_fee_text(cell, target_year="2027-28")
+
+    # For target 2026-27, the 2026/27 segment has £20,800 per year -> extracts 20800.0 GBP Annual.
+    assert _parse_fee(cell, f"International {cell}", target_year="2026-27") == (20800.0, "GBP", "Annual")
+    assert not is_tbc_fee_text(cell, target_year="2026-27")
+
+    # End-to-end declarative rule on ?term=2027-28 sets international_fee=None and fee_term='TBC by university'.
+    html_27 = (
+        "<html><body><table><tr><th>Student</th><th>Full-time</th></tr>"
+        f"<tr><td>International</td><td>{cell}</td></tr></table></body></html>"
+    )
+    payload, ev = {}, []
+    apply_declarative_rules(html_27, URL + "?term=2027-28", payload, ev, [
+        DeclarativeFieldRule(field="international_fee", type="table_row",
+                             row_label_regex="^International$", column_header_regex="Full-time", override=True),
+    ])
+    assert payload["international_fee"] is None
+    assert payload["fee_term"] == "TBC by university"
+    assert payload["fee_year"] == "2027-28"
+
+    # Standalone TBC checks
     tbc_only = "2027/28 fees TBC"
     assert _parse_fee(tbc_only, f"International {tbc_only}") == (None, None, None)
     assert is_tbc_fee_text(tbc_only)
