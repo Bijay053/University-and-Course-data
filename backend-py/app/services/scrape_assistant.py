@@ -389,6 +389,7 @@ async def investigate(thread_id: str, turn_id: str):
                     "state": "proposed",
                     "_ids": ids,
                     "_beforeReasons": before_map,
+                    "_configVersion": ctx["config_version"],
                 }
                 reply = {
                     "role": "assistant",

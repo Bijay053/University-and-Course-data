@@ -818,7 +818,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         await db.refresh(thread)
         return await response(thread, db)
     uni = (await db.execute(select(University).where(University.id == job.university_id).with_for_update())).scalar_one()
-    if service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion"):
+    if action["kind"] != "recheck_held" and service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion"):
         raise HTTPException(409, "University settings changed. Ask the assistant to investigate again.")
     if action["kind"] == "review_courses":
         from app.services.assistant_catalogue import is_course_candidate_url

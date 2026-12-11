@@ -618,7 +618,12 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     dur_num_str = f"{float(dur_val):g}" if dur_val else ""
     dur_word = _NUM_WORDS.get(dur_num_str)
     dur_num_pat = rf"(?:(?<!\d){re.escape(dur_num_str)}(?!\d)" + (rf"|\b{dur_word}\b" if dur_word else "") + ")" if dur_num_str else r"(?!)"
-    if not duration_txt and dur_val and dur_term:
+    dur_matched = bool(
+        dur_val and dur_term and duration_txt
+        and re.search(dur_num_pat, duration_txt, re.I)
+        and re.search(r"\b" + re.escape(dur_term.rstrip("s")) + r"s?\b", duration_txt, re.I)
+    )
+    if not dur_matched and dur_val and dur_term:
         for _src_txt in (page_text, raw_text):
             if not _src_txt:
                 continue
@@ -640,7 +645,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     english = text("ielts_overall")
     ov_val = values.get("ielts_overall")
     ov_pat = (
-        rf"(?<![\d.])(?:{re.escape(f'{float(ov_val):g}')}|{re.escape(f'{float(ov_val):.1f}')})(?![\d.])"
+        rf"(?<![\d.])(?:{re.escape(f'{float(ov_val):g}')}|{re.escape(f'{float(ov_val):.1f}')})(?!\d|\.\d)"
         if ov_val else r"(?!)"
     )
     central_eng_text = ""
@@ -670,9 +675,9 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     else:
         _ielts_m = re.search(r"\bielts\b", english, re.I)
         _ielts_clause = english[_ielts_m.start():] if _ielts_m else english
-        published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", _ielts_clause)}
+        published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", _ielts_clause)}
         if not published_scores:
-            published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?![\d.])", english)}
+            published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", english)}
         bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
         if published_scores - {float(ov_val)}:
             if "ielts_overall" not in promoted:
@@ -680,10 +685,10 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
                 if (any(b is None for b in bands)
                         or not re.search(
                             rf"(?:\bno\s+(?:individual\s+)?(?:element|band|component|skill|section|sub[- ]?(?:score|test)).*?"
-                            rf"(?:below|less\s+than|lower\s+than|under)\s*{_b_pat}(?![\d.])"
+                            rf"(?:below|less\s+than|lower\s+than|under)\s*{_b_pat}(?!\d|\.\d)"
                             rf"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than)\s*"
-                            rf"{_b_pat}(?![\d.])\s*(?:in\s+(?:each|every|all)\b)?"
-                            rf"|\bminimum\s+(?:element|band|component)\s*{_b_pat}(?![\d.]))",
+                            rf"{_b_pat}(?!\d|\.\d)\s*(?:in\s+(?:each|every|all)\b)?"
+                            rf"|\bminimum\s+(?:element|band|component)\s*{_b_pat}(?!\d|\.\d))",
                             english, re.I,
                         )
                         or len(set(bands)) != 1
@@ -705,7 +710,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     ):
         extra_val = values.get(extra_key)
         if extra_val is not None:
-            num_pat = rf"(?<![\d.]){re.escape(f'{float(extra_val):g}')}(?![\d.])"
+            num_pat = rf"(?<![\d.]){re.escape(f'{float(extra_val):g}')}(?!\d|\.\d)"
             has_ev_for_extra = any(
                 isinstance(it, dict)
                 and (it.get("field_key") or it.get("fieldKey")) == extra_key
@@ -883,6 +888,34 @@ async def _verify_current_source(
             "method": "application.entry_term", "selected": True,
             "decision_status": "selected",
         })
+
+    # Auto-extract labelled Duration (e.g. "Duration 3 years full-time") when
+    # duration is blank on a live official page during verification/recheck.
+    if payload.get("duration") is None and "duration" not in decl_payload:
+        _dur_soup_txt = " ".join(BeautifulSoup(html, "html.parser").get_text(" ", strip=True).split())
+        _m_lbl_dur = re.search(
+            r"\bDuration\s*:?\s*(\d+(?:\.\d+)?)\s+(year|month|week)s?(?:\s+full[- ]?time)?\b",
+            _dur_soup_txt,
+            re.I,
+        )
+        if _m_lbl_dur:
+            _d_num = float(_m_lbl_dur.group(1))
+            _d_unit = _m_lbl_dur.group(2).capitalize()
+            if 0 < _d_num <= 12:
+                decl_payload["duration"] = _d_num
+                decl_payload["duration_term"] = _d_unit
+                for _fk in ("duration", "duration_term"):
+                    if _fk not in updated_fields:
+                        updated_fields.append(_fk)
+                decl_evidence.append({
+                    "field_key": "duration",
+                    "value": f"{_d_num:g} {_d_unit}",
+                    "snippet": _m_lbl_dur.group(0).strip(),
+                    "source_url": url,
+                    "method": "application.labelled_duration",
+                    "selected": True,
+                    "decision_status": "selected",
+                })
 
     # Auto-extract row-oriented International / Full-time fee (or TBC by university)
     # on live term pages when international_fee is blank and no declarative rule populated it.

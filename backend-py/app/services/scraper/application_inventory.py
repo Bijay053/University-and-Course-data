@@ -16,7 +16,10 @@ async def finalize_inventory(db, university_id, job_id, inventory, outcomes):
     for row in rows:
         key = canonical_course_url_key(row.course_website)
         indexed.setdefault(key, []).append(row)
-        apply_policy(row)
+        # Never let inventory reconciliation downgrade an already-confirmed
+        # pending/review_ready row back to HOLD.
+        if row.status not in REVIEW:
+            apply_policy(row)
     provisional = reconcile_inventory(inventory, outcomes)
     for item in provisional["urls"]:
         key = canonical_course_url_key(item["url"])
@@ -36,14 +39,25 @@ async def finalize_inventory(db, university_id, job_id, inventory, outcomes):
         indexed[key] = [row]
     for item in inventory:
         group = indexed.get(canonical_course_url_key(item["url"]), [])
+        confirmed_in_group = [r for r in group if r.status in REVIEW]
+        if confirmed_in_group:
+            # Confirmed pending/review_ready rows take precedence over older
+            # held placeholders and must never be downgraded to HOLD.
+            outcomes[item["url"].rstrip("/")] = {
+                "outcome": "staged", "reason_codes": [],
+                "reason": "verified_current_offering",
+                "eligibility_verified": True,
+                "verification_attempted": True,
+            }
+            continue
         decisions = [apply_policy(row) for row in group]
         if len({d["bucket"] for d in decisions}) > 1:
-            # Conflicting review histories must not be resolved by whichever
-            # database row happens to be returned last.
+            # Conflicting non-confirmed histories stay held without touching confirmed rows.
             for row in group:
-                row.status = HOLD
-                row.extraction_method = {**(row.extraction_method or {}),
-                    "application_pending_reason_codes": ["conflicting_sources"]}
+                if row.status not in REVIEW:
+                    row.status = HOLD
+                    row.extraction_method = {**(row.extraction_method or {}),
+                        "application_pending_reason_codes": ["conflicting_sources"]}
             decisions = [apply_policy(row) for row in group]
         if decisions:
             bucket = decisions[0]["bucket"]
