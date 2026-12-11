@@ -278,6 +278,18 @@ def test_parse_fee_ignores_academic_year_and_respects_year_labels_in_cell():
     assert payload["fee_term"] == "TBC by university"
     assert payload["fee_year"] == "2027-28"
 
+    # Even when a YAML rule supplies value_regex="£[\\d,]+" (stripping year labels from span),
+    # year labels in the full cell snippet still prevent borrowing 2026/27's £20,800 for 2027-28.
+    payload2, ev2 = {}, []
+    apply_declarative_rules(html_27, URL + "?term=2027-28", payload2, ev2, [
+        DeclarativeFieldRule(field="international_fee", type="table_row",
+                             row_label_regex="^International$", column_header_regex="Full-time",
+                             value_regex=r"£[\d,]+", override=True),
+    ])
+    assert payload2["international_fee"] is None
+    assert payload2["fee_term"] == "TBC by university"
+    assert payload2["fee_year"] == "2027-28"
+
     # Standalone TBC checks
     tbc_only = "2027/28 fees TBC"
     assert _parse_fee(tbc_only, f"International {tbc_only}") == (None, None, None)

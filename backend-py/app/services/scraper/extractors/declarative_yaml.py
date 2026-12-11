@@ -254,8 +254,12 @@ def _parse_fee(
     country_code: str | None = None,
     target_year: str | int | None = None,
 ) -> tuple[float | None, str | None, str | None]:
-    scoped_span = select_year_fee_segment(span, target_year) if target_year is not None else span
-    scoped_full = select_year_fee_segment(full_snippet, target_year) if target_year is not None else full_snippet
+    if target_year is not None and _YEAR_LABEL_RE.search(full_snippet or ""):
+        scoped_full = select_year_fee_segment(full_snippet, target_year)
+        scoped_span = select_year_fee_segment(span, target_year) if _YEAR_LABEL_RE.search(span or "") else scoped_full
+    else:
+        scoped_span = select_year_fee_segment(span, target_year) if target_year is not None else span
+        scoped_full = select_year_fee_segment(full_snippet, target_year) if target_year is not None else full_snippet
     if not scoped_span and not scoped_full:
         return None, None, None
     # Require explicit currency marker so UCAS points ("120") / credit counts ("80") never parse as tuition.
