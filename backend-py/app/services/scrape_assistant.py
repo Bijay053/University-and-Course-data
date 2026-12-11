@@ -507,6 +507,9 @@ async def investigate(thread_id: str, turn_id: str):
                     r"\d+\s+extraction\s+errors?|0\s+staged|"
                     r"watch\s+this|fix\s+problems\s+as\s+they\s+appear|fix\s+the\s+scraper|"
                     r"international_fee\s+null|ielts\s+missing|re-?extract|check\s+all\s+pending|"
+                    r"ielts\s+bands?|ielts_(?:listening|reading|writing|speaking)|"
+                    r"no\s+component\s+(?:part\s+)?(?:lower|less)\s+than|at\s+least\s+[\d.]+\s+in\s+each\s+component|"
+                    r"config[- ]?repair|declarative\s+(?:rule|config)|"
                     r"catalogueBuckets|verificationComplete|code[- ]?repair)\b",
                     _prompt_txt, re.I,
                 ))
@@ -534,6 +537,31 @@ async def investigate(thread_id: str, turn_id: str):
                                         "id": c.id, "field": _ld.field, "name": c.name,
                                         "url": c.course_website, "value": c.study_load,
                                         "reason": "Published course reported as mismatched vs official page",
+                                    })
+                        if _ld.field in ("ielts_overall", "config_yaml") and re.search(
+                            r"\bielts\b", _prompt_txt, re.I
+                        ) and re.search(
+                            r"\b(?:bands?|components?|listening|reading|writing|speaking)\b", _prompt_txt, re.I
+                        ):
+                            async with AsyncSessionLocal() as _band_db:
+                                _band_rows = (await _band_db.execute(
+                                    select(ScrapedCourse).where(
+                                        ScrapedCourse.university_id == ctx["university_id"],
+                                        ScrapedCourse.status.in_(REVIEW_STATUSES),
+                                        (
+                                            ScrapedCourse.ielts_listening.is_(None)
+                                            | ScrapedCourse.ielts_reading.is_(None)
+                                            | ScrapedCourse.ielts_writing.is_(None)
+                                            | ScrapedCourse.ielts_speaking.is_(None)
+                                        ),
+                                    ).order_by(ScrapedCourse.id).limit(20)
+                                )).scalars().all()
+                            for _br in _band_rows:
+                                if _br.course_website:
+                                    seed_found.append({
+                                        "id": _br.id, "field": "ielts_bands", "name": _br.course_name or "",
+                                        "url": _br.course_website, "value": _br.ielts_overall,
+                                        "reason": "Pending/held row across university runs missing IELTS component bands",
                                     })
                         for sample in (ctx.get("samples") or [])[:12]:
                             if sample.get("url"):

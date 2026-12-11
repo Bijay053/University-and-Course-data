@@ -55,7 +55,10 @@ _CONFIG_PATTERNS = re.compile(
     r"wayback|yaml|recipe|fee\s+page\s+hint|english\s+page\s+hint|central\s+(?:fee|english)\s+url|"
     r"default\s+currency\s+in\s+(?:yaml|config)|"
     r"(?:fee|duration|intake|campus|english)_unconfirmed|no\s+source\s+snippet|"
-    r"declarative_rules|table_row|key_value|json[-_ ]?ld\s+.*startDate)\b",
+    r"declarative_rules|declarative\s+(?:rule|config)|config[- ]?repair|"
+    r"ielts\s+bands?|ielts_(?:listening|reading|writing|speaking|bands)|"
+    r"no\s+component\s+(?:part\s+)?(?:lower|less)\s+than|at\s+least\s+[\d.]+\s+in\s+each\s+component|"
+    r"table_row|key_value|json[-_ ]?ld\s+.*startDate)\b",
     re.I,
 )
 

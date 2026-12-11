@@ -229,7 +229,7 @@ def _ielts(text: str) -> dict[str, float] | None:
         r"(?:academic\s+)?ielts(?:\s+academic)?[^a-z0-9]{0,20}overall\s*"
         r"(?:score\s+|band\s+|score\s+of\s+|of\s+)?"
         r"([0-9]+(?:\.[0-9]+)?)"
-        r"[^a-z0-9]{0,15}(?:with\s*)?(?:no\s+(?:individual\s+)?band\s+(?:score\s+)?(?:below|less\s+than|lower\s+than)|"
+        r"[^a-z0-9]{0,15}(?:with\s*)?(?:no\s+(?:individual\s+)?(?:band|component|element|score)\s+(?:part\s+|score\s+)?(?:below|less\s+than|lower\s+than)|"
         r"minimum\s+of|no\s+score\s+(?:less\s+than|lower\s+than))\s*([0-9]+(?:\.[0-9]+)?)",
         text,
         re.I,
@@ -249,7 +249,7 @@ def _ielts(text: str) -> dict[str, float] | None:
     m = re.search(
         r"(?:academic\s+)?ielts(?:\s+academic)?\s+"
         r"([0-9]+(?:\.[0-9]+)?)"
-        r"[^0-9\n]{0,50}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+(?:score\s+)?(?:below|less\s+than|under|lower\s+than)|"
+        r"[^0-9\n]{0,50}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+(?:part\s+|score\s+)?(?:below|less\s+than|under|lower\s+than)|"
         r"no(?:t)?\s+(?:less|lower)\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
         r"\s*([0-9]+(?:\.[0-9]+)?)",
         text,
@@ -270,7 +270,7 @@ def _ielts(text: str) -> dict[str, float] | None:
         r"(?:academic\s+)?ielts(?:\s+academic)?\s+[^\n0-9]{0,40}?"
         r"([0-9]+(?:\.[0-9]+)?)"
         r"[^0-9\n]{0,60}?(?:no\s+(?:individual\s+)?(?:band|component|score|element)\s+"
-        r"(?:score\s+)?(?:below|less\s+than|lower\s+than|under)|"
+        r"(?:part\s+|score\s+)?(?:below|less\s+than|lower\s+than|under)|"
         r"no(?:t)?\s+(?:less|lower)\s+than|minimum\s+(?:band\s+)?(?:of\s+)?)"
         r"\s*([0-9]+(?:\.[0-9]+)?)",
         text,

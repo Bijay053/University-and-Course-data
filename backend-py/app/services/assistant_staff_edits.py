@@ -250,7 +250,7 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                     continue
                 query = select(model).where(model.university_id == ctx["university_id"],
                     model.status.in_(service.REVIEW_STATUSES if kind == "pending" else ["active"]))
-                if request.review_only and not request.match_old_values:
+                if request.review_only and not request.match_old_values and not request.missing_only:
                     query = query.where(ScrapedCourse.scrape_job_id == thread.job_id)
                 for row in (await db.execute(query.order_by(model.id))).scalars():
                     name = row.course_name if kind == "pending" else row.name
@@ -261,8 +261,15 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
                     if not name or "://" in name or ".edu" in name:
                         raise ValueError("A selected row needs course-identity review")
                     before, related = await state(db, row, kind, request.values)
+                    def _matches_old(cur, expected_old):
+                        if isinstance(expected_old, (int, float)):
+                            try:
+                                return cur is not None and float(cur) == float(expected_old)
+                            except (ValueError, TypeError):
+                                return False
+                        return str(cur or "").strip().casefold() == str(expected_old).strip().casefold()
                     if request.match_old_values and any(
-                        str(before.get(k) or "").strip().casefold() != str(old_v).strip().casefold()
+                        not _matches_old(before.get(k), old_v)
                         for k, old_v in request.match_old_values.items()
                     ):
                         continue

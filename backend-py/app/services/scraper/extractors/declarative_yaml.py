@@ -331,12 +331,40 @@ def _parse_intakes(items: list[str], *, date_filter: str | None = None,
     return months
 
 
+_IELTS_BAND_FLOOR_PATTERNS = (
+    # "no component part lower than 5.5" / "no band below 5.5" / "no individual element less than 6.0"
+    re.compile(
+        r"\bno\s+(?:individual\s+)?(?:component|band|element|score|skill|sub[- ]?score)\s+"
+        r"(?:part\s+|score\s+)?(?:lower\s+than|less\s+than|below|under)\s+([4-9](?:\.[05])?)\b",
+        re.I,
+    ),
+    # "at least 5.5 in each component" / "minimum of 5.5 in every band" / "5.5 in each component"
+    re.compile(
+        r"\b(?:(?:at\s+least|minimum(?:\s+of)?|min\.?)\s+)?([4-9](?:\.[05])?)\s+"
+        r"in\s+(?:each|every|all)\s+(?:individual\s+)?(?:component|band|element|skill|part|section)s?\b",
+        re.I,
+    ),
+)
+_IELTS_BAND_FIELDS = ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+
+
 def _parse_ielts(span: str) -> float | None:
     m = re.search(r"\b([4-9](?:\.[05])?)\b", span)
     if not m:
         return None
     val = float(m.group(1))
     return val if 4.0 <= val <= 9.0 else None
+
+
+def _parse_ielts_band_floor(span: str) -> float | None:
+    """Extract a shared IELTS component floor from prose; returns None on overall-only text."""
+    for pat in _IELTS_BAND_FLOOR_PATTERNS:
+        m = pat.search(span or "")
+        if m:
+            val = float(m.group(1))
+            if 4.0 <= val <= 9.0:
+                return val
+    return None
 
 
 def _walk_json_path(obj: Any, parts: list[str]) -> list[Any]:
@@ -791,6 +819,37 @@ def apply_declarative_rules(
                 continue
             payload["ielts_overall"] = score
             ev_val = score
+        elif field == "ielts_bands":
+            band_floor = _parse_ielts_band_floor(span or "") or _parse_ielts_band_floor(snippet)
+            if band_floor is None:
+                continue
+            for bf in _IELTS_BAND_FIELDS:
+                payload[bf] = band_floor
+                for prev in evidence:
+                    if isinstance(prev, dict) and prev.get("field_key") == bf:
+                        prev["decision_status"] = "superseded"
+                        prev["selected"] = False
+                evidence.append({
+                    "field_key": bf,
+                    "value": band_floor,
+                    "confidence": 0.96,
+                    "method": method,
+                    "source_url": url,
+                    "snippet": snippet,
+                    "selector": selector or "",
+                    "source_language": page_lang,
+                    "decision_status": "selected",
+                    "selected": True,
+                })
+                if bf not in updated:
+                    updated.append(bf)
+            continue
+        elif field in _IELTS_BAND_FIELDS:
+            band_val = _parse_ielts_band_floor(span or "") or _parse_ielts_band_floor(snippet)
+            if band_val is None:
+                continue
+            payload[field] = band_val
+            ev_val = band_val
         elif field in ("course_location", "study_mode", "study_load", "course_name"):
             clean_val = _norm_ws(span or "")
             if field == "course_location" and clean_val:

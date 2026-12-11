@@ -299,6 +299,35 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         # Select before probing sources or building the displayed/queued scope.
         # An example URL plus "all missing locations" is not an all-row recheck.
         rows = [row for row in rows if location_missing(row)]
+    ielts_bands_requested = bool(
+        "ielts_overall" in requested_fields
+        and re.search(r"\b(?:bands?|components?|listening|reading|writing|speaking)\b", prompt, re.I)
+    )
+    if ielts_bands_requested:
+        # Scope IELTS band recovery to ALL pending/held rows for the university across runs
+        # whose component bands are empty (not only the current run's samples).
+        async with service.AsyncSessionLocal() as db:
+            uni_band_rows = (await db.execute(select(ScrapedCourse).where(
+                ScrapedCourse.university_id == ctx["university_id"],
+                ScrapedCourse.status.in_(service.REVIEW_STATUSES),
+                (
+                    ScrapedCourse.ielts_listening.is_(None)
+                    | ScrapedCourse.ielts_reading.is_(None)
+                    | ScrapedCourse.ielts_writing.is_(None)
+                    | ScrapedCourse.ielts_speaking.is_(None)
+                ),
+            ).order_by(ScrapedCourse.id))).scalars().all()
+            if uni_band_rows:
+                rows = [
+                    {"id": r.id, "name": r.course_name, "url": r.course_website, "jobId": r.scrape_job_id}
+                    for r in uni_band_rows
+                ]
+                ctx = {**ctx, "versions": {**ctx["versions"], **{
+                    str(r.id): service.row_version(r) for r in uni_band_rows
+                }}}
+                requested_fields = requested_fields | {
+                    "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
+                }
     if not rows and field in {"intake", "intakes"}:
         # A recovery may have moved the course to another pending review.
         # Resolve it without creating yet another row; ambiguous matches stop.

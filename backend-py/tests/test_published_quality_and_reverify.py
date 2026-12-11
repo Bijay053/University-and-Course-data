@@ -442,3 +442,53 @@ async def test_edit_staged_course_allows_needs_confirmation_and_held_without_app
     with pytest.raises(HTTPException) as exc:
         await staged_update(62633, db=_FakeDB(sc_ex), body={"ieltsListening": 5.5})
     assert exc.value.status_code == 400
+
+
+def test_ielts_band_extractor_declarative_rules_ladder_and_bulk_edit():
+    from app.services import assistant_staff_values
+    from app.services.code_repair import ladder
+    from app.services.scraper.config.schema import DeclarativeFieldRule
+    from app.services.scraper.extractors.declarative_yaml import apply_declarative_rules
+    from app.services.scraper.extractors.english_test import _ielts as extract_ielts
+
+    # 1. Shared extractor parses "no component part lower than 5.5" and "at least 5.5 in each component",
+    #    while overall-only pages leave bands empty.
+    r1 = extract_ielts("IELTS of 6.0 overall (with no component part lower than 5.5)")
+    assert r1 == {"overall": 6.0, "listening": 5.5, "reading": 5.5, "writing": 5.5, "speaking": 5.5}
+    r2 = extract_ielts("IELTS 6.5 overall with at least 6.0 in each component")
+    assert r2["overall"] == 6.5 and r2["listening"] == 6.0 and r2["speaking"] == 6.0
+    r3 = extract_ielts("IELTS 6.0 overall required.")
+    assert r3["overall"] == 6.0 and r3.get("listening") is None
+
+    # 2. Declarative ielts_bands rule populates all 4 bands for both phrasings, and leaves overall-only empty.
+    rule = DeclarativeFieldRule(field="ielts_bands", type="heading_sibling", label_regex="^English", override=True)
+    for txt, expected in (
+        ("IELTS of 6.0 overall (with no component part lower than 5.5)", 5.5),
+        ("IELTS 6.5 overall with at least 6.0 in each component", 6.0),
+        ("IELTS 6.5 overall", None),
+    ):
+        html = f"<html><body><h3>English language requirements</h3><p>{txt}</p></body></html>"
+        payload, ev = {}, []
+        apply_declarative_rules(html, URL, payload, ev, [rule])
+        if expected is None:
+            assert "ielts_listening" not in payload
+        else:
+            for col in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                assert payload[col] == expected
+
+    # 3. Ladder routes IELTS band config-repair prompts to config_repair (not repair_catalogue).
+    ld = ladder.classify(
+        'Add a declarative IELTS band rule for "no component part lower than 5.5" so ielts_listening/reading/writing/speaking are populated'
+    )
+    assert ld.rung == "config_repair"
+
+    # 4. Staff bulk-edit supports IELTS overall + 4 bands (including missing/empty -> 5.5 and old -> new).
+    b1 = assistant_staff_values.parse("Set IELTS bands to 5.5 for all pending rows where IELTS bands is empty")
+    assert b1 is not None and not b1.error
+    assert b1.values == {"ielts_listening": 5.5, "ielts_reading": 5.5, "ielts_writing": 5.5, "ielts_speaking": 5.5}
+    assert b1.missing_only == {"ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"}
+
+    b2 = assistant_staff_values.parse("Replace 6.0 with 6.5 in IELTS overall for all pending rows")
+    assert b2 is not None and not b2.error
+    assert b2.values == {"ielts_overall": 6.5}
+    assert b2.match_old_values == {"ielts_overall": 6.0}

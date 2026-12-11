@@ -66,14 +66,53 @@ _BULK_REPLACE_FIELDS = {
     "study load": "study_load",
     "course name": "course_name",
     "name": "course_name",
+    "ielts": "ielts_overall",
+    "ielts overall": "ielts_overall",
+    "ielts listening": "ielts_listening",
+    "ielts reading": "ielts_reading",
+    "ielts writing": "ielts_writing",
+    "ielts speaking": "ielts_speaking",
+    "ielts band": "ielts_bands",
+    "ielts bands": "ielts_bands",
+    "ielts each band": "ielts_bands",
+    "ielts all bands": "ielts_bands",
+    "ielts components": "ielts_bands",
 }
+_IELTS_BULK_COLS = ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+_EMPTY_TOKENS = frozenset({"empty", "blank", "missing", "null", "none"})
+
+
+def _build_bulk_replace_request(field: str, old_val: str, new_val: str, prompt: str):
+    if not field or not new_val or not old_val:
+        return None
+    if field == "ielts_bands" or field.startswith("ielts_"):
+        if not re.fullmatch(r"\d(?:\.\d)?", new_val):
+            return None
+        num = float(new_val)
+        if not (0 < num <= 9 and num * 2 == int(num * 2)):
+            return None
+        cols = _IELTS_BULK_COLS if field == "ielts_bands" else (field,)
+        vals = {c: num for c in cols}
+        if old_val.strip().lower() in _EMPTY_TOKENS:
+            return StaffRequest(vals, True, prompt, review_only=True, missing_only=set(cols))
+        if not re.fullmatch(r"\d(?:\.\d)?", old_val):
+            return None
+        old_num = float(old_val)
+        if old_num == num:
+            return None
+        return StaffRequest(vals, True, prompt, review_only=True, match_old_values={c: old_num for c in cols})
+    if new_val == old_val:
+        return None
+    if old_val.strip().lower() in _EMPTY_TOKENS:
+        return StaffRequest({field: new_val}, True, prompt, review_only=True, missing_only={field})
+    return StaffRequest({field: new_val}, True, prompt, review_only=True, match_old_values={field: old_val})
 _FIELD_ALT = "|".join(sorted((re.escape(k) for k in _BULK_REPLACE_FIELDS), key=len, reverse=True))
-_QUOTED_OR_PLAIN = r'(?:"([^"]+)"|\'([^\']+)\'|([^\n;.!?]+?))'
+_QUOTED_OR_PLAIN = r'(?:"([^"]+)"|\'([^\']+)\'|([^\n;!?]+?))'
 _SET_WHERE_RE = re.compile(
     rf"\b(?:set|change|update|edit)\s+(?:the\s+)?({_FIELD_ALT})\s*(?:=|to|as)\s*"
     rf"{_QUOTED_OR_PLAIN}\s+"
     r"(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?)\s+"
-    r"(?:that|which|where(?:\s+(?:it|the\s+[\w ]+?))?)\s+"
+    r"(?:that|which|where(?:\s+(?:it|(?:the\s+)?[\w ]+?))?)\s+"
     r"(?:say|says|have|has|are|is|match|matches|equal|equals|=)\s*"
     rf"{_QUOTED_OR_PLAIN}\s*[.!]?\s*$",
     re.I,
@@ -113,41 +152,33 @@ def bulk_value_replace(prompt):
         field = _BULK_REPLACE_FIELDS.get(m.group(1).strip().lower())
         new_val = _first_group(m.group(2), m.group(3), m.group(4))
         old_val = _first_group(m.group(5), m.group(6), m.group(7))
-        if field and new_val and old_val and new_val != old_val:
-            return StaffRequest(
-                {field: new_val}, True, prompt,
-                review_only=True, match_old_values={field: old_val},
-            )
+        req = _build_bulk_replace_request(field, old_val, new_val, prompt)
+        if req:
+            return req
     m_ft = _SET_FROM_TO_RE.search(p)
     if m_ft:
         field = _BULK_REPLACE_FIELDS.get(m_ft.group(1).strip().lower())
         old_val = _first_group(m_ft.group(2), m_ft.group(3), m_ft.group(4))
         new_val = _first_group(m_ft.group(5), m_ft.group(6), m_ft.group(7))
-        if field and new_val and old_val and new_val != old_val:
-            return StaffRequest(
-                {field: new_val}, True, prompt,
-                review_only=True, match_old_values={field: old_val},
-            )
+        req = _build_bulk_replace_request(field, old_val, new_val, prompt)
+        if req:
+            return req
     m2 = _REPLACE_WITH_RE.search(p)
     if m2:
         old_val = _first_group(m2.group(1), m2.group(2), m2.group(3))
         new_val = _first_group(m2.group(4), m2.group(5), m2.group(6))
         field = _BULK_REPLACE_FIELDS.get(m2.group(7).strip().lower())
-        if field and new_val and old_val and new_val != old_val:
-            return StaffRequest(
-                {field: new_val}, True, prompt,
-                review_only=True, match_old_values={field: old_val},
-            )
+        req = _build_bulk_replace_request(field, old_val, new_val, prompt)
+        if req:
+            return req
     m3 = _IN_FIELD_REPLACE_RE.search(p)
     if m3:
         field = _BULK_REPLACE_FIELDS.get(m3.group(1).strip().lower())
         old_val = _first_group(m3.group(2), m3.group(3), m3.group(4))
         new_val = _first_group(m3.group(5), m3.group(6), m3.group(7))
-        if field and new_val and old_val and new_val != old_val:
-            return StaffRequest(
-                {field: new_val}, True, prompt,
-                review_only=True, match_old_values={field: old_val},
-            )
+        req = _build_bulk_replace_request(field, old_val, new_val, prompt)
+        if req:
+            return req
     return None
 
 

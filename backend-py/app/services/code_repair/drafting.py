@@ -47,7 +47,8 @@ Rules:
     - key_value:       {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, normalize_campus?, override: true}
     - json_ld:         {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, normalize_campus?, override: true}
     - accordion_tab / embedded_json / interaction_select also supported.
-  Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
+  Allowed `field` values: international_fee, duration, intake_months, ielts_overall, ielts_bands, ielts_listening, ielts_reading, ielts_writing, ielts_speaking, course_location, study_mode, study_load, course_name.
+  For IELTS component floors, use `field: ielts_bands` (populates ielts_listening/reading/writing/speaking from phrases like "no component part lower than X" or "at least X in each component", leaving bands empty on overall-only pages).
   For `field: course_location`, set `normalize_campus: true` to strip university/brand prefixes from parenthesised campus labels (e.g. "Example University (Main Campus)" -> "Main Campus").
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
 - For config_repair generated_test, test behavior by loading the EXACT replay fixture, URL, and
