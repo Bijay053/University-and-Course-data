@@ -56,7 +56,6 @@ celery_app = Celery(
         "app.tasks.monitoring_tasks",
         "app.tasks.health_snapshot",
         "app.tasks.auto_repair_task",
-        "app.tasks.accuracy_audit_tasks",
     ],
 )
 
