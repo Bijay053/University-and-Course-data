@@ -78,10 +78,22 @@ _SET_WHERE_RE = re.compile(
     rf"{_QUOTED_OR_PLAIN}\s*[.!]?\s*$",
     re.I,
 )
+_SET_FROM_TO_RE = re.compile(
+    rf"\b(?:set|change|update|edit)\s+(?:the\s+)?({_FIELD_ALT})\s+from\s+"
+    rf"{_QUOTED_OR_PLAIN}\s+to\s+{_QUOTED_OR_PLAIN}"
+    r"(?:\s+(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?)(?:\s+in\s+needs[- _]confirmation)?)?\s*[.!]?\s*$",
+    re.I,
+)
 _REPLACE_WITH_RE = re.compile(
-    rf"\breplace\s+{_QUOTED_OR_PLAIN}\s+with\s+{_QUOTED_OR_PLAIN}\s+"
+    rf"\b(?:replace|change|update)\s+{_QUOTED_OR_PLAIN}\s+(?:with|to)\s+{_QUOTED_OR_PLAIN}\s+"
     rf"(?:in|for|on)\s+(?:the\s+)?({_FIELD_ALT})"
-    r"(?:\s+(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?))?\s*[.!]?\s*$",
+    r"(?:\s+(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?)(?:\s+in\s+needs[- _]confirmation)?)?\s*[.!]?\s*$",
+    re.I,
+)
+_IN_FIELD_REPLACE_RE = re.compile(
+    rf"\b(?:in|for|on)\s+(?:the\s+)?({_FIELD_ALT})\s*[,:]?\s+"
+    rf"(?:replace|change|update)\s+{_QUOTED_OR_PLAIN}\s+(?:with|to)\s+{_QUOTED_OR_PLAIN}"
+    r"(?:\s+(?:for|on|in|across)\s+(?:all\s+)?(?:the\s+)?(?:pending\s+)?(?:rows?|records?|courses?)(?:\s+in\s+needs[- _]confirmation)?)?\s*[.!]?\s*$",
     re.I,
 )
 
@@ -106,11 +118,31 @@ def bulk_value_replace(prompt):
                 {field: new_val}, True, prompt,
                 review_only=True, match_old_values={field: old_val},
             )
+    m_ft = _SET_FROM_TO_RE.search(p)
+    if m_ft:
+        field = _BULK_REPLACE_FIELDS.get(m_ft.group(1).strip().lower())
+        old_val = _first_group(m_ft.group(2), m_ft.group(3), m_ft.group(4))
+        new_val = _first_group(m_ft.group(5), m_ft.group(6), m_ft.group(7))
+        if field and new_val and old_val and new_val != old_val:
+            return StaffRequest(
+                {field: new_val}, True, prompt,
+                review_only=True, match_old_values={field: old_val},
+            )
     m2 = _REPLACE_WITH_RE.search(p)
     if m2:
         old_val = _first_group(m2.group(1), m2.group(2), m2.group(3))
         new_val = _first_group(m2.group(4), m2.group(5), m2.group(6))
         field = _BULK_REPLACE_FIELDS.get(m2.group(7).strip().lower())
+        if field and new_val and old_val and new_val != old_val:
+            return StaffRequest(
+                {field: new_val}, True, prompt,
+                review_only=True, match_old_values={field: old_val},
+            )
+    m3 = _IN_FIELD_REPLACE_RE.search(p)
+    if m3:
+        field = _BULK_REPLACE_FIELDS.get(m3.group(1).strip().lower())
+        old_val = _first_group(m3.group(2), m3.group(3), m3.group(4))
+        new_val = _first_group(m3.group(5), m3.group(6), m3.group(7))
         if field and new_val and old_val and new_val != old_val:
             return StaffRequest(
                 {field: new_val}, True, prompt,

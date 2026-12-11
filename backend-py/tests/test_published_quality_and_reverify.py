@@ -354,6 +354,24 @@ def test_assistant_bulk_value_replace_yaml_normalize_campus_and_no_multi_issue_m
     assert req2.values == {"course_location": "Coventry"}
     assert req2.match_old_values == {"course_location": "Coventry University (Coventry)"}
 
+    req3 = assistant_staff_values.parse(
+        'Set course location from "Coventry University (Coventry)" to "Coventry" for all pending rows'
+    )
+    assert req3 is not None and not req3.error
+    assert req3.values == {"course_location": "Coventry"}
+    assert req3.match_old_values == {"course_location": "Coventry University (Coventry)"}
+
+    req4 = assistant_staff_values.parse(
+        'In course location, change "Coventry University (Coventry)" to "Coventry" on pending rows'
+    )
+    assert req4 is not None and not req4.error
+    assert req4.values == {"course_location": "Coventry"}
+    assert req4.match_old_values == {"course_location": "Coventry University (Coventry)"}
+
+    # Drafting prompt must teach the YAML config-repair agent about normalize_campus.
+    from app.services.code_repair.drafting import SYSTEM as DRAFTING_SYSTEM
+    assert "normalize_campus: true" in DRAFTING_SYSTEM
+
     # Multi-issue prompt mentioning names/intakes alongside location/fees must NOT route to intake-suffix cleanup.
     assert not assistant_name_cleanup.requested(
         "Remove the university name from course location, fix the 2027-28 fees and intakes, and update the YAML rule"

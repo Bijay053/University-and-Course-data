@@ -510,7 +510,8 @@ async def investigate(thread_id: str, turn_id: str):
                     r"catalogueBuckets|verificationComplete|code[- ]?repair)\b",
                     _prompt_txt, re.I,
                 ))
-                if _bug_intent:
+                from app.services.assistant_staff_values import bulk_value_replace as _bulk_val_replace
+                if _bug_intent and not _bulk_val_replace(_prompt_txt):
                     ctx = await context(claimed_thread.job_id)
                     pub_info = None
                     from app.services.code_repair import agent_tools

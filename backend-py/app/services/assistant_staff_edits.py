@@ -298,9 +298,12 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt, messages):
             content = f"Inspected: {inspected}; updated: 0; skipped: {inspected}; failed: 0. No matching course records need changes."
             if targets:
                 permissions(await db.get(User, thread.actor_id), bool(action["publishedCount"]))
+                preview_rows = targets[:20]
                 content = "Staff-provided values (not independently verified). No discovery or page fetch.\n" + "\n".join(
                     f"- {t['kind']} {t['id']}: {t['name']} — {json.dumps(t['before'])} → {json.dumps(t['values'])}"
-                    for t in targets)
+                    for t in preview_rows)
+                if len(targets) > len(preview_rows):
+                    content += f"\n- ... and {len(targets) - len(preview_rows)} more matching records."
                 if not action["requiresConfirmation"]:
                     await apply(service, db, action, ctx["university_id"], thread.actor_id)
                     content = action["resultSummary"]

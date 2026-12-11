@@ -43,11 +43,12 @@ Rules:
 - When editing a university YAML recipe (config_repair), you can use generic declarative primitives
   under `extraction.declarative_rules`:
     - table_row:       {field, type: table_row, row_label_regex, column_header_regex?, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
-    - heading_sibling: {field, type: heading_sibling, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
-    - key_value:       {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, override: true}
-    - json_ld:         {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, override: true}
+    - heading_sibling: {field, type: heading_sibling, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, normalize_campus?, override: true}
+    - key_value:       {field, type: key_value, label_regex, value_regex?, scope_selector?, prefer_span?, reject_span?, normalize_campus?, override: true}
+    - json_ld:         {field, type: json_ld, path, filter: date>=today | current_academic_year, value_regex?, normalize_campus?, override: true}
     - accordion_tab / embedded_json / interaction_select also supported.
   Allowed `field` values: international_fee, duration, intake_months, ielts_overall, course_location, study_mode, study_load, course_name.
+  For `field: course_location`, set `normalize_campus: true` to strip university/brand prefixes from parenthesised campus labels (e.g. "Example University (Main Campus)" -> "Main Campus").
   Every declarative rule automatically emits verbatim snippet + selector evidence for gate confirmation.
 - For config_repair generated_test, test behavior by loading the EXACT replay fixture, URL, and
   patched university config using `load_replay_fixture()` (same loader, same patched config, same URL as replay):
