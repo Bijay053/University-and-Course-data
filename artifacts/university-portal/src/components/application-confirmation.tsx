@@ -8,12 +8,12 @@ import {
   useRecheckApplication,
 } from "@workspace/api-client-react";
 import type { ApplicationRecheck, ApplicationReviewRow } from "@workspace/api-client-react";
-import { AlertTriangle, ChevronDown, ChevronRight, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ChevronsUpDown, Loader2, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { Can } from "@/components/can";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 const PAGE_SIZE = 20;
 const POLL_MS = 30_000;
@@ -278,7 +278,40 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
   });
   const data = q.data;
 
-  const unis = useMemo(() => uniData?.data ?? [], [uniData]);
+  const unis = useMemo(
+    () => [...(uniData?.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    [uniData],
+  );
+  const [providerOpen, setProviderOpen] = useState(false);
+  const [providerSearch, setProviderSearch] = useState("");
+  const providerInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (providerOpen) {
+      setTimeout(() => providerInputRef.current?.focus(), 0);
+    } else {
+      setProviderSearch("");
+    }
+  }, [providerOpen]);
+
+  const filteredUnis = useMemo(() => {
+    const query = providerSearch.trim().toLowerCase();
+    if (!query) return unis;
+    return unis.filter((u) => u.name.toLowerCase().includes(query));
+  }, [unis, providerSearch]);
+
+  const selectedProvider = useMemo(
+    () => unis.find((u) => String(u.id) === uni) ?? null,
+    [unis, uni],
+  );
+
+  const selectProvider = (nextId: string) => {
+    touched.current = true;
+    setUni(nextId);
+    setOffset(0);
+    setProviderOpen(false);
+    setProviderSearch("");
+  };
 
   const handleDone = () => {
     void qc.invalidateQueries({ queryKey: getListApplicationReviewQueryKey() });
@@ -302,12 +335,79 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
             <CardTitle className="text-base flex items-center gap-2"><AlertTriangle className="w-4 h-4 text-amber-600" />Needs confirmation</CardTitle>
             <p className="text-xs text-muted-foreground mt-0.5">Held and excluded application offerings. Missing facts are kept missing rather than guessed.</p>
           </div>
-          <Select value={uni} onValueChange={(v) => { touched.current = true; setUni(v); setOffset(0); }}>
-            <SelectTrigger className="w-64 h-8" data-testid="select-confirmation-university"><SelectValue placeholder="Select provider" /></SelectTrigger>
-            <SelectContent>
-              {unis.map(u => <SelectItem key={u.id} value={String(u.id)}>{u.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
+          <Popover open={providerOpen} onOpenChange={setProviderOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                role="combobox"
+                aria-expanded={providerOpen}
+                aria-label="Select provider"
+                data-testid="select-confirmation-university"
+                className="w-72 h-9 justify-between font-normal bg-white"
+              >
+                <span className={`truncate ${!selectedProvider ? "text-muted-foreground" : ""}`}>
+                  {selectedProvider ? selectedProvider.name : "Select provider"}
+                </span>
+                <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="p-0 w-[--radix-popover-trigger-width] min-w-[288px]" align="end">
+              <div className="flex flex-col">
+                <div className="flex items-center border-b px-3 py-2">
+                  <Search className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" />
+                  <input
+                    ref={providerInputRef}
+                    type="text"
+                    value={providerSearch}
+                    onChange={(e) => setProviderSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && filteredUnis.length > 0) {
+                        e.preventDefault();
+                        selectProvider(String(filteredUnis[0].id));
+                      }
+                    }}
+                    placeholder="Search provider…"
+                    aria-label="Search provider"
+                    data-testid="input-search-confirmation-university"
+                    className="flex h-7 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+                  />
+                  {providerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setProviderSearch("")}
+                      aria-label="Clear search"
+                      className="ml-1 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div role="listbox" aria-label="Providers" className="max-h-[300px] overflow-y-auto p-1">
+                  {filteredUnis.length === 0 ? (
+                    <div className="py-6 text-center text-sm text-muted-foreground">No provider found.</div>
+                  ) : (
+                    filteredUnis.map((u) => {
+                      const isSelected = String(u.id) === uni;
+                      return (
+                        <button
+                          key={u.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => selectProvider(String(u.id))}
+                          className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent hover:text-accent-foreground"
+                        >
+                          <Check className={`mr-2 h-4 w-4 shrink-0 ${isSelected ? "opacity-100" : "opacity-0"}`} />
+                          <span className="truncate">{u.name}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </PopoverContent>
+          </Popover>
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
