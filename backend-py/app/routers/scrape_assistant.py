@@ -26,6 +26,25 @@ Database = Annotated[AsyncSession, Depends(get_db)]
 Actor = Annotated[dict, Depends(require_permission("scraping.trigger"))]
 
 
+@router.get("/universities/{university_id}/assistant-job")
+async def latest_university_assistant_job(
+    university_id: int,
+    db: Database,
+    _actor: Annotated[dict, Depends(require_permission("staged.view"))],
+):
+    """Return the latest scrape job ID for a university so staff can open the assistant
+    on held/staged rows or completed history without starting a new scrape."""
+    row = (await db.execute(
+        select(ScrapeRuntimeJob.runtime_job_id, ScrapeRuntimeJob.status)
+        .where(ScrapeRuntimeJob.university_id == university_id)
+        .order_by(ScrapeRuntimeJob.started_at.desc(), ScrapeRuntimeJob.id.desc())
+        .limit(1)
+    )).first()
+    if row is None:
+        return {"jobId": None, "status": None}
+    return {"jobId": row[0], "status": row[1]}
+
+
 @router.get("/jobs/{job_id}/live-diagnostics")
 async def live_diagnostics(job_id: str, db: Database,
                            actor: Annotated[dict, Depends(require_permission("scraping.view"))]):

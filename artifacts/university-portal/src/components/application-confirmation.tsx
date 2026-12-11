@@ -8,8 +8,9 @@ import {
   useRecheckApplication,
 } from "@workspace/api-client-react";
 import type { ApplicationRecheck, ApplicationReviewRow } from "@workspace/api-client-react";
-import { AlertTriangle, Check, ChevronDown, ChevronRight, ChevronsUpDown, Loader2, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, Bot, Check, ChevronDown, ChevronRight, ChevronsUpDown, Loader2, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { Can } from "@/components/can";
+import { ScrapePromptAssistant } from "@/components/scrape-prompt-assistant";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -255,7 +256,22 @@ export function ApplicationConfirmation({ selectedUni, onChanged }: { selectedUn
 
 function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?: string; onChanged?: () => void }) {
   const qc = useQueryClient();
-  const [uni, setUni] = useState(selectedUni ?? "");
+  const [uni, setUni] = useState(() => {
+    if (selectedUni) return selectedUni;
+    try {
+      return window.localStorage.getItem("confirmation-selected-uni:v1") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [assistantOpen, setAssistantOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem("confirmation-assistant-open:v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [assistantJobId, setAssistantJobId] = useState<string | null>(null);
   const touched = useRef(false);
   useEffect(() => { if (!touched.current && selectedUni) setUni(selectedUni); }, [selectedUni]);
   const [offset, setOffset] = useState(0);
@@ -308,9 +324,48 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
   const selectProvider = (nextId: string) => {
     touched.current = true;
     setUni(nextId);
+    try {
+      if (nextId) window.localStorage.setItem("confirmation-selected-uni:v1", nextId);
+      else window.localStorage.removeItem("confirmation-selected-uni:v1");
+    } catch {
+      // ignore storage failures
+    }
     setOffset(0);
     setProviderOpen(false);
     setProviderSearch("");
+  };
+
+  useEffect(() => {
+    if (!enabled) {
+      setAssistantJobId(null);
+      return;
+    }
+    let cancelled = false;
+    const base = (import.meta.env.BASE_URL || "/").replace(/\/?$/, "/");
+    fetch(`${base}api/scrape/universities/${universityId}/assistant-job`, { credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { jobId?: string | null } | null) => {
+        if (!cancelled) setAssistantJobId(payload?.jobId ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setAssistantJobId(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, universityId]);
+
+  const toggleConfirmationAssistant = () => {
+    setAssistantOpen((prev) => {
+      const next = !prev;
+      try {
+        if (next) window.localStorage.setItem("confirmation-assistant-open:v1", "1");
+        else window.localStorage.removeItem("confirmation-assistant-open:v1");
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
   };
 
   const handleDone = () => {
@@ -335,6 +390,21 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
             <CardTitle className="text-base flex items-center gap-2"><AlertTriangle className="w-4 h-4 text-amber-600" />Needs confirmation</CardTitle>
             <p className="text-xs text-muted-foreground mt-0.5">Held and excluded application offerings. Missing facts are kept missing rather than guessed.</p>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+          {enabled && assistantJobId && (
+            <Can permission="scraping.trigger">
+              <Button
+                type="button"
+                size="sm"
+                variant={assistantOpen ? "default" : "outline"}
+                data-testid="button-confirmation-assistant"
+                onClick={toggleConfirmationAssistant}
+              >
+                <Bot className="w-3.5 h-3.5 mr-1.5" />
+                Assistant
+              </Button>
+            </Can>
+          )}
           <Popover open={providerOpen} onOpenChange={setProviderOpen}>
             <PopoverTrigger asChild>
               <Button
@@ -408,9 +478,21 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
               </div>
             </PopoverContent>
           </Popover>
+          </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
+        {enabled && assistantOpen && assistantJobId && (
+          <Can permission="scraping.trigger">
+            <div className="rounded-lg border bg-slate-50/70 p-3" data-testid="confirmation-assistant-panel">
+              <ScrapePromptAssistant
+                key={`confirmation-assistant-${assistantJobId}`}
+                jobId={assistantJobId}
+                onChanged={handleDone}
+              />
+            </div>
+          </Can>
+        )}
         {!enabled ? (
           <p className="text-sm text-muted-foreground py-6 text-center" data-testid="text-confirmation-no-provider">Select a provider to inspect held and excluded offerings.</p>
         ) : q.isLoading ? (

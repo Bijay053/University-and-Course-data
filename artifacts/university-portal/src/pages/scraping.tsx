@@ -1677,6 +1677,25 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   const [historyMixedReleaseOnly, setHistoryMixedReleaseOnly] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [openHistoryAssistantJobId, setOpenHistoryAssistantJobId] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem("scrape-history-assistant-job:v1") || null;
+    } catch {
+      return null;
+    }
+  });
+  const toggleHistoryAssistant = (jobId: string) => {
+    setOpenHistoryAssistantJobId((prev) => {
+      const next = prev === jobId ? null : jobId;
+      try {
+        if (next) window.localStorage.setItem("scrape-history-assistant-job:v1", next);
+        else window.localStorage.removeItem("scrape-history-assistant-job:v1");
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  };
   const [historyDetailLoading, setHistoryDetailLoading] = useState(false);
   const [historyDetail, setHistoryDetail] = useState<HistoryDetail | null>(null);
   const [historyView, setHistoryView] = useState<"logs" | "courses">("logs");
@@ -6319,6 +6338,17 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                         >
                           View Courses
                         </Button>
+                        <Can permission="scraping.trigger">
+                          <Button
+                            variant={openHistoryAssistantJobId === run.runtimeJobId ? "default" : "outline"}
+                            size="sm"
+                            data-testid={`button-history-assistant-${run.runtimeJobId}`}
+                            onClick={() => toggleHistoryAssistant(run.runtimeJobId)}
+                          >
+                            <Bot className="w-3.5 h-3.5 mr-1" />
+                            Assistant
+                          </Button>
+                        </Can>
                         {(run.snapshotCount ?? 0) > 0 && (
                           <>
                             <Button
@@ -6349,6 +6379,17 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                       </div>
                     </div>
                   </div>
+
+                  {openHistoryAssistantJobId === run.runtimeJobId && (
+                    <div className="border-t bg-slate-50/70 p-3 sm:p-4" data-testid={`history-assistant-panel-${run.runtimeJobId}`}>
+                      <ScrapePromptAssistant
+                        key={`history-assistant-${run.runtimeJobId}`}
+                        jobId={run.runtimeJobId}
+                        onChanged={handleAssistantReviewChanged}
+                        onReviewJob={handleAssistantOpenReview}
+                      />
+                    </div>
+                  )}
 
                   {["completed", "completed_with_errors", "stopped", "failed", "failed_degraded"].includes(run.status) && (
                     <>
