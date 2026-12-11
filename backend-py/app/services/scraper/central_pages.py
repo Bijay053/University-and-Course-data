@@ -3465,13 +3465,23 @@ def match_central_fee(
             return max(s1, s2, s3, s4, s5, s6, s3b)
         return 100.0 if p == n else (60.0 if p in n or n in p else 0.0)
 
+    _COOKIE_OR_APPLY_ROW_RE = re.compile(
+        r"(?:cookie\s+consent|necessary\s+cookies|reject\s+additional\s+cookies|"
+        r"accept\s+additional\s+cookies|__cfduid|optanonconsent|cookieyes|"
+        r"^\s*apply\s+as\s+an?\s+international\s+student\b)",
+        re.I,
+    )
+
+    def _is_garbage_fee_row(pat: str) -> bool:
+        return not pat or len(pat) > 400 or bool(_COOKIE_OR_APPLY_ROW_RE.search(pat))
+
     best_record: CentralFeeRecord | None = None
     best_score: float = 0.0
 
     # ── Pass 1: exact normalised name match (fast path) ─────────────────────
     for rec in central_fees:
         pattern = rec.get("program_pattern") or ""
-        if not pattern:
+        if _is_garbage_fee_row(pattern):
             continue
         if _normalise_title(pattern) == _norm_course:
             log.info(
@@ -3524,7 +3534,7 @@ def match_central_fee(
     # ── Pass 2: WRatio fuzzy match ───────────────────────────────────────────
     for rec in central_fees:
         pattern = rec.get("program_pattern") or ""
-        if not pattern:
+        if _is_garbage_fee_row(pattern):
             continue
         score = _score(pattern, course_name)
         if score > best_score:

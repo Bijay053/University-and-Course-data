@@ -3388,7 +3388,7 @@ async def extract_course(
             from app.services.scraper.application_terms import select_latest_term_source_safe
 
             async def _read_latest_term(target_url: str):
-                fetched = await fetch_html(target_url)
+                fetched = await asyncio.wait_for(fetch_html(target_url), timeout=15.0)
                 if not fetched:
                     return b"", target_url, {}
                 return fetched.encode("utf-8", errors="replace"), target_url, {}
@@ -12034,7 +12034,7 @@ async def extract_course(
         if _term_starts:
             import calendar as _cal
             _term_months = list(dict.fromkeys(_cal.month_name[d.month] for d in _term_starts if 1 <= d.month <= 12))
-            if _term_months and not payload.get("intake_months"):
+            if _term_months:
                 payload["intake_months"] = _term_months
 
     # ── Generic row-oriented International / Full-time fee-table fill + TBC rule ──

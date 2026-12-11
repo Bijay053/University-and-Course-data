@@ -356,8 +356,20 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     ):
         excluded.append("part_time_only")
 
-    if (re.search(r"\b(?:online|distance)\b", mode, re.I) and not re.search(r"on[ -]*campus", mode, re.I)) or (
-        _ONLINE_ONLY_RE.search(page_text) and not has_oc_anywhere
+    _structured_mode = " ".join(
+        e["value"] for e in evidence.get("study_mode", []) if not e.get("promoted")
+    )
+    if (
+        (
+            re.search(r"\b(?:online|distance)\b", _structured_mode, re.I)
+            and not re.search(r"on[ -]*campus", _structured_mode, re.I)
+        )
+        or (
+            values.get("study_mode") == "Online"
+            and re.search(r"\b(?:online|distance)\b", mode, re.I)
+            and not has_oc_anywhere
+        )
+        or (_ONLINE_ONLY_RE.search(page_text) and not has_oc_anywhere)
     ):
         excluded.append("online_only")
 

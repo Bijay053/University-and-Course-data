@@ -70,7 +70,8 @@ _PER_BAND_FLOOR_RE_EACH = re.compile(
     r"([0-9]+(?:\.[0-9]+)?)\s+"
     r"in\s+(?:each|every|all)(?:\s+"
     r"(?:(?:of\s+the\s+)?(?:four|4)\s+)?(?:individual\s+)?"
-    r"(?:components?|elements?|bands?|sections?|skills?|sub[\s-]?(?:scores?|tests?)|areas?|parts?))?\b",
+    r"(?:components?|elements?|bands?|sections?|skills?|sub[\s-]?(?:scores?|tests?)|areas?|parts?)"
+    r"(?:\s+(?:area|areas|category|categories|skill|skills))?)?\b",
     re.IGNORECASE,
 )
 

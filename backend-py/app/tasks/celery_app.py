@@ -56,6 +56,7 @@ celery_app = Celery(
         "app.tasks.monitoring_tasks",
         "app.tasks.health_snapshot",
         "app.tasks.auto_repair_task",
+        "app.tasks.accuracy_audit_tasks",
     ],
 )
 
@@ -118,6 +119,12 @@ celery_app.conf.update(
             "task": "tasks.snapshot.editable",
             "schedule": crontab(hour=3, minute=0),
             "args": (),
+            "options": {"queue": "beat"},
+        },
+        "weekly-accuracy-sample-audit": {
+            "task": "scrape.weekly_accuracy_audit",
+            "schedule": crontab(day_of_week="sun", hour=4, minute=30),
+            "args": (20,),
             "options": {"queue": "beat"},
         },
         # Re-dispatch any scrape/repair jobs that are stuck in ``queued``
@@ -198,6 +205,25 @@ celery_app.conf.update(
 # fully ready and immediately resets those ghost jobs to 'failed', freeing
 # all 4 Celery slots right away — no manual "Cancel All" needed.
 
+_FINALIZE_STAGED_SQL = (
+    "UPDATE scrape_runtime_jobs j "
+    "SET status = 'completed_with_warnings', "
+    "    imported = COALESCE(NULLIF(j.imported, 0), sub.staged_cnt), "
+    "    completed_at = now(), "
+    "    error_message = 'Worker restarted during finalization — staged courses preserved for review and Scrape Assistant' "
+    "FROM ("
+    "    SELECT scrape_job_id, count(*)::int AS staged_cnt "
+    "    FROM scraped_courses "
+    "    WHERE status IN ('pending', 'review', 'review_ready', 'needs_confirmation', 'held') "
+    "    GROUP BY scrape_job_id"
+    ") sub "
+    "WHERE j.runtime_job_id = sub.scrape_job_id "
+    "AND j.status = 'running' AND j.job_type <> 'bulk_fix' "
+    "AND NOT (COALESCE(j.request_payload, '{}'::jsonb) ? 'autonomousVerification') "
+    "AND NOT (COALESCE(j.request_payload, '{}'::jsonb) ? 'aiRepairWorkflow') "
+    "AND sub.staged_cnt > 0"
+)
+
 _RESET_SQL = (
     "UPDATE scrape_runtime_jobs "
     "SET status = 'failed', "
@@ -210,7 +236,7 @@ _RESET_SQL = (
 
 
 async def _reset_via_asyncpg(url: str) -> int:
-    """Run the ghost-job reset using a given asyncpg URL."""
+    """Finalize interrupted jobs with staged courses; reset empty ghosts to failed."""
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from app.database import postgres_tls_connect_args
@@ -223,9 +249,10 @@ async def _reset_via_asyncpg(url: str) -> int:
     async with owned_engine(_engine):
         _Session = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
         async with _Session() as db:
+            finalized = await db.execute(text(_FINALIZE_STAGED_SQL))
             result = await db.execute(text(_RESET_SQL))
             await db.commit()
-            return result.rowcount  # type: ignore[return-value]
+            return int(finalized.rowcount or 0) + int(result.rowcount or 0)
 
 
 async def _reset_ghost_running_jobs() -> int:
