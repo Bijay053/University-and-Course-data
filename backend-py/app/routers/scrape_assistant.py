@@ -157,6 +157,7 @@ class ConfirmBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
     courseUrls: list[str] | None = Field(default=None, max_length=20)
+    courseIds: list[int] | None = Field(default=None, max_length=1000)
 
 
 async def owned_thread(job_id: str, actor: dict, db, *, lock=False):
@@ -818,7 +819,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         await db.refresh(thread)
         return await response(thread, db)
     uni = (await db.execute(select(University).where(University.id == job.university_id).with_for_update())).scalar_one()
-    if action["kind"] != "recheck_held" and service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion"):
+    if action["kind"] not in {"recheck_held", "confirm_held"} and service.fingerprint(uni.scrape_config or {}) != action.get("_configVersion"):
         raise HTTPException(409, "University settings changed. Ask the assistant to investigate again.")
     if action["kind"] == "review_courses":
         from app.services.assistant_catalogue import is_course_candidate_url
@@ -945,6 +946,52 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 forceDiscovery=True,
             ), db)
             action["jobId"] = result.job_id
+        elif action["kind"] == "confirm_held":
+            from app.models import CourseAuditLog
+            from app.services.scraper.application_policy import assess as assess_offering
+            allowed_ids = list(action.get("_ids") or [])
+            allowed_set = set(allowed_ids)
+            req_ids = list(dict.fromkeys(getattr(body, "courseIds", None) or allowed_ids))
+            if not req_ids or any(rid not in allowed_set for rid in req_ids):
+                raise HTTPException(422, "Select at least one listed course awaiting staff confirmation.")
+            rows_to_confirm = (await db.execute(
+                select(ScrapedCourse).where(
+                    ScrapedCourse.id.in_(req_ids),
+                    ScrapedCourse.university_id == job.university_id,
+                    ScrapedCourse.status.in_(("needs_confirmation", "held")),
+                ).with_for_update()
+            )).scalars().all()
+            confirmed_n = 0
+            skipped_n = 0
+            actor_id_str = str(actor.get("id") or actor.get("email") or "staff")
+            for row_obj in rows_to_confirm:
+                decision = assess_offering(row_obj)
+                if decision.get("bucket") != "staged":
+                    skipped_n += 1
+                    continue
+                db.add(CourseAuditLog(
+                    scraped_course_id=row_obj.id,
+                    field_key="status",
+                    action="staff_confirmed_eligible_offering",
+                    old_value=row_obj.status,
+                    new_value="pending",
+                    reason="Staff confirmed verified offering via Scrape Assistant; not approved or published",
+                    actor=actor_id_str,
+                ))
+                row_obj.status, row_obj.auto_publish_status = "pending", "review"
+                row_obj.pub_decision, row_obj.pub_decision_reason = "needs_review", "Staff confirmed current eligible offering"
+                row_obj.eligibility_status, row_obj.eligibility_reason, row_obj.rejection_reason = "eligible", None, None
+                row_obj.extraction_method = {**(row_obj.extraction_method or {}), "application_eligibility": decision}
+                confirmed_n += 1
+            action["state"] = "completed"
+            action["resultSummary"] = (
+                f"Confirmed {confirmed_n} of {len(req_ids)} selected course(s) to pending"
+                f"{f' ({skipped_n} skipped — no longer fully verified)' if skipped_n else ''}. "
+                f"Nothing was approved or published."
+            )
+            for message in messages:
+                if len(message.get("actions", [])) == 1 and message["actions"][0]["id"] == action_id:
+                    message["content"] = action["resultSummary"]
         elif action["kind"] == "recheck_held":
             ids = list(action.get("_ids") or [])
             home_url = uni.scrape_url or uni.website or ""

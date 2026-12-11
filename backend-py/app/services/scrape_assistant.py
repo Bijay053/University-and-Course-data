@@ -331,10 +331,18 @@ async def investigate(thread_id: str, turn_id: str):
             # controls, not an optional agent-engine capability. Dispatch them
             # before engine selection so every authorized staff member gets
             # the same preview/acknowledgement contract, including legacy users.
-            # Generic held-row diagnosis & verifier recheck: runs first so ANY
-            # phrasing about held / needs_confirmation / recheck / reverify from
-            # either the live slot or Scrape History reaches recheck_held directly.
-            if re.search(
+            # Generic held-row diagnosis, verifier recheck & staff-confirmation review:
+            # runs first so ANY phrasing about held / needs_confirmation / recheck /
+            # reverify / staff_confirmation_required from either the live slot or
+            # Scrape History reaches these actions directly.
+            _wants_staff_confirm = bool(re.search(
+                r"\b(?:staff[_ ]confirmation(?:[_ ]required)?|"
+                r"confirm\s+(?:selected|held|ready|courses?|rows?)|"
+                r"ready\s+(?:for|to)\s+confirm|awaiting\s+(?:staff\s+)?confirmation)\b",
+                requested["content"] or "",
+                re.I,
+            ))
+            _wants_held_recheck = bool(re.search(
                 r"\b(?:needs[_ ]confirmation|"
                 r"held\s+(?:rows?|courses?|records?|items?|programmes?|programs?)|"
                 r"(?:recheck|re-?verify|verify)\s+(?:all\s+|the\s+|these\s+)?(?:\w+\s+){0,2}(?:held|needs[_ ]confirmation|quarantined)|"
@@ -342,7 +350,8 @@ async def investigate(thread_id: str, turn_id: str):
                 r"hold\s+reasons?\b|recheck\s+held\b|re-?verify\s+held\b)",
                 requested["content"] or "",
                 re.I,
-            ):
+            ))
+            if _wants_staff_confirm or _wants_held_recheck:
                 from collections import Counter
                 ctx = await context(claimed_thread.job_id)
                 uni_id = ctx["university_id"]
@@ -369,43 +378,89 @@ async def investigate(thread_id: str, turn_id: str):
                     )
                     return
                 reason_counts: Counter[str] = Counter()
+                confirm_only_rows: list[ScrapedCourse] = []
                 for hr in held_rows:
                     em = hr.extraction_method if isinstance(hr.extraction_method, dict) else {}
                     ae = em.get("application_eligibility") or em.get("application_verification") or {}
                     codes = ae.get("reason_codes") if isinstance(ae, dict) else None
                     if not codes and isinstance(em.get("application_pending_reason_codes"), list):
                         codes = em.get("application_pending_reason_codes")
-                    for code in (codes or ["unverified"]):
-                        reason_counts[str(code)] += 1
+                    norm_codes = [str(c) for c in (codes or ["unverified"])]
+                    for code in norm_codes:
+                        reason_counts[code] += 1
+                    if norm_codes == ["staff_confirmation_required"]:
+                        confirm_only_rows.append(hr)
+
+                def _confirm_candidate(r: ScrapedCourse) -> dict:
+                    em = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+                    av = em.get("application_verification") if isinstance(em.get("application_verification"), dict) else {}
+                    ev_url = av.get("source_url") or r.course_website
+                    bands = [b for b in (r.ielts_listening, r.ielts_reading, r.ielts_writing, r.ielts_speaking) if b is not None]
+                    dur_s = f"{float(r.duration):g} {r.duration_term}" if (r.duration is not None and r.duration_term) else None
+                    return {
+                        "id": r.id,
+                        "name": r.course_name,
+                        "url": r.course_website,
+                        "fee": float(r.international_fee) if r.international_fee is not None else None,
+                        "currency": r.currency,
+                        "feeYear": r.fee_year,
+                        "ielts": float(r.ielts_overall) if r.ielts_overall is not None else None,
+                        "ieltsMin": float(min(bands)) if bands else None,
+                        "duration": dur_s,
+                        "location": r.course_location,
+                        "evidenceUrl": ev_url,
+                    }
+
                 before_map = dict(reason_counts.most_common())
                 breakdown_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in reason_counts.most_common(12))
                 ids = [hr.id for hr in held_rows]
-                action_obj = {
-                    "id": f"recheck_held_{uuid.uuid4().hex[:10]}",
-                    "kind": "recheck_held",
-                    "label": f"Recheck all {len(ids)} held course(s) with verifier",
-                    "courseCount": len(ids),
-                    "fields": [],
-                    "state": "proposed",
-                    "_ids": ids,
-                    "_beforeReasons": before_map,
-                    "_configVersion": ctx["config_version"],
-                }
+                actions_out: list[dict] = []
+                if confirm_only_rows:
+                    c_ids = [r.id for r in confirm_only_rows]
+                    actions_out.append({
+                        "id": f"confirm_held_{uuid.uuid4().hex[:10]}",
+                        "kind": "confirm_held",
+                        "label": f"Confirm selected ({len(c_ids)} awaiting staff confirmation)",
+                        "courseCount": len(c_ids),
+                        "fields": [],
+                        "state": "proposed",
+                        "requiresConfirmation": True,
+                        "confirmCandidates": [_confirm_candidate(r) for r in confirm_only_rows],
+                        "_ids": c_ids,
+                        "_configVersion": ctx["config_version"],
+                    })
+                if _wants_held_recheck or not confirm_only_rows:
+                    actions_out.append({
+                        "id": f"recheck_held_{uuid.uuid4().hex[:10]}",
+                        "kind": "recheck_held",
+                        "label": f"Recheck all {len(ids)} held course(s) with verifier",
+                        "courseCount": len(ids),
+                        "fields": [],
+                        "state": "proposed",
+                        "_ids": ids,
+                        "_beforeReasons": before_map,
+                        "_configVersion": ctx["config_version"],
+                    })
+                confirm_note = (
+                    f"\n\n**{len(confirm_only_rows)} course(s)** have all offering fields verified and are held **only** on `staff_confirmation_required`. "
+                    f"Review the list below and click **Confirm selected** to move chosen rows to `pending` (never auto-confirmed or published)."
+                    if confirm_only_rows else ""
+                )
                 reply = {
                     "role": "assistant",
                     "turnId": turn_id,
                     "createdAt": now().isoformat(),
                     "content": (
                         f"Found **{len(ids)} held (`needs_confirmation`) course(s)** for **{uni_name}**.\n\n"
-                        f"**Hold reason breakdown (before recheck):**\n{breakdown_lines}\n\n"
-                        f"Click below to run the live verifier across all {len(ids)} held rows, promote every course that verifies to `pending`, and report the before/after breakdown (no full scrape or YAML change)."
+                        f"**Hold reason breakdown:**\n{breakdown_lines}"
+                        f"{confirm_note}"
                     ),
-                    "actions": [action_obj],
+                    "actions": actions_out,
                     "sources": [],
                 }
                 await save_research_reply(
                     thread_id, turn_id, run_id, reply,
-                    detail=f"Inspected {len(ids)} held course(s) for {uni_name}.",
+                    detail=f"Inspected {len(ids)} held course(s) for {uni_name} ({len(confirm_only_rows)} awaiting staff confirmation).",
                 )
                 return
 

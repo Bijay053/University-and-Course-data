@@ -27,9 +27,23 @@ import { PromptSuggestionList, filterSuggestions, mentionAt, useSavedPrompts } f
 export { safeSourceUrl };
 
 export type AssistantSource = { url: string; title: string; excerpt: string; page?: number; quoteId?: string };
+export type ConfirmHeldCandidate = {
+  id: number;
+  name: string;
+  url: string;
+  fee: number | null;
+  currency: string | null;
+  feeYear: number | null;
+  ielts: number | null;
+  ieltsMin: number | null;
+  duration: string | null;
+  location: string | null;
+  evidenceUrl: string | null;
+};
 export type AssistantAction = {
   id: string;
-  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "recheck_held" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
+  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "recheck_held" | "confirm_held" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
+  confirmCandidates?: ConfirmHeldCandidate[];
   nameCleanup?: { beforeName: string; afterName: string; intakes: string[] }[];
   requiresConfirmation?: boolean;
   automaticPending?: boolean;
@@ -288,6 +302,17 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
   const setPrompt = (text: string) => setPromptState({ key: viewKeyRef.current, text });
   const [submitting, setSubmitting] = useState(false);
   const [submitErrorState, setSubmitErrorState] = useState<{ key: string | null; msg: string } | null>(null);
+  const [confirmSelection, setConfirmSelection] = useState<Record<string, number[]>>({});
+  const selectedConfirmIds = (a: AssistantAction) =>
+    confirmSelection[a.id] ?? (a.confirmCandidates ?? []).map(c => c.id);
+  const toggleConfirmId = (a: AssistantAction, id: number) => {
+    const cur = new Set(selectedConfirmIds(a));
+    if (cur.has(id)) cur.delete(id); else cur.add(id);
+    setConfirmSelection(prev => ({ ...prev, [a.id]: Array.from(cur) }));
+  };
+  const setAllConfirmIds = (a: AssistantAction, all: boolean) => {
+    setConfirmSelection(prev => ({ ...prev, [a.id]: all ? (a.confirmCandidates ?? []).map(c => c.id) : [] }));
+  };
   const submitError = submitErrorState && submitErrorState.key === viewKey ? submitErrorState.msg : null;
   const setSubmitError = (msg: string | null) => setSubmitErrorState(msg === null ? null : { key: viewKeyRef.current, msg });
   const [confirmingState, setConfirmingState] = useState<{ key: string | null; action: AssistantAction } | null>(null);
@@ -532,7 +557,13 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action.kind === "recover_catalogue" ? { confirm: true, courseUrls: recoverCandidates(action).slice(0, RECOVER_MAX).map(c => c.url) } : { confirm: true }),
+        body: JSON.stringify(
+          action.kind === "recover_catalogue"
+            ? { confirm: true, courseUrls: recoverCandidates(action).slice(0, RECOVER_MAX).map(c => c.url) }
+            : action.kind === "confirm_held"
+              ? { confirm: true, courseIds: selectedConfirmIds(action) }
+              : { confirm: true },
+        ),
         signal: ctrl.signal,
       });
       if (!res.ok) throw new Error(await errorFor(res));
@@ -636,10 +667,74 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
           {a.state === "proposed" && a.automaticPending && (
             <p className="mt-2 text-[12px] text-teal-800" role="status">Starting automatically. Results will appear here; nothing will be published.</p>
           )}
+          {a.kind === "confirm_held" && !!a.confirmCandidates?.length && a.state === "proposed" && (() => {
+            const chosen = new Set(selectedConfirmIds(a));
+            return (
+              <div className="mt-2 space-y-1.5" data-testid={`confirm-held-list-${a.id}`}>
+                <div className="flex items-center justify-between text-[11.5px] text-amber-950">
+                  <span className="font-medium">
+                    Verified courses awaiting staff confirmation ({chosen.size} / {a.confirmCandidates.length} selected)
+                  </span>
+                  <div className="flex gap-2">
+                    <button type="button" className="underline hover:text-teal-800" onClick={() => setAllConfirmIds(a, true)}>Select all</button>
+                    <button type="button" className="underline hover:text-teal-800" onClick={() => setAllConfirmIds(a, false)}>Clear</button>
+                  </div>
+                </div>
+                <div className="max-h-72 overflow-auto rounded-md border border-amber-200 bg-white">
+                  <table className="w-full text-left text-[11.5px]">
+                    <thead className="sticky top-0 border-b bg-amber-50/95 text-slate-700">
+                      <tr>
+                        <th className="w-6 px-2 py-1"></th>
+                        <th className="px-2 py-1">Course</th>
+                        <th className="px-2 py-1">Fee / Year</th>
+                        <th className="px-2 py-1">IELTS</th>
+                        <th className="px-2 py-1">Duration</th>
+                        <th className="px-2 py-1">Location</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {a.confirmCandidates.map(c => {
+                        const evHref = safeSourceUrl(c.evidenceUrl || c.url);
+                        const feeTxt = c.fee !== null ? `${c.currency ? `${c.currency} ` : ""}${c.fee.toLocaleString()}${c.feeYear ? ` (${c.feeYear})` : ""}` : "—";
+                        const ieltsTxt = c.ielts !== null ? `${c.ielts.toFixed(1)}${c.ieltsMin !== null ? ` (min ${c.ieltsMin.toFixed(1)})` : ""}` : "—";
+                        return (
+                          <tr key={c.id} className="border-b last:border-0 hover:bg-amber-50/40">
+                            <td className="px-2 py-1 align-top">
+                              <input
+                                type="checkbox"
+                                checked={chosen.has(c.id)}
+                                onChange={() => toggleConfirmId(a, c.id)}
+                                aria-label={`Select ${c.name}`}
+                              />
+                            </td>
+                            <td className="px-2 py-1 align-top">
+                              <div className="font-medium text-slate-900">{c.name}</div>
+                              {evHref && (
+                                <a href={evHref} target="_blank" rel="noopener noreferrer nofollow" className="text-[10.5px] text-teal-800 underline">
+                                  Evidence
+                                </a>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-2 py-1 align-top text-slate-700">{feeTxt}</td>
+                            <td className="whitespace-nowrap px-2 py-1 align-top text-slate-700">{ieltsTxt}</td>
+                            <td className="whitespace-nowrap px-2 py-1 align-top text-slate-700">{c.duration || "—"}</td>
+                            <td className="px-2 py-1 align-top text-slate-700">{c.location || "—"}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
           {a.state === "proposed" && !a.automaticPending && (
-            <Button size="sm" variant="outline" className="mt-2 h-8 border-amber-300 text-[12px]" disabled={disabled || actionBusy || (isImport(a) && importsBlocked)}
+            <Button size="sm" variant="outline" className="mt-2 h-8 border-amber-300 text-[12px]"
+              disabled={disabled || actionBusy || (isImport(a) && importsBlocked) || (a.kind === "confirm_held" && selectedConfirmIds(a).length === 0)}
               onClick={() => actionNeedsConfirmation(a) ? openConfirm(a) : void runAction(a)} data-testid={`button-run-action-${a.id}`}>
-              {isImport(a) && importsBlocked ? "Imports paused or status unavailable" : a.kind === "undo_staff_location" ? "Undo locations" : "Run now"}
+              {isImport(a) && importsBlocked ? "Imports paused or status unavailable"
+                : a.kind === "confirm_held" ? `Confirm selected (${selectedConfirmIds(a).length})`
+                : a.kind === "undo_staff_location" ? "Undo locations" : "Run now"}
             </Button>
           )}
         </div>
@@ -1027,6 +1122,8 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                     ? "This runs the existing configured full catalogue discovery for this university, bypassing cached pages, as a review-only run. It does not delete existing review rows. It may take considerably longer than the quick check. It cannot guarantee that every course on the website is discoverable, and it does not approve, delete or publish anything."
                     : confirming?.kind === "recheck_held"
                     ? "This runs the live verifier across all held (needs_confirmation) courses for this university, promotes every course that passes verification to pending, and reports the before/after hold-reason breakdown. Nothing is approved or published."
+                    : confirming?.kind === "confirm_held"
+                    ? `This confirms the ${confirming ? selectedConfirmIds(confirming).length : 0} selected verified course(s) awaiting staff confirmation and moves them to pending review. Nothing is approved or published.`
                     : confirming?.kind === "review_courses"
                     ? "This fetches the requested official course URLs into a fresh pending review. It does not rename the course in the current review or duplicate a published course."
                     : confirming?.kind === "document_update"
