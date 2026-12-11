@@ -331,6 +331,83 @@ async def investigate(thread_id: str, turn_id: str):
             # controls, not an optional agent-engine capability. Dispatch them
             # before engine selection so every authorized staff member gets
             # the same preview/acknowledgement contract, including legacy users.
+            # Generic held-row diagnosis & verifier recheck: runs first so ANY
+            # phrasing about held / needs_confirmation / recheck / reverify from
+            # either the live slot or Scrape History reaches recheck_held directly.
+            if re.search(
+                r"\b(?:needs[_ ]confirmation|"
+                r"held\s+(?:rows?|courses?|records?|items?|programmes?|programs?)|"
+                r"(?:recheck|re-?verify|verify)\s+(?:all\s+|the\s+|these\s+)?(?:\w+\s+){0,2}(?:held|needs[_ ]confirmation|quarantined)|"
+                r"why\s+are\s+(?:these|the|all|so\s+many|[^\n?]{0,40})?\s*(?:courses?|rows?|records?)\s+held|"
+                r"hold\s+reasons?\b|recheck\s+held\b|re-?verify\s+held\b)",
+                requested["content"] or "",
+                re.I,
+            ):
+                from collections import Counter
+                ctx = await context(claimed_thread.job_id)
+                uni_id = ctx["university_id"]
+                uni_name = ctx["name"]
+                async with AsyncSessionLocal() as db:
+                    held_rows = (await db.execute(
+                        select(ScrapedCourse).where(
+                            ScrapedCourse.university_id == uni_id,
+                            ScrapedCourse.status.in_(("needs_confirmation", "held")),
+                        ).order_by(ScrapedCourse.id)
+                    )).scalars().all()
+                if not held_rows:
+                    reply = {
+                        "role": "assistant",
+                        "turnId": turn_id,
+                        "createdAt": now().isoformat(),
+                        "content": f"There are currently **0 held (`needs_confirmation`) courses** for **{uni_name}**.",
+                        "actions": [],
+                        "sources": [],
+                    }
+                    await save_research_reply(
+                        thread_id, turn_id, run_id, reply,
+                        detail=f"Checked held courses for {uni_name}: 0 held.",
+                    )
+                    return
+                reason_counts: Counter[str] = Counter()
+                for hr in held_rows:
+                    em = hr.extraction_method if isinstance(hr.extraction_method, dict) else {}
+                    ae = em.get("application_eligibility") or em.get("application_verification") or {}
+                    codes = ae.get("reason_codes") if isinstance(ae, dict) else None
+                    if not codes and isinstance(em.get("application_pending_reason_codes"), list):
+                        codes = em.get("application_pending_reason_codes")
+                    for code in (codes or ["unverified"]):
+                        reason_counts[str(code)] += 1
+                before_map = dict(reason_counts.most_common())
+                breakdown_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in reason_counts.most_common(12))
+                ids = [hr.id for hr in held_rows]
+                action_obj = {
+                    "id": f"recheck_held_{uuid.uuid4().hex[:10]}",
+                    "kind": "recheck_held",
+                    "label": f"Recheck all {len(ids)} held course(s) with verifier",
+                    "courseCount": len(ids),
+                    "fields": [],
+                    "state": "proposed",
+                    "_ids": ids,
+                    "_beforeReasons": before_map,
+                }
+                reply = {
+                    "role": "assistant",
+                    "turnId": turn_id,
+                    "createdAt": now().isoformat(),
+                    "content": (
+                        f"Found **{len(ids)} held (`needs_confirmation`) course(s)** for **{uni_name}**.\n\n"
+                        f"**Hold reason breakdown (before recheck):**\n{breakdown_lines}\n\n"
+                        f"Click below to run the live verifier across all {len(ids)} held rows, promote every course that verifies to `pending`, and report the before/after breakdown (no full scrape or YAML change)."
+                    ),
+                    "actions": [action_obj],
+                    "sources": [],
+                }
+                await save_research_reply(
+                    thread_id, turn_id, run_id, reply,
+                    detail=f"Inspected {len(ids)} held course(s) for {uni_name}.",
+                )
+                return
+
             from app.services.live_scrape_diagnostics import handle as live_diagnostics
             from app.services import scrape_assistant as service
             from app.services.assistant_pending_removal import requested as pending_removal_requested, handle as remove_pending
@@ -368,52 +445,6 @@ async def investigate(thread_id: str, turn_id: str):
                 await assistant_eligibility.run(
                     service, thread_id, turn_id, run_id, ctx, requested["content"])
                 return
-            # Generic held-row diagnosis & verifier recheck: let Scrape Assistant
-            # inspect hold reason_codes and trigger a verifier recheck on held
-            # rows directly instead of routing everything to config_yaml repair.
-            if re.search(
-                r"\b(?:recheck|re-?verify|verify|diagnose|why\s+are\s+.*held|held\s+rows?|held\s+courses?|needs[_ ]confirmation)\b",
-                requested["content"] or "",
-                re.I,
-            ):
-                from collections import Counter
-                ctx = await context(claimed_thread.job_id)
-                async with AsyncSessionLocal() as db:
-                    held_rows = (await db.execute(
-                        select(ScrapedCourse).where(
-                            ScrapedCourse.university_id == ctx["university"]["id"],
-                            ScrapedCourse.status.in_(("needs_confirmation", "held")),
-                        ).order_by(ScrapedCourse.id).limit(500)
-                    )).scalars().all()
-                if held_rows:
-                    reason_counts: Counter[str] = Counter()
-                    for hr in held_rows:
-                        em = hr.extraction_method if isinstance(hr.extraction_method, dict) else {}
-                        ae = em.get("application_eligibility") or em.get("application_verification") or {}
-                        codes = ae.get("reason_codes") if isinstance(ae, dict) else None
-                        for code in (codes or ["unverified"]):
-                            reason_counts[str(code)] += 1
-                    top_reasons = ", ".join(f"{k}: {v}" for k, v in reason_counts.most_common(8))
-                    ids = [hr.id for hr in held_rows]
-                    action_obj = {
-                        "id": f"recheck_held_{uuid.uuid4().hex[:10]}",
-                        "kind": "recheck_held",
-                        "label": f"Recheck {len(ids)} held course(s) with verifier",
-                        "summary": f"Run live verifier recheck on {len(ids)} held course(s) for {ctx['university']['name']} and promote verified rows to pending.",
-                        "state": "proposed",
-                        "_ids": ids,
-                    }
-                    reply = (
-                        f"Found **{len(ids)} held (`needs_confirmation`) course(s)** for **{ctx['university']['name']}**.\n\n"
-                        f"**Hold reasons:** {top_reasons}.\n\n"
-                        f"Click below to run a verifier recheck on these held rows (promoting any that now pass verification to `pending` without starting a full scrape or editing YAML)."
-                    )
-                    await finish_turn(
-                        thread_id, turn_id, run_id,
-                        content=reply, actions=[action_obj],
-                    )
-                    return
-
             from app.services.assistant_online_exclusion import intent as online_exclusion_intent
             from app.services.assistant_delivery_review import linked_delivery_question, handle_linked_delivery_question
             if linked_delivery_question(requested["content"]):

@@ -1,6 +1,7 @@
 """Authenticated assistant endpoints. Only explicit confirmed, fenced actions mutate data."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from datetime import timedelta
 import uuid
@@ -851,6 +852,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
     # in-place edits must not mutate the ORM's already-flushed baseline.
     thread.messages, thread.updated_at = deepcopy(messages), service.now()
     await db.flush()
+    _recheck_bg_args = None
     try:
         if action["kind"] == "fix_fields" and "_savedIntakeTargets" in action:
             from app.services.assistant_saved_intake_apply import apply_saved_intakes
@@ -944,33 +946,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             ), db)
             action["jobId"] = result.job_id
         elif action["kind"] == "recheck_held":
-            from app.services.scraper.application_persistence import verify_row
-            ids = list(action.get("_ids") or [])[:150]
+            ids = list(action.get("_ids") or [])
             home_url = uni.scrape_url or uni.website or ""
             actor_label = str(actor.get("email") or actor.get("id") or "assistant")
-            promoted = 0
-            still_held = 0
-            errors = 0
-            for rid in ids:
-                try:
-                    row_obj = await db.get(ScrapedCourse, rid)
-                    if not row_obj or row_obj.university_id != job.university_id:
-                        continue
-                    res = await verify_row(db, row_obj, home_url, actor=actor_label)
-                    if getattr(row_obj, "status", None) == "pending" or (isinstance(res, dict) and res.get("bucket") == "staged"):
-                        promoted += 1
-                    else:
-                        still_held += 1
-                except Exception:
-                    errors += 1
-            action["state"] = "completed"
-            action["resultSummary"] = (
-                f"Rechecked {len(ids)} held course(s): {promoted} promoted to pending, "
-                f"{still_held} still held{f', {errors} error(s)' if errors else ''}. Nothing was published."
-            )
-            for message in messages:
-                if len(message.get("actions", [])) == 1 and message["actions"][0]["id"] == action_id:
-                    message["content"] = action["resultSummary"]
+            before_reasons = dict(action.get("_beforeReasons") or {})
+            action["state"] = "running"
+            action["resultSummary"] = f"Rechecking 0 / {len(ids)} held course(s)..."
+            _recheck_bg_args = (thread.id, action_id, job.university_id, home_url, actor_label, ids, before_reasons)
         elif action["kind"] == "repair_catalogue":
             from app.routers.scrape import start_ai_repair
             evidence_urls = action.get("_evidenceUrls") or []
@@ -985,6 +967,10 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             action["state"] = "running"
         thread.messages = deepcopy(messages)
         await db.commit()
+        if _recheck_bg_args is not None:
+            _t = asyncio.create_task(_run_recheck_held_task(*_recheck_bg_args))
+            _RECHECK_HELD_TASKS.add(_t)
+            _t.add_done_callback(_RECHECK_HELD_TASKS.discard)
     except Exception as exc:
         dispatch_error = (str(exc.detail) if isinstance(exc, HTTPException) and exc.status_code in {400, 403, 404, 409, 422}
                           else "This correction could not be confirmed. Check existing job progress before retrying.")
@@ -998,6 +984,116 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         thread.messages = latest
         await db.commit()
     return await response(thread, db)
+
+
+_RECHECK_HELD_TASKS: set[asyncio.Task] = set()
+
+
+async def _run_recheck_held_task(
+    thread_id: str,
+    action_id: str,
+    university_id: int,
+    home_url: str,
+    actor_label: str,
+    ids: list[int],
+    before_reasons: dict[str, int],
+) -> None:
+    """Run live verifier recheck across all held rows with bounded concurrency."""
+    from collections import Counter
+    from app.database import AsyncSessionLocal
+    from app.services.scraper.application_persistence import verify_row
+
+    sem = asyncio.Semaphore(10)
+    checked = 0
+    promoted = 0
+    still_held = 0
+    errors = 0
+    after_reasons: Counter[str] = Counter()
+
+    async def _update_thread(*, state: str, summary: str, final_content: str | None = None) -> None:
+        async with AsyncSessionLocal() as tdb:
+            th = (await tdb.execute(
+                select(ScrapeAssistantThread).where(ScrapeAssistantThread.id == thread_id).with_for_update()
+            )).scalar_one_or_none()
+            if th is None:
+                return
+            msgs = deepcopy(th.messages or [])
+            for msg in msgs:
+                for act in msg.get("actions", []):
+                    if act.get("id") == action_id:
+                        act["state"] = state
+                        act["resultSummary"] = summary
+                        if state == "running":
+                            act["progress"] = {"current": checked, "total": len(ids)}
+                        else:
+                            act.pop("progress", None)
+                        if final_content is not None and len(msg.get("actions", [])) == 1:
+                            msg["content"] = final_content
+            th.messages = msgs
+            th.updated_at = service.now()
+            await tdb.commit()
+
+    async def _check_one(rid: int) -> None:
+        nonlocal checked, promoted, still_held, errors
+        async with sem:
+            try:
+                async with AsyncSessionLocal() as rdb:
+                    row_obj = await rdb.get(ScrapedCourse, rid)
+                    if not row_obj or row_obj.university_id != university_id:
+                        checked += 1
+                        return
+                    res = await verify_row(rdb, row_obj, home_url, actor=actor_label)
+                    await rdb.commit()
+                    if getattr(row_obj, "status", None) == "pending" or (isinstance(res, dict) and res.get("bucket") == "staged"):
+                        promoted += 1
+                    else:
+                        still_held += 1
+                        codes = (res.get("reason_codes") if isinstance(res, dict) else None) or []
+                        if not codes:
+                            em = row_obj.extraction_method if isinstance(row_obj.extraction_method, dict) else {}
+                            ae = em.get("application_eligibility") or em.get("application_verification") or {}
+                            codes = (ae.get("reason_codes") if isinstance(ae, dict) else None) or ["unverified"]
+                        for c in codes:
+                            after_reasons[str(c)] += 1
+            except Exception:
+                errors += 1
+                still_held += 1
+                after_reasons["recheck_error"] += 1
+            finally:
+                checked += 1
+                if checked % 25 == 0 and checked < len(ids):
+                    try:
+                        await _update_thread(
+                            state="running",
+                            summary=f"Rechecking held courses: {checked} / {len(ids)} checked ({promoted} promoted to pending so far)...",
+                        )
+                    except Exception:
+                        pass
+
+    try:
+        await asyncio.gather(*(_check_one(rid) for rid in ids))
+        before_str = ", ".join(f"{k}: {v}" for k, v in list(before_reasons.items())[:10]) or "none"
+        after_str = ", ".join(f"{k}: {v}" for k, v in after_reasons.most_common(10)) or "none"
+        before_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in list(before_reasons.items())[:12]) or "- none"
+        after_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in after_reasons.most_common(12)) or "- none"
+        summary = (
+            f"Rechecked {len(ids)} held course(s): {promoted} promoted to pending, "
+            f"{still_held} still held{f', {errors} error(s)' if errors else ''}. "
+            f"Before: {before_str}. After: {after_str}. Nothing was published."
+        )
+        content = (
+            f"**Verifier recheck complete ({len(ids)} held course(s)):**\n"
+            f"- **Before:** {len(ids)} held\n"
+            f"- **Promoted to `pending`:** {promoted}\n"
+            f"- **Still held (`needs_confirmation`):** {still_held}"
+            f"{f' ({errors} error(s))' if errors else ''}\n\n"
+            f"**Hold reasons before:**\n{before_lines}\n\n"
+            f"**Hold reasons after:**\n{after_lines}\n\n"
+            f"Nothing was approved or published."
+        )
+        await _update_thread(state="completed", summary=summary, final_content=content)
+    except Exception as exc:
+        await _update_thread(state="error", summary=f"Verifier recheck failed: {str(exc)[:200]}")
 
 
 # ── Assistant-drafted scraper code repairs ──────────────────────────────────

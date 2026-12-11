@@ -29,7 +29,7 @@ export { safeSourceUrl };
 export type AssistantSource = { url: string; title: string; excerpt: string; page?: number; quoteId?: string };
 export type AssistantAction = {
   id: string;
-  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
+  kind: "runtime_tuning" | "fix_fields" | "repair_catalogue" | "review_courses" | "recover_catalogue" | "scan_catalogue" | "recheck_held" | "exclude_domestic" | "exclude_online" | "exclude_non_course" | "remove_pending" | "undo_exclusion" | "approve_course" | "staff_location" | "undo_staff_location" | "staff_edit" | "retry_failed" | "document_update" | "merge_intakes" | "undo_intake_merge" | "cleanup_names" | "undo_name_cleanup" | "cleanup_import_duplicates" | "undo_import_cleanup";
   nameCleanup?: { beforeName: string; afterName: string; intakes: string[] }[];
   requiresConfirmation?: boolean;
   automaticPending?: boolean;
@@ -1025,6 +1025,8 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                     ? "This checks the selected not-recorded catalogue links and scrapes any that pass the usual eligibility checks into review data. Some may turn out not to be eligible courses."
                     : confirming?.kind === "scan_catalogue"
                     ? "This runs the existing configured full catalogue discovery for this university, bypassing cached pages, as a review-only run. It does not delete existing review rows. It may take considerably longer than the quick check. It cannot guarantee that every course on the website is discoverable, and it does not approve, delete or publish anything."
+                    : confirming?.kind === "recheck_held"
+                    ? "This runs the live verifier across all held (needs_confirmation) courses for this university, promotes every course that passes verification to pending, and reports the before/after hold-reason breakdown. Nothing is approved or published."
                     : confirming?.kind === "review_courses"
                     ? "This fetches the requested official course URLs into a fresh pending review. It does not rename the course in the current review or duplicate a published course."
                     : confirming?.kind === "document_update"
