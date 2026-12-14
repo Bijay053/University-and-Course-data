@@ -1279,62 +1279,97 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   });
   const [slotServerJobs, setSlotServerJobs] = useState<Record<number, { jobId: string; startedAt?: string | null }>>({});
 
-  // Cross-browser / cross-tab hydration: attach any server-side active scrapes
-  // returned by /api/scrape/active to free multi-slot cards so running scrapes
-  // are visible in any browser without requiring local sessionStorage.
+  // Cross-browser / cross-device hydration: attach any server-side active scrapes
+  // returned by /api/scrape/active to free multi-slot cards on mount, on tab
+  // focus/visibility, and every 8 seconds so scrapes started on another browser
+  // or device appear automatically without requiring a manual page reload.
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/scrape/active", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { activeJobs?: Array<{ id?: string; runtimeJobId?: string; status?: string; startedAt?: string | null }> } | null) => {
-        if (cancelled || !data?.activeJobs?.length) return;
-        const serverActive = data.activeJobs
-          .map((j) => ({ jobId: j.runtimeJobId ?? j.id ?? "", startedAt: j.startedAt ?? null }))
-          .filter((j) => Boolean(j.jobId));
-        if (!serverActive.length) return;
+    let inFlight = false;
 
-        const existingByJob = new Map<string, number>();
-        const usedSlots = new Set<number>();
-        for (let i = 0; i < 8; i++) {
-          const jid = sessionStorage.getItem(`scrape_slot_${i}_jobId`);
-          if (jid) {
-            existingByJob.set(jid, i);
-            usedSlots.add(i);
-          }
-        }
+    const syncActiveSlots = () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      inFlight = true;
+      fetch("/api/scrape/active", { cache: "no-store", credentials: "include" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { activeJobs?: Array<{ id?: string; jobId?: string; runtimeJobId?: string; status?: string; startedAt?: string | null }> } | null) => {
+          if (cancelled || !data?.activeJobs?.length) return;
+          const serverActive = data.activeJobs
+            .map((j) => ({ jobId: j.runtimeJobId ?? j.jobId ?? j.id ?? "", startedAt: j.startedAt ?? null }))
+            .filter((j) => Boolean(j.jobId));
+          if (!serverActive.length) return;
 
-        const assigned: Record<number, { jobId: string; startedAt?: string | null }> = {};
-        const neededSlots = new Set<number>();
-        for (const item of serverActive) {
-          const existingSlot = existingByJob.get(item.jobId);
-          if (existingSlot !== undefined) {
-            assigned[existingSlot] = item;
-            neededSlots.add(existingSlot);
-            continue;
+          const existingByJob = new Map<string, number>();
+          const usedSlots = new Set<number>();
+          for (let i = 0; i < 8; i++) {
+            const jid = sessionStorage.getItem(`scrape_slot_${i}_jobId`);
+            if (jid) {
+              existingByJob.set(jid, i);
+              usedSlots.add(i);
+            }
           }
-          const freeSlot = Array.from({ length: 8 }, (_, i) => i).find((i) => !usedSlots.has(i));
-          if (freeSlot === undefined) break;
-          usedSlots.add(freeSlot);
-          sessionStorage.setItem(`scrape_slot_${freeSlot}_jobId`, item.jobId);
-          if (item.startedAt) {
-            const ms = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(item.startedAt) ? item.startedAt : `${item.startedAt}Z`);
-            if (Number.isFinite(ms)) sessionStorage.setItem(`scrape_slot_${freeSlot}_startTime`, String(ms));
-          }
-          assigned[freeSlot] = item;
-          neededSlots.add(freeSlot);
-        }
 
-        if (Object.keys(assigned).length > 0) {
-          setSlotServerJobs((prev) => ({ ...prev, ...assigned }));
-          setSlotIds((prev) => {
-            const merged = new Set<number>(prev);
-            for (const id of neededSlots) merged.add(id);
-            return [...merged].sort((a, b) => a - b);
-          });
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
+          const assigned: Record<number, { jobId: string; startedAt?: string | null }> = {};
+          const neededSlots = new Set<number>();
+          for (const item of serverActive) {
+            const existingSlot = existingByJob.get(item.jobId);
+            if (existingSlot !== undefined) {
+              assigned[existingSlot] = item;
+              neededSlots.add(existingSlot);
+              continue;
+            }
+            const freeSlot = Array.from({ length: 8 }, (_, i) => i).find((i) => !usedSlots.has(i));
+            if (freeSlot === undefined) break;
+            usedSlots.add(freeSlot);
+            sessionStorage.setItem(`scrape_slot_${freeSlot}_jobId`, item.jobId);
+            if (item.startedAt) {
+              const ms = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(item.startedAt) ? item.startedAt : `${item.startedAt}Z`);
+              if (Number.isFinite(ms)) sessionStorage.setItem(`scrape_slot_${freeSlot}_startTime`, String(ms));
+            }
+            assigned[freeSlot] = item;
+            neededSlots.add(freeSlot);
+          }
+
+          if (Object.keys(assigned).length > 0) {
+            setSlotServerJobs((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const [k, v] of Object.entries(assigned)) {
+                const num = Number(k);
+                if (prev[num]?.jobId !== v.jobId || prev[num]?.startedAt !== v.startedAt) {
+                  next[num] = v;
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+            setSlotIds((prev) => {
+              const merged = new Set<number>(prev);
+              for (const id of neededSlots) merged.add(id);
+              if (merged.size === prev.length) return prev;
+              return [...merged].sort((a, b) => a - b);
+            });
+          }
+        })
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    };
+
+    syncActiveSlots();
+    const timer = window.setInterval(syncActiveSlots, 8000);
+    const onFocus = () => syncActiveSlots();
+    const onVis = () => {
+      if (document.visibilityState === "visible") syncActiveSlots();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   const addSlot = useCallback(() => {

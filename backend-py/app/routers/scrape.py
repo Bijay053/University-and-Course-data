@@ -1259,7 +1259,7 @@ async def list_active(db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
     row alone and re-include it in the response.
     """
     from datetime import datetime as _dt, timezone as _tz, timedelta as _td
-    from sqlalchemy import update as _update, or_ as _or
+    from sqlalchemy import update as _update, or_ as _or, and_ as _and
     now = _dt.now(_tz.utc)
     stale_running = now - _td(minutes=5)
     stale_queued = now - _td(minutes=10)
@@ -1268,14 +1268,15 @@ async def list_active(db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
         select(ScrapeRuntimeJob)
         .where(
             ScrapeRuntimeJob.status.in_(
-                ["queued", "running", "awaiting_approval"]
+                ["queued", "starting", "running", "recovering", "awaiting_approval"]
             )
         )
         .order_by(
             case(
                 (ScrapeRuntimeJob.status == "running", 0),
-                (ScrapeRuntimeJob.status == "awaiting_approval", 1),
-                else_=2,
+                (ScrapeRuntimeJob.status.in_(["starting", "recovering"]), 1),
+                (ScrapeRuntimeJob.status == "awaiting_approval", 2),
+                else_=3,
             ),
             desc(ScrapeRuntimeJob.started_at),
         )
@@ -1301,7 +1302,10 @@ async def list_active(db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
                     ScrapeRuntimeJob.runtime_job_id == r.runtime_job_id,
                     ScrapeRuntimeJob.status == r.status,
                     _or(
-                        ScrapeRuntimeJob.heartbeat_at.is_(None),
+                        _and(
+                            ScrapeRuntimeJob.heartbeat_at.is_(None),
+                            ScrapeRuntimeJob.started_at < stale_running,
+                        ),
                         ScrapeRuntimeJob.heartbeat_at < stale_running,
                     ),
                 )
