@@ -2,30 +2,11 @@
 import asyncio
 import json
 import logging
-import re
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
 from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
-
-_BOT_WALL_RE = re.compile(
-    r"(?:\b(?:403|429|503)\b|forbidden|too\s+many\s+requests|rate\s*limit|"
-    r"cloudflare|bot\s*(?:wall|protection|challenge)|challenge\s*(?:page|shell)|"
-    r"access\s+denied|just\s+a\s+moment|attention\s+required)",
-    re.I,
-)
-
-
-def _is_bot_wall_or_rate_limit_error(exc: BaseException) -> bool:
-    """Return True when a live re-check was blocked by 403/429/503 or a bot wall."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        resp = getattr(exc, "response", None)
-        status = getattr(resp, "status_code", None) if resp is not None else None
-    if status in (403, 429, 503):
-        return True
-    return bool(_BOT_WALL_RE.search(f"{type(exc).__name__}: {exc}"))
 
 
 def _load_live_uni_config(uni, home: str = ""):
@@ -50,7 +31,82 @@ def _load_live_uni_config(uni, home: str = ""):
         return None
 
 
-async def check_candidate(db, university_id, name, payload, source_url, *, evidence=None, fetched_html: str | None = None):
+_CENTRAL_SOURCES_CACHE: dict[int, tuple[float, list[dict]]] = {}
+_CENTRAL_SOURCES_TTL_S = 900.0
+
+
+async def _resolve_central_sources(uni, uni_cfg, supplied: list[dict] | None = None) -> list[dict]:
+    """Return official central English/fees/dates HTML sources (cached per university)."""
+    out: list[dict] = [s for s in (supplied or []) if isinstance(s, dict) and s.get("url") and s.get("html")]
+    if out or uni is None:
+        return out
+    import time
+    uid = getattr(uni, "id", None)
+    now_t = time.monotonic()
+    if uid is not None and uid in _CENTRAL_SOURCES_CACHE:
+        ts, cached = _CENTRAL_SOURCES_CACHE[uid]
+        if now_t - ts < _CENTRAL_SOURCES_TTL_S:
+            return list(cached)
+
+    # Collect configured central URLs from uni.scrape_config + uni_cfg
+    urls: list[tuple[str, str]] = []
+    seen_u: set[str] = set()
+
+    def _add(kind: str, u: object):
+        s = str(u or "").strip()
+        if s.startswith(("http://", "https://")) and s not in seen_u:
+            seen_u.add(s)
+            urls.append((kind, s))
+
+    sc = getattr(uni, "scrape_config", None) or {}
+    if isinstance(sc, dict):
+        up = sc.get("uniPages") or sc.get("uni_pages") or {}
+        if isinstance(up, dict):
+            _add("english", up.get("requirementsPage") or up.get("entryPage"))
+            _add("fees", up.get("feePage") or up.get("feesPage"))
+        rec = sc.get("recipe") or {}
+        if isinstance(rec, dict):
+            ar = rec.get("audience_recipe") or {}
+            if isinstance(ar, dict):
+                _add("english", (ar.get("english") or {}).get("central_page"))
+                _add("fees", (ar.get("fees") or {}).get("central_page"))
+    if uni_cfg is not None:
+        ext = getattr(uni_cfg, "extraction", None)
+        eng = getattr(ext, "english", None) if ext else None
+        fees = getattr(ext, "fees", None) if ext else None
+        if eng:
+            _add("english", getattr(eng, "central_page", None))
+            _add("english", getattr(eng, "ug_central_page", None))
+            _add("english", getattr(eng, "pg_central_page", None))
+        if fees:
+            _add("fees", getattr(fees, "central_page", None))
+
+    if urls:
+        from .http_fetcher import fetch_html
+        for kind, u in urls[:4]:
+            try:
+                html = await asyncio.wait_for(fetch_html(u), timeout=15)
+                if html and len(html) >= 200:
+                    out.append({"kind": kind, "url": u, "html": html})
+            except Exception:
+                continue
+
+    if uid is not None:
+        _CENTRAL_SOURCES_CACHE[uid] = (now_t, list(out))
+    return out
+
+
+async def check_candidate(
+    db,
+    university_id,
+    name,
+    payload,
+    source_url,
+    *,
+    evidence=None,
+    fetched_html: str | None = None,
+    central_sources: list[dict] | None = None,
+):
     from app.models import University
     from .application_source import verify_current_source, verify_html
     methods = {k: v for k, v in (payload.get("extraction_method") or {}).items()
@@ -63,13 +119,14 @@ async def check_candidate(db, university_id, name, payload, source_url, *, evide
     })
     uni = await db.get(University, university_id)
     uni_cfg = _load_live_uni_config(uni)
+    resolved_central = await _resolve_central_sources(uni, uni_cfg, central_sources)
     decl_out: dict = {}
     try:
         if not uni or not source_url:
             raise ValueError("Current official source missing")
         if fetched_html and len(fetched_html.strip()) >= 200:
             # Verify the exact same latest-term HTML page that extraction just
-            # fetched (no redundant live HTTP re-fetch or term-URL drift).
+            # fetched (no redundant live HTTP re-fetch or bot-wall 403/429 drift).
             verify_payload = {
                 **values_of(candidate),
                 "extraction_method": candidate.extraction_method,
@@ -93,6 +150,7 @@ async def check_candidate(db, university_id, name, payload, source_url, *, evide
                 verify_payload,
                 university_id=university_id,
                 candidate_evidence=merged_ev,
+                central_sources=resolved_central or None,
                 staff_verified_fee=(methods.get("international_fee") == "staff_verified"),
             )
         else:
@@ -101,6 +159,7 @@ async def check_candidate(db, university_id, name, payload, source_url, *, evide
                     candidate,
                     uni.scrape_url,
                     candidate_evidence=evidence,
+                    central_sources=resolved_central or None,
                     uni_config=uni_cfg,
                     declarative_out=decl_out,
                 ),
@@ -248,6 +307,7 @@ async def verify_row(db, row, home, *, actor):
     methods = dict(row.extraction_method or {})
     uni = await db.get(University, row.university_id) if getattr(row, "university_id", None) else None
     uni_cfg = _load_live_uni_config(uni, home=home)
+    resolved_central = await _resolve_central_sources(uni, uni_cfg)
     stored_candidate_ev = list(methods.get("application_candidate_evidence") or [])
     decl_out: dict = {}
     seen_ev: set[tuple[str, str, str]] = set()
@@ -257,6 +317,7 @@ async def verify_row(db, row, home, *, actor):
                 row,
                 home,
                 candidate_evidence=stored_candidate_ev,
+                central_sources=resolved_central or None,
                 uni_config=uni_cfg,
                 declarative_out=decl_out,
             ),
@@ -322,22 +383,6 @@ async def verify_row(db, row, home, *, actor):
                 seen=seen_ev,
             )
     except Exception as exc:
-        if _is_bot_wall_or_rate_limit_error(exc) and isinstance(methods.get("application_verification"), dict):
-            logging.getLogger(__name__).warning(
-                "Application row re-check hit bot wall/rate limit (%s) — treating as non-fatal and preserving existing proof",
-                type(exc).__name__,
-            )
-            methods["application_recheck_deferred"] = {
-                "type": type(exc).__name__,
-                "reason": str(exc)[:600],
-                "non_fatal": True,
-            }
-            row.extraction_method = methods
-            decision = {**apply_policy(row), "recheck_deferred": True}
-            db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
-                action="application_eligibility_recheck_deferred", old_value=old_status, new_value=row.status,
-                reason=json.dumps(decision, default=str), actor=actor))
-            return decision
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
         methods["application_source_failure"] = {"type": type(exc).__name__, "reason": str(exc)[:600]}

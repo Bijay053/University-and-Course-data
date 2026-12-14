@@ -428,6 +428,7 @@ async def stage_course(
     preserve_existing: bool = False,
     reuse_pending: bool = False,
     fetched_html: str | None = None,
+    central_sources: list[dict] | None = None,
 ) -> StageResult:
     validate_payload_keys("stage_course payload", payload.keys())
     name = (course_name or "").strip()
@@ -440,8 +441,17 @@ async def stage_course(
     from app.services.scraper.application_persistence import check_candidate, persist_quarantine
     from app.services.scraper.application_policy import HOLD, EXCLUDED
     candidate, application_decision = await check_candidate(
-        db, university_id, name, payload, source_url, evidence=evidence, fetched_html=fetched_html,
+        db,
+        university_id,
+        name,
+        payload,
+        source_url,
+        evidence=evidence,
+        fetched_html=fetched_html,
+        central_sources=central_sources,
     )
+    if application_decision["bucket"] == "staged" and payload.get("international_fee") is None:
+        payload = {**payload, "fee_term": "TBC by university"}
     existing_hold = (await db.execute(select(ScrapedCourse.id).where(
         ScrapedCourse.university_id == university_id,
         ScrapedCourse.canonical_course_url == canonical_course_url_key(source_url),

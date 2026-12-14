@@ -11,8 +11,10 @@ from bs4 import BeautifulSoup
 from .application_central import (
     extract_table_fee_evidence,
     has_international_fee_table,
+    infer_course_level_and_awards,
     verify_central_english,
     verify_central_fee,
+    verify_central_intakes,
 )
 from .application_policy import VERSION, archived_url, dated_source, offering_metadata, sign_proof, values_of
 from .url_identity import canonical_course_url_key
@@ -22,7 +24,11 @@ LABELS = {
     "study_load": {"study load", "study pattern", "attendance", "mode of attendance"},
     "study_mode": {"delivery", "delivery mode", "study mode", "mode of study"},
     "course_location": {"campus", "campuses", "location", "locations"},
-    "intake_months": {"intakes", "intake", "start dates", "starts", "start date"},
+    "intake_months": {
+        "intakes", "intake", "start dates", "starts", "start date",
+        "entry dates", "entry date", "entry points", "entry", "commencement",
+        "start month", "start months", "starting", "when you'll start",
+    },
     "international_fee": {"international tuition fee", "international tuition fees", "international fee"},
     "duration": {"duration", "course length"},
     "ielts_overall": {"ielts", "english requirement", "english requirements"},
@@ -74,43 +80,6 @@ _GENERIC_FEE_BOILERPLATE_RE = re.compile(
     r")",
     re.I,
 )
-
-_AWARD_TOKEN_RE = re.compile(
-    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MBA|MRes|MEng|LLM|MSci|MNurse|PGCE|PGDip|PGCert|PhD|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
-    re.I,
-)
-_UG_AWARDS = frozenset({"ba", "bsc", "beng", "llb", "fda", "fdsc", "bed", "bmus", "meng", "msci", "mnurse"})
-_PG_AWARDS = frozenset({"ma", "msc", "mba", "mres", "llm", "pgce", "pgdip", "pgcert", "march", "mfa", "mph", "mpharm", "phd", "dba", "edd"})
-
-
-def _standard_fee_matches_award(sentence: str, course_name: str, degree_level: str | None = None) -> bool:
-    """Return True if a standard international tuition fee sentence explicitly
-    covers the course's award (e.g. MA/MSc/MBA/MRes for an MSc, or BA/BSc/LLB
-    for a BA) or degree level (undergraduate / postgraduate)."""
-    if not sentence:
-        return False
-    sent_awards = {m.lower() for m in _AWARD_TOKEN_RE.findall(sentence)}
-    course_awards = {m.lower() for m in _AWARD_TOKEN_RE.findall(course_name or "")}
-    dl = (degree_level or "").strip().lower()
-
-    if sent_awards:
-        if course_awards and (sent_awards & course_awards):
-            return True
-        if not course_awards:
-            if any(k in dl for k in ("bachelor", "undergraduate", "foundation", "diploma")) and (sent_awards & _UG_AWARDS):
-                return True
-            if any(k in dl for k in ("master", "postgraduate", "doctor", "phd")) and (sent_awards & _PG_AWARDS):
-                return True
-        return False
-
-    sent_lower = sentence.lower()
-    is_ug_course = bool(course_awards & _UG_AWARDS) or any(k in dl for k in ("bachelor", "undergraduate", "foundation"))
-    is_pg_course = bool(course_awards & _PG_AWARDS) or any(k in dl for k in ("master", "postgraduate", "doctor", "phd"))
-    if "undergraduate" in sent_lower and is_ug_course:
-        return True
-    if ("postgraduate" in sent_lower or "taught" in sent_lower) and is_pg_course:
-        return True
-    return False
 # Existing UK professional registration required on entry (post-registration courses),
 # distinct from pre-registration courses that say "eligible to register with NMC/HCPC"
 # or "leads to QTS".
@@ -320,19 +289,33 @@ def _promote_candidate_evidence(
     return promoted_fields
 
 
+_NAME_QUALIFIER_TOKENS = {
+    "ba", "bsc", "beng", "bed", "llb", "meng", "msci", "ma", "msc", "mba", "llm",
+    "hons", "honours", "honors", "pgce", "pgdip", "pgcert", "bachelor", "master",
+    "of", "in", "with", "and", "the", "degree", "top", "up", "topup",
+    "full", "time", "placement", "year", "foundation", "sandwich", "extended",
+}
+
+
 def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = "") -> bool:
-    b = _key(expected_name)
+    b = _key(str(expected_name or "").replace("&", " and "))
     if not b:
         return False
     toks_b = set(re.findall(r"[a-z0-9]+", b))
+    core_b = toks_b - _NAME_QUALIFIER_TOKENS
     for cand in (h1_name, title_name):
-        a = _key(cand)
+        a = _key(str(cand or "").replace("&", " and "))
         if not a:
             continue
         if a == b:
             return True
         toks_a = set(re.findall(r"[a-z0-9]+", a))
-        if toks_a and (toks_a == toks_b or toks_a.issubset(toks_b) and len(toks_a) >= 2 and toks_b.issubset(toks_a | {"ba", "bsc", "beng", "bed", "llb", "meng", "msci", "ma", "msc", "mba", "llm", "hons", "pgce", "bachelor", "master", "of", "in", "with"})):
+        if not toks_a:
+            continue
+        if toks_a == toks_b:
+            return True
+        core_a = toks_a - _NAME_QUALIFIER_TOKENS
+        if core_a and core_b and (core_a == core_b or (len(core_a) >= 2 and core_a <= core_b) or (len(core_b) >= 2 and core_b <= core_a)):
             return True
     return False
 
@@ -455,28 +438,6 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             if not (_has_intl_fee_on_page and has_ft_anywhere):
                 excluded.append("domestic_only")
 
-    # UK PGCE with QTS (school-based teacher training, excluding International PGCE / iPGCE)
-    # without explicit international Student-visa / applicant eligibility is domestic-only
-    # and must be excluded rather than held.
-    _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
-    _is_uk_pgce_qts = bool(
-        re.search(r"\bpgce\b", _title_and_url, re.I)
-        and not re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I)
-        and (
-            re.search(r"\bqts\b|qualified\s+teacher\s+status", _title_and_url, re.I)
-            or re.search(r"\bqualified\s+teacher\s+status\b|\bregional\s+training\s+hubs?\b", page_text, re.I)
-        )
-        and re.search(r"\b(?:school[- ]based|school\s+placements?|placements?\s+(?:in|across)\s+schools?|gcse\s+grade)\b", page_text, re.I)
-    )
-    if _is_uk_pgce_qts and "domestic_only" not in excluded:
-        _explicit_pgce_intl = bool(re.search(
-            r"\b(?:student\s+(?:route\s+)?visa|visa\s+sponsorship|"
-            r"international\s+(?:students?|applicants?)\s+(?:can|may|are\s+(?:welcome|eligible)\s+to)\s+apply)\b",
-            course_specific_text, re.I,
-        ))
-        if not _explicit_pgce_intl:
-            excluded.append("domestic_only")
-
     if (re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I)) or (
         re.search(r"\bpart[ -]*time\b", mode, re.I)
         and not re.search(r"\bfull[ -]*time\b", mode, re.I)
@@ -508,38 +469,56 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         excluded.append("online_only")
 
     # ── 2. Eligibility confirmation (structured OR promoted/page-verified) ───
-    _ft_fee_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
-    structured_load_ok = bool(re.search(r"\bfull[ -]*time\b", load, re.I))
-    ft_haystack = " ".join((load, mode, text("duration"), _ft_fee_txt, course_specific_text))
-    page_ft_ok = (
-        values.get("study_load") in ("Full Time", None)
-        and bool(re.search(r"\bfull[ -]*time\b", ft_haystack, re.I))
-    )
-    if "part_time_only" not in excluded:
-        if not (structured_load_ok or page_ft_ok):
-            reasons.append("no_full_time_on_campus_option")
-
     if "domestic_only" not in excluded and "requires_uk_registration_workplace" not in excluded:
         structured_market_ok = bool(re.fullmatch(
             r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
             market.strip(), re.I,
         ))
-        # Generic standard-fee boilerplate must NEVER be used as proof of
-        # international eligibility (keep it stripped from _fee_ev_txt and
-        # course_specific_text).
         _fee_ev_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
         page_intl_ok = (
             not market.strip()
             and values.get("international_eligible") is not False
             and bool(re.search(r"\binternational\b", _fee_ev_txt or course_specific_text, re.I))
         )
-        if not (structured_market_ok or page_intl_ok):
+        # UK PGCE with QTS (school-based teacher training, excluding International PGCE / iPGCE)
+        # requires explicit international eligibility / Student visa confirmation rather than
+        # generic boilerplate fee text.
+        _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
+        _is_uk_pgce_qts = bool(
+            re.search(r"\bpgce\b", _title_and_url, re.I)
+            and not re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I)
+            and (
+                re.search(r"\bqts\b|qualified\s+teacher\s+status", _title_and_url, re.I)
+                or re.search(r"\bqualified\s+teacher\s+status\b|\bregional\s+training\s+hubs?\b", page_text, re.I)
+            )
+            and re.search(r"\b(?:school[- ]based|school\s+placements?|placements?\s+(?:in|across)\s+schools?|gcse\s+grade)\b", page_text, re.I)
+        )
+        if _is_uk_pgce_qts:
+            _explicit_pgce_intl = bool(re.search(
+                r"\b(?:student\s+(?:route\s+)?visa|visa\s+sponsorship|"
+                r"international\s+(?:students?|applicants?)\s+(?:can|may|are\s+(?:welcome|eligible)\s+to)\s+apply)\b",
+                course_specific_text, re.I,
+            ))
+            if not _explicit_pgce_intl:
+                excluded.append("pgce_teacher_training")
+        elif not (structured_market_ok or page_intl_ok):
             reasons.append("eligibility_unconfirmed")
+
+    if "part_time_only" not in excluded:
+        structured_load_ok = bool(re.search(r"\bfull[ -]*time\b", load, re.I))
+        _ft_fee_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
+        ft_haystack = " ".join((load, mode, text("duration"), _ft_fee_txt, course_specific_text))
+        page_ft_ok = (
+            _key(values.get("study_load")).replace("-", " ") in ("full time", "fulltime", "")
+            and bool(re.search(r"\bfull[ -]*time\b", ft_haystack, re.I))
+        )
+        if not (structured_load_ok or page_ft_ok):
+            reasons.append("no_full_time_on_campus_option")
 
     if "online_only" not in excluded:
         structured_mode_ok = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode, re.I))
         page_oc_ok = (
-            values.get("study_mode") in ("On Campus", "Blended", None)
+            _key(values.get("study_mode")).replace("-", " ") in ("on campus", "in person", "campus", "blended", "hybrid", "")
             and values.get("on_campus_available") is not False
             and (has_oc_anywhere or bool(text("course_location")) or bool(values.get("course_location")))
         )
@@ -549,8 +528,10 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # ── 3. Course name & offering values ─────────────────────────────────────
     if not _name_matches(name, values.get("course_name"), title_name=title_name):
         reasons.append("course_name_unconfirmed")
-    if (values.get("study_mode") not in ("On Campus", "Blended", None)
-            or values.get("study_load") not in ("Full Time", None)
+    _sm_norm = _key(values.get("study_mode")).replace("-", " ")
+    _sl_norm = _key(values.get("study_load")).replace("-", " ")
+    if (_sm_norm not in ("on campus", "in person", "campus", "blended", "hybrid", "")
+            or _sl_norm not in ("full time", "fulltime", "")
             or values.get("international_eligible") is False
             or values.get("on_campus_available") is False):
         reasons.append("offering_values_unconfirmed")
@@ -580,9 +561,15 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         if source_months != {_key(m) for m in expected_months}:
             reasons.append("intake_unconfirmed")
     else:
-        search_intake = intake_text or page_text
+        search_intake = " ".join(s for s in (intake_text, page_text, raw_text) if s)
         found_months = _extract_intake_months_from_text(search_intake)
         all_found = all(_key(m) in found_months for m in expected_months)
+        if not all_found and central_sources:
+            c_int_ev = verify_central_intakes(central_sources, home or url, expected_months)
+            if c_int_ev is not None:
+                evidence["intake_months"] = [c_int_ev]
+                promoted.add("intake_months")
+                all_found = True
         if not all_found:
             reasons.append("intake_unconfirmed")
         elif not evidence.get("intake_months"):
@@ -590,27 +577,11 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
 
     # ── 6. International tuition fee ─────────────────────────────────────────
     from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
-    # Accept a university's standard international tuition fee sentence as FEE
-    # evidence when the course's award matches the awards named in that sentence
-    # (never as proof of eligibility, which already ran on stripped text above).
-    _course_title_for_fee = str(values.get("course_name") or name or title_name or "")
-    _course_dl_for_fee = values.get("degree_level")
-    _raw_fee_evidence_txt = (text("international_fee") or "").strip()
-
-    def _keep_matching_standard_fee(src: str) -> str:
-        if not src:
-            return ""
-        if excluded:
-            return _GENERIC_FEE_BOILERPLATE_RE.sub(" ", src).strip()
-        return _GENERIC_FEE_BOILERPLATE_RE.sub(
-            lambda m: m.group(0)
-            if _standard_fee_matches_award(m.group(0), _course_title_for_fee, _course_dl_for_fee)
-            else " ",
-            src,
-        ).strip()
-
-    fee = _keep_matching_standard_fee(_raw_fee_evidence_txt)
-    _fee_search_text = _keep_matching_standard_fee(page_text)
+    # Award-matched international tuition sentences remain valid fee evidence on
+    # eligible full-time on-campus courses (boilerplate stripping is for
+    # eligibility/part-time gating only, never to discard a matching fee).
+    raw_fee_text = (text("international_fee") or "").strip()
+    fee = raw_fee_text if (not excluded and "no_full_time_on_campus_option" not in reasons) else _GENERIC_FEE_BOILERPLATE_RE.sub(" ", raw_fee_text).strip()
     amount = values.get("international_fee")
     # Check structured multi-row scholarship/fee tables on the course page first
     # (preferred over broad prose matching so discounted/wrong-row/ambiguous figures are never used).
@@ -638,18 +609,21 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             }]
             promoted.add("international_fee")
     elif not fee and amount and not has_intl_tbl:
-        # Bounded page-text verification when extractor didn't emit a snippet AND
-        # the course page does not have an unresolvable/ambiguous multi-row fee table.
+        # Bounded page-text verification (including award-matched standard fee
+        # sentences on eligible full-time on-campus courses).
         amt_int = f"{int(float(amount)):,}" if float(amount).is_integer() else f"{float(amount):,.2f}"
         amt_raw = f"{float(amount):g}"
+        _fee_haystack = page_text if (not excluded and "no_full_time_on_campus_option" not in reasons) else course_specific_text
         m_fee = re.search(
-            rf"[^.\n]{{0,140}}(?:£|GBP|AUD|USD|EUR|\$)\s*(?:{re.escape(amt_int)}|{re.escape(amt_raw)})[^.\n]{{0,120}}",
-            _fee_search_text, re.I,
+            rf"[^.\n]{{0,160}}(?:£|GBP|AUD|USD|EUR|\$)\s*(?:{re.escape(amt_int)}|{re.escape(amt_raw)})[^.\n]{{0,140}}",
+            _fee_haystack, re.I,
         )
         if m_fee and re.search(r"\b(?:international|overseas|tuition|fee)\b", m_fee.group(0), re.I):
             fee = m_fee.group(0).strip()
             evidence["international_fee"] = [{"value": fee, "snippet": fee, "source_url": url, "promoted": True}]
             promoted.add("international_fee")
+            if "eligibility_unconfirmed" in reasons and not excluded:
+                reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
     if not fee and amount and central_sources:
         c_fee_ev = verify_central_fee(central_sources, home or url, values, page_text)
         if c_fee_ev is not None:
@@ -709,11 +683,6 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         if (tbc_snippet and _fee_term_tbc) or (
             _eligible_intl_ft_campus
             and _intl_cell_not_closed
-            and (
-                _fee_term_tbc
-                or bool(tbc_snippet)
-                or (intl_ft_row is not None and intl_ft_row[2] is None)
-            )
         ):
             tbc_fee_confirmed = True
             if not evidence.get("international_fee"):
@@ -737,7 +706,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
         )
         period_pattern = {
-            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|academic year|year\s*1|for\s+(?:the\s+)?(?:20)?\d{2}/\d{2}|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
+            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
             "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
             "Per Semester": r"\bper semester\b",
         }.get(values.get("fee_term") or "Annual", r"(?!)")
@@ -823,12 +792,19 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
                 evidence["ielts_overall"] = [{"value": english, "snippet": english, "source_url": url, "promoted": True}]
                 promoted.add("ielts_overall")
                 break
-    if not english and ov_val and central_sources:
-        c_eng_ev, central_eng_text = verify_central_english(central_sources, home or url, values, page_text)
-        if c_eng_ev is not None:
-            english = c_eng_ev["value"]
-            evidence["ielts_overall"] = [c_eng_ev]
-            promoted.add("ielts_overall")
+    if ov_val and central_sources:
+        _need_central_eng = (not english) or (
+            any(values.get("ielts_" + p) is not None for p in ("listening", "reading", "writing", "speaking"))
+            and len({float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", english)}) <= 1
+        )
+        if _need_central_eng:
+            c_eng_ev, central_eng_text = verify_central_english(central_sources, home or url, values, page_text)
+            if c_eng_ev is not None:
+                english = c_eng_ev["value"]
+                evidence["ielts_overall"] = [c_eng_ev]
+                promoted.add("ielts_overall")
+                if "eligibility_unconfirmed" in reasons and not excluded:
+                    reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
     if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
     else:
@@ -856,22 +832,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             elif any(b is not None and float(b) not in published_scores for b in bands):
                 reasons.append("english_unconfirmed")
         elif any(b is not None for b in bands):
-            # When the published band score equals the overall score (e.g.
-            # "IELTS 7.0 overall (including 7.0 in academic writing)"), allow
-            # populated bands that equal ov_val and are explicitly named in the
-            # IELTS clause.
-            _part_names = ("listening", "reading", "writing", "speaking")
-            _all_equal_ov = all(b is None or float(b) == float(ov_val) for b in bands)
-            _named_ok = bool(re.search(
-                r"\b(?:each|every|all\s+(?:four\s+)?(?:components?|elements?|bands?|skills?)|"
-                r"no\s+(?:individual\s+)?(?:component|element|band|skill))\b",
-                _ielts_clause, re.I,
-            )) or all(
-                b is None or bool(re.search(rf"\b{part}\b", _ielts_clause, re.I))
-                for part, b in zip(_part_names, bands)
-            )
-            if not (_all_equal_ov and _named_ok):
-                reasons.append("english_unconfirmed")
+            reasons.append("english_unconfirmed")
 
     # Only reject secondary English tests if neither the course page nor a verified
     # official central English page confirms them.

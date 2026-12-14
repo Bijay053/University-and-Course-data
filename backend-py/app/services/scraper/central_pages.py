@@ -2152,6 +2152,9 @@ async def prefetch_central_pages(
             try:
                 fee_html = await _fetch_with_browser_fallback(fee_url)
                 if fee_html:
+                    result.setdefault("central_sources", []).append(
+                        {"kind": "fees", "url": fee_url, "html": fee_html}
+                    )
                     records = _parse_fee_page_html(fee_html, fee_url)
                     result["fees"] = records
                     if emit:

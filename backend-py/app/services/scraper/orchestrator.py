@@ -1796,16 +1796,12 @@ async def _extract_only(
         current_html = link.get("_uel_html") or link.get("_surrey_html")
         if current_html:
             out = await result_reuse.reuse(url, current_html, scope, fresh_extraction)
-            if isinstance(out, dict) and not out.get("_fetched_html"):
-                out["_fetched_html"] = current_html
         else:
             from app.services.scraper.snapshot_context import current_source_scope
             with current_source_scope():
                 out = await fresh_extraction()
             if source is not None and not out.get("_result_cache_hit"):
                 await result_reuse.remember(*source, scope, out)
-            if source is not None and isinstance(out, dict) and not out.get("_fetched_html"):
-                out["_fetched_html"] = source[1]
         if out.get("_result_cache_hit") and emit:
             await emit("status", "Reused matching current-source extraction evidence",
                        kind="selective_retry_cache_hit", url=url)
@@ -8276,6 +8272,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                             preserve_existing=_preserve_review,
                             reuse_pending=not bool(_verification) and (_full_review or _targeted_retry),
                             fetched_html=r.get("_fetched_html"),
+                            central_sources=central_data.get("central_sources") if isinstance(central_data, dict) else None,
                         )
                         if _targeted_retry:
                             _record_selected_staging_outcome(
@@ -8654,7 +8651,6 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                                     targeted_retry=_targeted_retry,
                                     preserve_existing=_preserve_review,
                                     reuse_pending=not bool(_verification) and (_full_review or _targeted_retry),
-                                    fetched_html=_sw_r.get("_fetched_html"),
                                 ),
                                 timeout=_remaining_stage_budget,
                             )
@@ -9496,9 +9492,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 build_university_coverage_report,
                 format_coverage_line,
             )
-            _coverage_report = await build_university_coverage_report(
-                db, uni_id, scrape_job_id=runtime_job_id,
-            )
+            _coverage_report = await build_university_coverage_report(db, uni_id)
             _dc_cov = dict(job.discovered_config or {})
             _dc_cov["coverage_report"] = _coverage_report
             job.discovered_config = _dc_cov

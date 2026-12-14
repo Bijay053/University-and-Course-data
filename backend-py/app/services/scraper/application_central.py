@@ -27,10 +27,8 @@ _UNMAPPABLE_EXC_RE = re.compile(
     r"\b(?:"
     r"some\s+(?:courses?|programmes?|programs?|degrees?|subjects?)\s+(?:require|have|may\s+require)\s+(?:a\s+)?higher"
     r"|higher\s+(?:scores?|requirements?|ielts)\s+(?:may\s+)?apply\s+(?:to|for)\s+(?:some|selected|certain)"
-    r"|most\s+(?:undergraduate|postgraduate|courses?|programmes?|degrees?)"
     r"|varies\s+by\s+(?:course|programme|subject)"
     r"|depending\s+on\s+(?:the\s+)?(?:course|programme|subject)"
-    r"|check\s+(?:the\s+)?individual\s+(?:course|programme)\s+page"
     r"|selected\s+(?:courses?|programmes?|subjects?)\s+require"
     r")\b",
     re.I,
@@ -243,6 +241,8 @@ def verify_central_english(
 
         soup = _clean_soup(c_html)
         full_text = _norm(soup.get_text(" ", strip=True))
+        # Prefer a block that carries both level and IELTS overall (and component bands if present).
+        best_block = None
         for block in _blocks_from_soup(soup):
             if not _level_matches_text(block, level, awards):
                 continue
@@ -250,20 +250,61 @@ def verify_central_english(
                 continue
             if _exception_blocks_course(block, course_name):
                 continue
-            # Also verify no course-wide unmappable exception sentence on the central page
-            # explicitly qualifies this level's rule.
+            if best_block is None or len(re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", block)) > len(
+                re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", best_block)
+            ):
+                best_block = block
+        if best_block is not None:
             return (
                 {
-                    "value": block,
-                    "snippet": block[:400],
+                    "value": best_block,
+                    "snippet": best_block[:400],
                     "source_url": c_url,
                     "promoted": True,
                     "official_central_page": True,
                     "method": "official_central_page:english",
                 },
-                block + " " + full_text,
+                best_block + " " + full_text,
             )
     return None, ""
+
+
+def verify_central_intakes(
+    central_sources: list[dict[str, Any]] | None,
+    home: str,
+    expected_months: list[str],
+) -> dict[str, Any] | None:
+    """Confirm intake/start months from an official central dates/entry page."""
+    if not central_sources or not expected_months:
+        return None
+    want = {str(m).strip().casefold() for m in expected_months if m}
+    if not want:
+        return None
+    for src in central_sources:
+        if not isinstance(src, dict):
+            continue
+        kind = str(src.get("kind") or "auto").lower()
+        if kind not in ("auto", "dates", "intakes", "english", "international"):
+            continue
+        c_url = str(src.get("url") or "").strip()
+        c_html = str(src.get("html") or "")
+        if not c_html or not _is_official_central_url(c_url, home):
+            continue
+        soup = _clean_soup(c_html)
+        for block in _blocks_from_soup(soup):
+            if not re.search(r"\b(?:intake|start\s+date|entry\s+date|entry\s+point|commence|term\s+date|academic\s+year)\b", block, re.I):
+                continue
+            bl = block.casefold()
+            if all(re.search(r"\b" + re.escape(m[:3]) + r"[a-z]*\b", bl) for m in want):
+                return {
+                    "value": ", ".join(expected_months),
+                    "snippet": block[:400],
+                    "source_url": c_url,
+                    "promoted": True,
+                    "official_central_page": True,
+                    "method": "official_central_page:intakes",
+                }
+    return None
 
 
 def has_international_fee_table(root: BeautifulSoup) -> bool:
