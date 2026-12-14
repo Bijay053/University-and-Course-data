@@ -53,11 +53,13 @@ def extract_unambiguous_ielts(
         if "ielts" not in body.lower():
             continue
         text = _plain_script_text(body)
+        prev_end = 0
         for token_match in _IELTS_TOKEN_RE.finditer(text):
             snippet = text[
-                max(0, token_match.start() - 120) :
+                max(prev_end, token_match.start() - 24) :
                 min(len(text), token_match.end() + 360)
             ].strip()
+            prev_end = token_match.end()
             parsed = _ielts(snippet)
             if not parsed or "overall" not in parsed:
                 continue
@@ -68,9 +70,18 @@ def extract_unambiguous_ielts(
             }
             signature = tuple(sorted(normalized.items()))
             profiles.setdefault(signature, (normalized, snippet))
-    if len(profiles) != 1:
+    if not profiles:
         return {}, None
-    return next(iter(profiles.values()))
+    if len(profiles) == 1:
+        return next(iter(profiles.values()))
+    # When multiple script mentions agree on the SAME overall score (e.g. a
+    # summary "IELTS 6.0" plus a detailed "IELTS 6.0 with no element below 5.5"),
+    # pick the most-specific profile rather than failing closed. Fail closed if
+    # two different overall scores conflict.
+    overalls = {round(norm["overall"], 2) for norm, _ in profiles.values() if "overall" in norm}
+    if len(overalls) != 1:
+        return {}, None
+    return max(profiles.values(), key=lambda pair: len(pair[0]))
 
 
 def apply_embedded_english(

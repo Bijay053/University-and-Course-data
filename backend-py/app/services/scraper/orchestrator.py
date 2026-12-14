@@ -7485,6 +7485,28 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
             if stop_flag[0]:
                 return await _finalize_stopped()
 
+            # First-run automatic domain selector learning (Stage 3 auto-config):
+            # on an unconfigured university's first batch, infer repeatable CSS
+            # selectors from already-fetched HTML, persist into auto_config, and
+            # activate them for the remaining batches with full deterministic fallback.
+            if _batch_idx == 0 and not _ac_ext_rules:
+                try:
+                    _samples = [
+                        (str(r.get("url") or ""), str(r.get("_fetched_html") or ""))
+                        for r in results
+                        if isinstance(r, dict) and r.get("_fetched_html") and not r.get("error")
+                    ][:5]
+                    if len(_samples) >= 2:
+                        from app.services.scraper.auto_selector_learner import (
+                            learn_domain_selectors,
+                            persist_learned_selectors,
+                        )
+                        _learned_rules = learn_domain_selectors(_samples)
+                        if _learned_rules:
+                            _ac_ext_rules = await persist_learned_selectors(db, uni_id, _learned_rules)
+                except Exception as _learn_exc:  # noqa: BLE001 — non-fatal
+                    log.debug("[AUTO-CONFIG] first-run selector learning skipped: %s", _learn_exc)
+
             # ── SHADOW MODE ──────────────────────────────────────────────────────
             # When SHADOW_MODE_UNI_IDS includes this uni, run all course links
             # through the new extraction code path and diff the results.

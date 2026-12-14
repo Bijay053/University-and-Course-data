@@ -47,10 +47,12 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Computer Science & IT",
         (
             "computer science", "computing", "information technology",
-            "information systems", "cyber", "software", "data science",
+            "information systems", "cyber", "cybersecurity", "software", "data science",
             "data analytics", "artificial intelligence", "machine learning",
             "ai ", "ai)", "(ai", "cloud computing", "devops", "fintech",
             "blockchain", "computer engineering", "it management", "informatics",
+            "games programming", "games development", "game development",
+            "esports", "web development", "mobile development", "networking",
         ),
     ),
     (
@@ -67,9 +69,13 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Medicine & Health",
         (
-            "medicine", "nursing", "pharmacy", "dentistry", "physiotherapy",
-            "occupational therapy", "public health", "health science",
+            "medicine", "nursing", "pharmacy", "pharmacology", "dentistry", "dental",
+            "physiotherapy", "occupational therapy", "public health", "health science",
             "biomedical science", "bioscience", "biosciences", "midwifery", "paramedic",
+            "sport", "sports", "exercise science", "kinesiology", "nutrition", "dietetics",
+            "speech therapy", "speech pathology", "audiology", "osteopathy",
+            "mental health", "wellbeing", "health and social care", "health & social care",
+            "operating department practice",
             # Note: bare "psychology" lives under Arts, Humanities & Social
             # Sciences (matches the live DB taxonomy). Only the clinical
             # variant belongs to Medicine & Health — caught by the multi-word
@@ -85,11 +91,14 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Arts, Humanities & Social Sciences",
         (
             "arts", "humanities", "history", "philosophy", "sociology",
-            "anthropology", "linguistics", "literature", "religion",
-            "political science", "international relations", "criminology",
-            "social science", "language", "translation", "interpreting",
-            "creative writing", "music",
-            "performing arts", "theatre", "fine arts", "fine art",
+            "anthropology", "linguistics", "literature", "religion", "theology",
+            "classics", "archaeology", "geography", "heritage", "museum",
+            "political science", "politics", "international relations",
+            "international development", "global studies", "criminology",
+            "policing", "probation", "social science", "language", "english",
+            "translation", "interpreting", "creative writing", "music",
+            "performing arts", "theatre", "drama", "acting", "dance",
+            "fine arts", "fine art", "visual arts", "illustration", "photography",
             "emergency management", "disaster management", "disaster",
             "emergency", "public safety", "crowded places", "counter terrorism",
             # Psychology lives here per the live DB taxonomy
@@ -102,26 +111,31 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Education & Social Work",
         (
-            "education", "teaching", "early childhood", "childhood",
+            "education", "teaching", "early childhood", "early years", "childhood",
             "children and families", "children & families", "family studies",
-            "family support", "social work",
+            "family support", "social work", "primary education", "secondary education",
+            "special educational needs", "pgce", "qts", "childcare", "playwork",
             "counselling", "counseling", "youth work", "community services",
-            "tesol",
+            "community development", "tesol",
         ),
     ),
     (
         "Architecture, Building & Design",
         (
             "architecture", "interior design", "construction", "urban planning",
-            "landscape", "industrial design", "graphic design", "product design",
-            "design ", "fashion", "textile",
+            "town planning", "landscape", "industrial design", "graphic design",
+            "product design", "spatial design", "3d design", "quantity surveying",
+            "building surveying", "surveying", "real estate", "property",
+            "design ", "fashion", "textile", "textiles", "jewellery", "ceramics",
         ),
     ),
     (
         "Media & Communications",
         (
             "media", "communication", "journalism", "public relations",
-            "advertising", "film", "screen", "digital media", "broadcasting",
+            "advertising", "film", "screen", "television", "tv production", "radio",
+            "digital media", "broadcasting", "music production", "sound engineering",
+            "audio production", "visual effects", "vfx", "motion graphics",
             "publishing", "animation", "game design", "game art", "games art",
             "video game",
         ),
@@ -130,6 +144,7 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Law & Legal Studies",
         (
             "law", "legal", "juris doctor", "llb", "llm", "criminal justice",
+            "human rights", "bar practice", "solicitors",
         ),
     ),
     (
