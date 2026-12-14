@@ -9430,6 +9430,39 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 db, uni_id, runtime_job_id, _catalogue_inventory, _catalogue_outcomes,
             )
             await db.commit()
+        # Automatic in-run normalization, deduplication & auto-verification pass:
+        # runs inside every scrape so staff never need to trigger manual post-scrape
+        # cleanup or dedupe actions.
+        try:
+            from app.services.scraper.review_normalizer import normalize_university_review
+            _in_run_norm = await normalize_university_review(
+                db, uni_id, actor="system:in_run_pipeline",
+                audit_action="in_run_normalize_review",
+            )
+            await db.commit()
+            _norm_parts = [f"{k}:{v}" for k, v in _in_run_norm.items() if v]
+            if _norm_parts:
+                _done_msg += f" | In-run normalise: {', '.join(_norm_parts)}"
+            if _application_coverage is not None:
+                from app.models import ScrapedCourse as _SC
+                from sqlalchemy import func as _sa_func
+                _b_rows = (await db.execute(
+                    select(_SC.status, _sa_func.count(_SC.id))
+                    .where(
+                        _SC.university_id == uni_id,
+                        _SC.status.in_(("pending", "review", "review_ready", "needs_confirmation", "held", "excluded")),
+                    )
+                    .group_by(_SC.status)
+                )).all()
+                _b_map = {st: int(cnt) for st, cnt in _b_rows}
+                _application_coverage["buckets"] = {
+                    "staged": _b_map.get("pending", 0) + _b_map.get("review", 0) + _b_map.get("review_ready", 0),
+                    "held": _b_map.get("needs_confirmation", 0) + _b_map.get("held", 0),
+                    "excluded": _b_map.get("excluded", 0),
+                }
+        except Exception as _norm_exc:
+            log.warning("[FINALIZE] in-run review normalization failed (non-fatal): %s", _norm_exc)
+        if _application_coverage is not None:
             counts = _application_coverage["buckets"]
             _done_msg += (f" | Application buckets: staged {counts['staged']}, held {counts['held']}, "
                           f"excluded {counts['excluded']}, unaccounted {_application_coverage['unaccounted']}")
