@@ -204,6 +204,18 @@ celery_app.conf.update(
 # fully ready and immediately resets those ghost jobs to 'failed', freeing
 # all 4 Celery slots right away — no manual "Cancel All" needed.
 
+_REQUEUE_INCOMPLETE_SQL = (
+    "UPDATE scrape_runtime_jobs "
+    "SET status = 'queued', "
+    "    completed_at = NULL, "
+    "    error_message = 'Worker restarted mid-run — auto-resuming remaining courses' "
+    "WHERE status = 'running' AND job_type <> 'bulk_fix' "
+    "AND NOT (COALESCE(request_payload, '{}'::jsonb) ? 'autonomousVerification') "
+    "AND NOT (COALESCE(request_payload, '{}'::jsonb) ? 'aiRepairWorkflow') "
+    "AND COALESCE(total_found, 0) > 0 "
+    "AND (COALESCE(imported, 0) + COALESCE(skipped, 0) + COALESCE(errors, 0)) < total_found"
+)
+
 _FINALIZE_STAGED_SQL = (
     "UPDATE scrape_runtime_jobs j "
     "SET status = 'completed_with_warnings', "
@@ -220,7 +232,8 @@ _FINALIZE_STAGED_SQL = (
     "AND j.status = 'running' AND j.job_type <> 'bulk_fix' "
     "AND NOT (COALESCE(j.request_payload, '{}'::jsonb) ? 'autonomousVerification') "
     "AND NOT (COALESCE(j.request_payload, '{}'::jsonb) ? 'aiRepairWorkflow') "
-    "AND sub.staged_cnt > 0"
+    "AND sub.staged_cnt > 0 "
+    "AND (COALESCE(j.total_found, 0) = 0 OR (COALESCE(j.imported, 0) + COALESCE(j.skipped, 0) + COALESCE(j.errors, 0)) >= j.total_found)"
 )
 
 _RESET_SQL = (
@@ -235,7 +248,7 @@ _RESET_SQL = (
 
 
 async def _reset_via_asyncpg(url: str) -> int:
-    """Finalize interrupted jobs with staged courses; reset empty ghosts to failed."""
+    """Requeue interrupted mid-run jobs with remaining courses; finalize completed-stage jobs; reset empty ghosts to failed."""
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from app.database import postgres_tls_connect_args
@@ -248,10 +261,11 @@ async def _reset_via_asyncpg(url: str) -> int:
     async with owned_engine(_engine):
         _Session = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
         async with _Session() as db:
+            requeued = await db.execute(text(_REQUEUE_INCOMPLETE_SQL))
             finalized = await db.execute(text(_FINALIZE_STAGED_SQL))
             result = await db.execute(text(_RESET_SQL))
             await db.commit()
-            return int(finalized.rowcount or 0) + int(result.rowcount or 0)
+            return int(requeued.rowcount or 0) + int(finalized.rowcount or 0) + int(result.rowcount or 0)
 
 
 async def _reset_ghost_running_jobs() -> int:

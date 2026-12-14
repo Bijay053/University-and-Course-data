@@ -435,15 +435,23 @@ async def investigate(thread_id: str, turn_id: str):
                         detail=f"Checked held courses for {uni_name}: 0 held.",
                     )
                     return
+                from app.services.scraper.application_policy import assess as _assess_held
                 reason_counts: Counter[str] = Counter()
                 confirm_only_rows: list[ScrapedCourse] = []
                 dup_pending_skipped = 0
                 for hr in held_rows:
                     em = hr.extraction_method if isinstance(hr.extraction_method, dict) else {}
-                    ae = em.get("application_eligibility") or em.get("application_verification") or {}
-                    codes = ae.get("reason_codes") if isinstance(ae, dict) else None
-                    if not codes and isinstance(em.get("application_pending_reason_codes"), list):
-                        codes = em.get("application_pending_reason_codes")
+                    live_dec = _assess_held(hr)
+                    if live_dec.get("bucket") == "staged":
+                        extra = em.get("application_pending_reason_codes") or []
+                        codes = list(dict.fromkeys(["staff_confirmation_required", *extra]))
+                    else:
+                        codes = live_dec.get("reason_codes") or None
+                        if not codes:
+                            ae = em.get("application_eligibility") or em.get("application_verification") or {}
+                            codes = ae.get("reason_codes") if isinstance(ae, dict) else None
+                        if not codes and isinstance(em.get("application_pending_reason_codes"), list):
+                            codes = em.get("application_pending_reason_codes")
                     norm_codes = [str(c) for c in (codes or ["unverified"])]
                     for code in norm_codes:
                         reason_counts[code] += 1

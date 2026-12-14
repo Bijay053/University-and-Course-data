@@ -8,13 +8,23 @@ from app.services.scraper.application_policy import HOLD, EXCLUDED
 
 
 def serialize(row):
+    from app.services.scraper.application_policy import assess
     methods = row.extraction_method or {}
-    decision = methods.get("application_eligibility") or {}
+    live = assess(row)
+    cached = methods.get("application_eligibility") or {}
+    if live["bucket"] == "staged" and row.status in (HOLD, EXCLUDED):
+        extra = methods.get("application_pending_reason_codes") or []
+        reason_codes = list(dict.fromkeys(["staff_confirmation_required", *extra]))
+        evidence = live.get("evidence") or cached.get("evidence") or {}
+    else:
+        reason_codes = live.get("reason_codes") or cached.get("reason_codes") or [
+            row.rejection_reason or "current_source_unconfirmed"
+        ]
+        evidence = live.get("evidence") or cached.get("evidence") or {}
     return {
         "id": row.id, "name": row.course_name, "url": row.course_website,
-        "status": row.status, "reasonCodes": decision.get("reason_codes") or [
-            row.rejection_reason or "current_source_unconfirmed"],
-        "evidence": decision.get("evidence") or {},
+        "status": row.status, "reasonCodes": reason_codes,
+        "evidence": evidence,
         "candidateEvidence": methods.get("application_candidate_evidence") or [],
         "sourceFailure": methods.get("application_source_failure"),
     }
