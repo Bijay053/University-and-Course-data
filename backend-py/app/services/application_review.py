@@ -14,7 +14,7 @@ def serialize(row):
     cached = methods.get("application_eligibility") or {}
     if live["bucket"] == "staged" and row.status in (HOLD, EXCLUDED):
         extra = methods.get("application_pending_reason_codes") or []
-        reason_codes = list(dict.fromkeys(["staff_confirmation_required", *extra]))
+        reason_codes = list(dict.fromkeys(["staff_confirmation_required", *extra])) if extra else []
         evidence = live.get("evidence") or cached.get("evidence") or {}
     else:
         reason_codes = live.get("reason_codes") or cached.get("reason_codes") or [

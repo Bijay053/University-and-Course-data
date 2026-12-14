@@ -61,6 +61,42 @@ _PARTNER_COLLEGE_TEXT_RE = re.compile(
     r"\bdelivered\s+(?:at|by|through|in\s+partnership\s+with)\b[^.\n]{0,120}\bpartner\s+(?:college|institution|provider)\b",
     re.I,
 )
+# Generic university-wide standard fee boilerplate (e.g. "The standard tuition fee
+# for full-time international students enrolling on MA/MSc/MBA and MRes degrees in
+# the academic year 2027/28 is £18,900 per year.") must NOT be treated as
+# course-specific proof that a part-time / workplace course is full-time or open to
+# international students.
+_GENERIC_FEE_BOILERPLATE_RE = re.compile(
+    r"\bthe\s+standard\s+(?:tuition\s+)?fee\s+for\s+full[- ]?time\s+international\s+students\s+enrolling\s+on\b[^.\n]{0,160}\.",
+    re.I,
+)
+# Existing UK professional registration required on entry (post-registration courses),
+# distinct from pre-registration courses that say "eligible to register with NMC/HCPC"
+# or "leads to QTS".
+_UK_REG_BODIES = (
+    r"(?:NMC|HCPC|GPhC|GMC|SWE|GTC|QTS|"
+    r"Nursing\s+and\s+Midwifery\s+Council|Health\s+and\s+Care\s+Professions\s+Council|"
+    r"General\s+Pharmaceutical\s+Council|General\s+Medical\s+Council|"
+    r"Social\s+Work\s+England|General\s+Teaching\s+Council|Qualified\s+Teacher\s+Status)"
+)
+_UK_REG_REQUIRED_RE = re.compile(
+    rf"(?:"
+    rf"(?:\bmust\s+(?:hold|have|possess|maintain|be\s+(?:currently\s+)?registered\s+with)"
+    rf"|\brequire[ds]?\s+(?:to\s+hold|current|existing|active)?\s*(?:uk\s+)?(?:professional\s+)?registration"
+    rf"|\bexisting\s+(?:uk\s+)?professionally\s+regulated\s+(?:qualification|registration)"
+    rf"|\bcurrent\s+(?:uk\s+)?(?:professional\s+)?registration\s+(?:with|on)"
+    rf"|\balready\s+(?:hold|have|registered\s+with))(?:[^.\n]|\be\.g\.|\bi\.e\.){{0,120}}\b{_UK_REG_BODIES}\b"
+    rf"|\b{_UK_REG_BODIES}\b(?:[^.\n]|\be\.g\.|\bi\.e\.){{0,80}}\b(?:registration\s+(?:is\s+)?(?:required|essential|mandatory)|must\s+be\s+held)\b"
+    rf")",
+    re.I,
+)
+_WORKPLACE_EMPLOYER_RE = re.compile(
+    r"\b(?:workplace[- ]based|work[- ]based\s+(?:learning|degree|course|programme|study)|"
+    r"alongside\s+your\s+employer|employer\s+(?:support|sponsorship|endorsement|agreement)|"
+    r"clinical\s+supervisor|workplace\s+mentor|from\s+your\s+workplace|in\s+your\s+workplace|"
+    r"current\s+workplace|employed\s+(?:as\s+a|in\s+a|within\s+a)\s+(?:registered|qualified|clinical|health|care|nhs|uk))\b",
+    re.I,
+)
 _PART_TIME_ONLY_RE = re.compile(
     r"\bpart[ -]*time\s+only\b"
     r"|\bstudy\s+(?:mode|load|pattern)\s*:\s*part[ -]*time\b",
@@ -341,8 +377,14 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     market, load, mode = (text(f) for f in ("student_market", "study_load", "study_mode"))
 
     # ── 1. Clear ineligibility -> EXCLUDED (never held) ───────────────────────
-    has_ft_anywhere = bool(re.search(r"\bfull[ -]*time\b", load or page_text, re.I))
-    has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or page_text, re.I))
+    # Strip generic university-wide standard-fee boilerplate before evaluating
+    # course-specific full-time / international availability.
+    course_specific_text = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", page_text)
+    has_ft_anywhere = bool(re.search(r"\bfull[ -]*time\b", load or course_specific_text, re.I))
+    has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or course_specific_text, re.I))
+
+    if _UK_REG_REQUIRED_RE.search(page_text) and _WORKPLACE_EMPLOYER_RE.search(page_text):
+        excluded.append("requires_uk_registration_workplace")
 
     if (
         _DOMESTIC_ONLY_RE.search(market)
@@ -352,8 +394,8 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         excluded.append("domestic_only")
     elif (
         values.get("international_eligible") is False
-        and re.search(r"\b(?:domestic|australian|home|uk(?:\s*/\s*eu)?)\s+(?:students?|fee|fees|citizens?|applicants?)\b", page_text, re.I)
-        and not re.search(r"\binternational\s+(?:tuition\s+)?fees?\b", page_text, re.I)
+        and re.search(r"\b(?:domestic|australian|home|uk(?:\s*/\s*eu)?)\s+(?:students?|fee|fees|citizens?|applicants?)\b", course_specific_text, re.I)
+        and not re.search(r"\binternational\s+(?:tuition\s+)?fees?\b", course_specific_text, re.I)
     ):
         excluded.append("domestic_only")
     else:
@@ -366,17 +408,17 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         )
         if _is_partner:
             _has_intl_fee_on_page = bool(
-                re.search(r"\binternational\b[^.\n]{0,80}(?:[£$€]\s*[\d,]{4,7}|tuition\s+fee)", page_text, re.I)
-                or re.search(r"(?:[£$€]\s*[\d,]{4,7})[^.\n]{0,60}\binternational\b", page_text, re.I)
+                re.search(r"\binternational\b[^.\n]{0,80}(?:[£$€]\s*[\d,]{4,7}|tuition\s+fee)", course_specific_text, re.I)
+                or re.search(r"(?:[£$€]\s*[\d,]{4,7})[^.\n]{0,60}\binternational\b", course_specific_text, re.I)
             )
             if not (_has_intl_fee_on_page and has_ft_anywhere):
                 excluded.append("domestic_only")
 
     if (re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I)) or (
-        _PART_TIME_ONLY_RE.search(page_text) and not has_ft_anywhere
+        _PART_TIME_ONLY_RE.search(course_specific_text) and not has_ft_anywhere
     ) or (
         values.get("study_load") == "Part Time"
-        and re.search(r"\bpart[ -]*time\b", page_text, re.I)
+        and re.search(r"\bpart[ -]*time\b", course_specific_text, re.I)
         and not has_ft_anywhere
     ):
         excluded.append("part_time_only")
@@ -399,15 +441,16 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         excluded.append("online_only")
 
     # ── 2. Eligibility confirmation (structured OR promoted/page-verified) ───
-    if "domestic_only" not in excluded:
+    if "domestic_only" not in excluded and "requires_uk_registration_workplace" not in excluded:
         structured_market_ok = bool(re.fullmatch(
             r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
             market.strip(), re.I,
         ))
+        _fee_ev_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
         page_intl_ok = (
             not market.strip()
             and values.get("international_eligible") is not False
-            and bool(re.search(r"\binternational\b", text("international_fee") or page_text, re.I))
+            and bool(re.search(r"\binternational\b", _fee_ev_txt or course_specific_text, re.I))
         )
         if not (structured_market_ok or page_intl_ok):
             reasons.append("eligibility_unconfirmed")

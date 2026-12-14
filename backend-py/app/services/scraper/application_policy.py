@@ -158,16 +158,28 @@ def re_sign_verified_normalization(row) -> bool:
 
 
 def apply_policy(row):
-    """No publication, deletion, or release from a hold without a new proof."""
+    """Promote rows whose offering fields all verify against the official page
+    to `pending` automatically; hold with `staff_confirmation_required` only
+    when explicit judgement-call reason codes (`application_pending_reason_codes`)
+    are present."""
     decision = assess(row)
     if getattr(row, "status", None) in {"approved", "published"}:
         return decision
-    if decision["bucket"] == "staged" and getattr(row, "status", None) in {HOLD, EXCLUDED}:
-        extra = (getattr(row, "extraction_method", None) or {}).get("application_pending_reason_codes") or []
-        decision = {**decision, "bucket": "held", "reason_codes": list(dict.fromkeys([
-            "staff_confirmation_required", *extra,
-        ]))}
     methods = dict(getattr(row, "extraction_method", None) or {})
+    extra = list(methods.get("application_pending_reason_codes") or [])
+    if decision["bucket"] == "staged":
+        if extra:
+            decision = {**decision, "bucket": "held", "reason_codes": list(dict.fromkeys([
+                "staff_confirmation_required", *extra,
+            ]))}
+        elif getattr(row, "status", None) in {HOLD, EXCLUDED}:
+            row.status = "pending"
+            row.auto_publish_status = "review"
+            row.pub_decision = "needs_review"
+            row.eligibility_status = "eligible"
+            row.eligibility_reason = None
+            row.pub_decision_reason = None
+            row.rejection_reason = None
     methods["application_eligibility"] = decision
     row.extraction_method = methods
     if decision["bucket"] != "staged":
@@ -179,7 +191,6 @@ def apply_policy(row):
         row.eligibility_reason = ", ".join(decision["reason_codes"])
         row.pub_decision_reason = row.eligibility_reason
         row.rejection_reason = row.eligibility_reason
-    # A verified receipt does not itself promote/release an existing held row.
     return decision
 
 

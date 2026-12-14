@@ -445,7 +445,7 @@ async def investigate(thread_id: str, turn_id: str):
                     live_dec = _assess_held(hr)
                     if live_dec.get("bucket") == "staged":
                         extra = em.get("application_pending_reason_codes") or []
-                        codes = list(dict.fromkeys(["staff_confirmation_required", *extra]))
+                        codes = list(dict.fromkeys(["staff_confirmation_required", *extra])) if extra else ["verified_ready_for_pending"]
                     else:
                         codes = live_dec.get("reason_codes") or None
                         if not codes:

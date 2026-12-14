@@ -1181,16 +1181,14 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 ae = em.get("application_eligibility") if isinstance(em.get("application_eligibility"), dict) else {}
                 was_changed_hold = ae.get("reason_codes") == ["offering_changed_since_verification"]
                 if row_changed or was_changed_hold:
-                    resigned = re_sign_verified_normalization(r)
-                    if resigned and was_changed_hold and r.id in downgraded_from_pending_ids and r.status == "needs_confirmation":
-                        if av.get("bucket") == "staged":
-                            r.status = "pending"
-                            r.auto_publish_status = "review"
-                            r.pub_decision = "needs_review"
-                            r.eligibility_status = "eligible"
-                            r.eligibility_reason = None
-                            r.rejection_reason = None
-                            counts["pending_restored"] += 1
+                    re_sign_verified_normalization(r)
+                # Auto-promote any held row whose offering fields all verify cleanly
+                # against the official page with no judgement-call reason codes.
+                if r.status in ("needs_confirmation", "held"):
+                    from app.services.scraper.application_policy import apply_policy
+                    dec_norm = apply_policy(r)
+                    if dec_norm["bucket"] == "staged" and r.status == "pending":
+                        counts["pending_restored"] += 1
 
             # Second dedupe pass after location normalisation so rows that converged
             # onto the same (course_page, campus) are also deduplicated cleanly.
