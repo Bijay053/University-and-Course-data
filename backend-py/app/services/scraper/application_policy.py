@@ -103,8 +103,10 @@ def assess(row):
         age = (datetime.now(timezone.utc) - checked).total_seconds()
         same_values = (values_of(proof["values"]) == values_of(row)
                        and proof.get("offering_metadata", {}) == offering_metadata(row))
+        # Allow up to 14 days between verification and staff approval so
+        # multi-day / weekend reviews remain approvable without false 422s.
         if not (valid and same_source and proof["university_id"] == row.university_id
-                and proof["version"] == VERSION and -60 <= age <= 86400):
+                and proof["version"] == VERSION and -60 <= age <= 14 * 86400):
             return result
         if not same_values:
             return {**result, "reason_codes": ["offering_changed_since_verification"],
