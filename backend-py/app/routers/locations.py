@@ -34,7 +34,50 @@ _COUNTRY_TO_ISO2: dict[str, str] = {
     "germany": "de",
     "france": "fr",
     "netherlands": "nl",
+    "poland": "pl",
+    "ireland": "ie",
+    "united arab emirates": "ae",
+    "uae": "ae",
+    "egypt": "eg",
+    "spain": "es",
+    "italy": "it",
+    "hong kong": "hk",
+    "japan": "jp",
+    "south korea": "kr",
+    "vietnam": "vn",
+    "indonesia": "id",
+    "thailand": "th",
+    "kazakhstan": "kz",
+    "morocco": "ma",
+    "ghana": "gh",
+    "kenya": "ke",
+    "south africa": "za",
 }
+
+
+def _infer_city_and_country(
+    display_name: str,
+    default_country: str | None,
+) -> tuple[str | None, str | None]:
+    """Infer (city, country) for a synced campus token from its name and parent university country."""
+    cleaned = (display_name or "").strip()
+    if not cleaned:
+        return None, None
+    low = cleaned.lower()
+    if any(s in low for s in _SKIP_TOKENS):
+        return None, None
+    # If the token itself is a country (e.g. "Poland", "Singapore", "Malaysia"),
+    # store it as country rather than mislabeling it under the parent university's country.
+    if low in _COUNTRY_TO_ISO2:
+        return None, cleaned
+    fallback_country = (
+        default_country.strip()
+        if (default_country and default_country.strip().lower() not in ("", "unknown"))
+        else None
+    )
+    if low == "city of london":
+        return "London", fallback_country
+    return cleaned, fallback_country
 
 
 def _country_iso2(raw: str | None) -> str | None:
@@ -141,16 +184,28 @@ async def sync_locations(
         ).scalars().all()
     }
 
+    uni = await db.get(University, university_id)
+    default_country = uni.country if uni else None
+
     added, updated = 0, 0
     for name, count in token_counts.items():
+        inferred_city, inferred_country = _infer_city_and_country(name, default_country)
         if name in existing:
-            existing[name].course_count = count
+            loc = existing[name]
+            loc.course_count = count
+            if not loc.is_verified:
+                if not (loc.city or "").strip() and inferred_city:
+                    loc.city = inferred_city
+                if not (loc.country or "").strip() and inferred_country:
+                    loc.country = inferred_country
             updated += 1
         else:
             db.add(
                 UniversityLocation(
                     university_id=university_id,
                     display_name=name,
+                    city=inferred_city,
+                    country=inferred_country,
                     course_count=count,
                 )
             )
