@@ -102,7 +102,9 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Education & Social Work",
         (
-            "education", "teaching", "early childhood", "social work",
+            "education", "teaching", "early childhood", "childhood",
+            "children and families", "children & families", "family studies",
+            "family support", "social work",
             "counselling", "counseling", "youth work", "community services",
             "tesol",
         ),
@@ -120,7 +122,8 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "media", "communication", "journalism", "public relations",
             "advertising", "film", "screen", "digital media", "broadcasting",
-            "publishing", "animation", "game design",
+            "publishing", "animation", "game design", "game art", "games art",
+            "video game",
         ),
     ),
     (

@@ -48,7 +48,17 @@ _DOMESTIC_ONLY_RE = re.compile(
     r"\b(?:home|domestic|uk(?:\s*/\s*eu)?)\s+(?:students?|applicants?)?\s*only\b"
     r"|\bnot\s+(?:available|open|eligible)\s+(?:to|for)\s+international\b"
     r"|\binternational\s+(?:students?|applicants?)?\s*(?:are\s+)?(?:not\s+eligible|not\s+accepted|not\s+available|not\s+open|ineligible|cannot\s+apply)\b"
-    r"|\bfor\s+uk(?:\s*/\s*eu)?\s+students?\s+only\b",
+    r"|\bfor\s+uk(?:\s*/\s*eu)?\s+students?\s+only\b"
+    r"|\b(?:does\s+not|cannot|unable\s+to|will\s+not)\s+(?:sponsor|offer)\s+(?:a\s+)?student\s+(?:route\s+)?visas?\b"
+    r"|\bnot\s+eligible\s+for\s+(?:a\s+)?(?:uk\s+)?student\s+(?:route\s+)?visas?\b",
+    re.I,
+)
+_PARTNER_COLLEGE_LOC_RE = re.compile(
+    r"\b(?:college|centre\s+for|center\s+for|academy|learning\s+centre|training\s+hub)\b",
+    re.I,
+)
+_PARTNER_COLLEGE_TEXT_RE = re.compile(
+    r"\bdelivered\s+(?:at|by|through|in\s+partnership\s+with)\b[^.\n]{0,120}\bpartner\s+(?:college|institution|provider)\b",
     re.I,
 )
 _PART_TIME_ONLY_RE = re.compile(
@@ -346,6 +356,21 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         and not re.search(r"\binternational\s+(?:tuition\s+)?fees?\b", page_text, re.I)
     ):
         excluded.append("domestic_only")
+    else:
+        # Partner-college / external centre delivery: usually domestic-only unless
+        # the official page explicitly confirms international full-time on-campus availability.
+        _loc_val = str(values.get("course_location") or "")
+        _is_partner = bool(
+            (_loc_val and _PARTNER_COLLEGE_LOC_RE.search(_loc_val))
+            or _PARTNER_COLLEGE_TEXT_RE.search(page_text)
+        )
+        if _is_partner:
+            _has_intl_fee_on_page = bool(
+                re.search(r"\binternational\b[^.\n]{0,80}(?:[£$€]\s*[\d,]{4,7}|tuition\s+fee)", page_text, re.I)
+                or re.search(r"(?:[£$€]\s*[\d,]{4,7})[^.\n]{0,60}\binternational\b", page_text, re.I)
+            )
+            if not (_has_intl_fee_on_page and has_ft_anywhere):
+                excluded.append("domestic_only")
 
     if (re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I)) or (
         _PART_TIME_ONLY_RE.search(page_text) and not has_ft_anywhere

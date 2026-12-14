@@ -59,13 +59,43 @@ def _has_explicit_term_param(url: str | None) -> bool:
     return bool(re.search(r"[?&](?:term|year|entry|session|academic_year)=20\d{2}", url, re.I))
 
 
-async def retire_superseded_placeholders(db, university_id: int) -> int:
-    """Retire empty held placeholders AND older-term/bare-URL duplicates when a newer-term
-    populated row exists for the same course page across all universities.
+def _effective_page_key(row) -> str:
+    em = getattr(row, "extraction_method", None)
+    av = em.get("application_verification") if isinstance(em, dict) else None
+    verified_url = av.get("verified_source_url") if isinstance(av, dict) else None
+    return base_course_page_key(verified_url or getattr(row, "course_website", None))
 
-    Treats ?term= / year variants as the same course page.
-    Marks superseded rows as status='rejected' with reason 'superseded_by_newer_run'.
-    Never downgrades or retires a pending row in favor of a lower-confidence held row.
+
+def _norm_campus_key(loc: str | None) -> str:
+    return re.sub(r"\s+", " ", (loc or "").strip()).lower()
+
+
+def _completeness_score(r: ScrapedCourse) -> int:
+    score = 0
+    if r.international_fee is not None:
+        score += 2
+    if r.ielts_overall is not None:
+        score += 1
+    if r.duration is not None:
+        score += 1
+    if r.intake_months:
+        score += 1
+    if (r.course_location or "").strip():
+        score += 1
+    if re.search(r"\b(?:BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MEng|LLM|MBA|MRes|PGCE|PGCert|PGDip|PhD|EdD|MNurse|MSci)\b", r.course_name or "", re.I):
+        score += 1
+    return score
+
+
+async def retire_superseded_placeholders(db, university_id: int) -> int:
+    """Retire empty held placeholders, older-term/bare-URL duplicates, AND exact
+    same-page + same-campus duplicates across all universities.
+
+    Treats ?term= / year variants (and redirected canonical URLs) as the same course page.
+    Keeps one row per (course_page, campus) — preserving distinct campuses as separate
+    rows while retiring lower-ranked duplicates as status='rejected' ('superseded_by_newer_run').
+    Never downgrades or retires an approved/published row, and never retires a pending
+    row in favor of a lower-confidence held row.
     """
     rows = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == university_id,
@@ -74,7 +104,7 @@ async def retire_superseded_placeholders(db, university_id: int) -> int:
 
     by_base: dict[str, list[ScrapedCourse]] = {}
     for row in rows:
-        bkey = base_course_page_key(row.course_website)
+        bkey = _effective_page_key(row)
         if bkey:
             by_base.setdefault(bkey, []).append(row)
 
@@ -84,60 +114,85 @@ async def retire_superseded_placeholders(db, university_id: int) -> int:
         conf = 3 if st in ("approved", "published") else 2 if st in REVIEW else 1 if not is_empty_placeholder_row(r) else 0
         yr = _extract_row_term_year(r)
         has_term = 1 if _has_explicit_term_param(r.course_website) else 0
-        return (conf, yr, has_term, 1 if r.international_fee is not None else 0, r.id)
+        return (conf, yr, has_term, _completeness_score(r), r.id)
 
     retired = 0
+    retired_ids: set[int] = set()
+
+    def _mark_retired(row: ScrapedCourse, best: ScrapedCourse) -> None:
+        nonlocal retired
+        if row.id in retired_ids or row.status in ("approved", "published"):
+            return
+        old_status = row.status
+        row.status = "rejected"
+        row.rejection_reason = "superseded_by_newer_run"
+        em = dict(row.extraction_method or {})
+        em["retired_reason"] = "superseded_by_newer_run"
+        em["superseded_by_id"] = best.id
+        row.extraction_method = em
+        db.add(CourseAuditLog(
+            scraped_course_id=row.id,
+            field_key="status",
+            action="retire_superseded_placeholder",
+            old_value=old_status,
+            new_value="rejected",
+            reason="superseded_by_newer_run",
+            actor="system",
+        ))
+        retired_ids.add(row.id)
+        retired += 1
+
     for bkey, group in by_base.items():
         if len(group) < 2:
             continue
-        has_populated = any(not is_empty_placeholder_row(r) for r in group)
-        best = max(group, key=_rank)
+        # Pass A: within each (course_page, campus) subgroup, keep strictly ONE best row.
+        by_campus: dict[str, list[ScrapedCourse]] = {}
+        for r in group:
+            by_campus.setdefault(_norm_campus_key(r.course_location), []).append(r)
+
+        for ckey, cgroup in by_campus.items():
+            if len(cgroup) < 2:
+                continue
+            best_c = max(cgroup, key=_rank)
+            for row in cgroup:
+                if row.id == best_c.id or row.status in ("approved", "published"):
+                    continue
+                if _rank(best_c)[0] >= _rank(row)[0]:
+                    _mark_retired(row, best_c)
+
+        # Pass B: across the whole base course page (empty placeholder, held vs pending,
+        # older-term vs newer-term, or blank-campus duplicate vs populated campus).
+        alive = [r for r in group if r.id not in retired_ids]
+        if len(alive) < 2:
+            continue
+        has_populated = any(not is_empty_placeholder_row(r) for r in alive)
+        best = max(alive, key=_rank)
         best_conf = _rank(best)[0]
         best_yr = _extract_row_term_year(best)
         best_has_term = _has_explicit_term_param(best.course_website)
-        for row in group:
-            if row.id == best.id:
-                continue
-            if row.status in ("approved", "published"):
+        best_has_loc = bool(_norm_campus_key(best.course_location))
+        for row in alive:
+            if row.id == best.id or row.status in ("approved", "published"):
                 continue
             row_empty = is_empty_placeholder_row(row)
             row_conf = _rank(row)[0]
             row_yr = _extract_row_term_year(row)
             row_has_term = _has_explicit_term_param(row.course_website)
+            row_blank_loc = not _norm_campus_key(row.course_location)
 
-            # Case 1: Empty placeholder superseded by any populated row.
             should_retire = row_empty and has_populated
-            # Case 2: Any held/needs_confirmation row on the same base course page
-            # as an already-pending/approved/published row is a duplicate and must
-            # be retired so staff confirmation never creates duplicate pending rows.
-            if not should_retire and best_conf >= 2 and row_conf <= 1:
+            if not should_retire and best_conf >= 2 and row_conf <= 1 and (row_blank_loc or _norm_campus_key(row.course_location) == _norm_campus_key(best.course_location)):
                 should_retire = True
-            # Case 3: Older-term or bare-URL duplicate superseded by a newer-term row
-            # of equal or higher confidence (never retire pending in favor of held).
             if not should_retire and best_conf >= row_conf and best_conf >= 1:
                 if best_yr > row_yr and best_yr >= 2026:
                     should_retire = True
                 elif best_yr == row_yr and best_has_term and not row_has_term and best.id > row.id:
                     should_retire = True
-            if not should_retire:
-                continue
-            old_status = row.status
-            row.status = "rejected"
-            row.rejection_reason = "superseded_by_newer_run"
-            em = dict(row.extraction_method or {})
-            em["retired_reason"] = "superseded_by_newer_run"
-            em["superseded_by_id"] = best.id
-            row.extraction_method = em
-            db.add(CourseAuditLog(
-                scraped_course_id=row.id,
-                field_key="status",
-                action="retire_superseded_placeholder",
-                old_value=old_status,
-                new_value="rejected",
-                reason="superseded_by_newer_run",
-                actor="system",
-            ))
-            retired += 1
+                elif row_blank_loc and best_has_loc:
+                    should_retire = True
+            if should_retire:
+                _mark_retired(row, best)
+
     if retired:
         await db.flush()
     return retired

@@ -969,13 +969,34 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             action["jobId"] = result.job_id
         elif action["kind"] == "normalize_review":
             import re as _re
-            from app.models import CourseAuditLog
+            from app.models import CourseAuditLog, University
             from app.services.scraper.application_inventory import retire_superseded_placeholders
             from app.services.scraper.application_policy import re_sign_verified_normalization
             from app.services.scraper.category import classify_category
             from app.services.scraper.course_name_cleaner import normalize_course_name_casing
             from app.services.scraper.extractors.degree_level import classify_degree_level
             from app.services.scraper.field_normalizers import normalize_multi_campus_location
+
+            uni_row = await db.get(University, job.university_id)
+            uni_name_lc = (uni_row.name or "").strip().lower() if uni_row else ""
+            uni_city_clean = (uni_row.city or "").strip() if uni_row and uni_row.city else ""
+            _UNI_OF_RE = _re.compile(r"^(?:the\s+)?university\s+of\s+([A-Z][a-zA-Z\s'-]{1,40})$", _re.I)
+
+            def _normalize_uni_name_location(loc: str) -> str:
+                s = _re.sub(r"\s+", " ", (loc or "").strip())
+                if not s:
+                    return s
+                sl = s.lower()
+                if uni_name_lc and (sl == uni_name_lc or sl == f"the {uni_name_lc}" or f"the {sl}" == uni_name_lc):
+                    if uni_city_clean:
+                        return uni_city_clean
+                    m_u = _UNI_OF_RE.match(s)
+                    if m_u:
+                        return m_u.group(1).strip()
+                m_u = _UNI_OF_RE.match(s)
+                if m_u and uni_city_clean and m_u.group(1).strip().lower() == uni_city_clean.lower():
+                    return uni_city_clean
+                return s
 
             retired_dups = await retire_superseded_placeholders(db, job.university_id)
             rev_rows = (await db.execute(
@@ -1072,14 +1093,15 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                     counts["dual_award_fixed"] += 1
                     row_changed = True
 
-                # 3. Multi-campus location normalisation
+                # 3. University-name & multi-campus location normalisation
                 if r.course_location:
-                    norm_loc = normalize_multi_campus_location(r.course_location)
+                    loc_step1 = _normalize_uni_name_location(r.course_location)
+                    norm_loc = normalize_multi_campus_location(loc_step1)
                     if norm_loc and norm_loc != r.course_location:
                         db.add(CourseAuditLog(
                             scraped_course_id=r.id, field_key="course_location",
                             action="assistant_normalize_review", old_value=r.course_location,
-                            new_value=norm_loc, reason="Multi-campus location normalised", actor=actor_id_str,
+                            new_value=norm_loc, reason="Location normalised (university name / multi-campus)", actor=actor_id_str,
                         ))
                         r.course_location = norm_loc
                         counts["location_normalised"] += 1
@@ -1170,6 +1192,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                             r.eligibility_reason = None
                             r.rejection_reason = None
                             counts["pending_restored"] += 1
+
+            # Second dedupe pass after location normalisation so rows that converged
+            # onto the same (course_page, campus) are also deduplicated cleanly.
+            if counts["location_normalised"]:
+                await db.flush()
+                extra_retired = await retire_superseded_placeholders(db, job.university_id)
+                counts["superseded_retired"] += extra_retired
 
             parts = [f"{k.replace('_', ' ')}: {v}" for k, v in counts.items() if v]
             action["state"] = "completed"

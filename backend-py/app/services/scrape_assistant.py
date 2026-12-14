@@ -337,7 +337,8 @@ async def investigate(thread_id: str, turn_id: str):
             # degree fixes, £0 -> TBC, deposit cleanup, and acronym casing from chat.
             if re.search(
                 r"\b(?:normali[sz]e\s+(?:review|courses?|rows?|locations?|names?|casing)|"
-                r"dedupe\s+(?:older|term|bare|duplicate|rows?|courses?)|"
+                r"dedup(?:e|licate)?\b|"
+                r"(?:remove|merge|clean\s*up|fix)\s+(?:all\s+|the\s+)?duplicates?\b|"
                 r"dual[- ]?award|multi[- ]?campus|name\s+casing|"
                 r"fee\s+0|tbc\s+by\s+university|deposit\s+fee|"
                 r"category\s+[\"']?other[\"']?|clean\s*up\s+(?:review|held|pending)\s+(?:rows?|courses?|issues?))\b",
