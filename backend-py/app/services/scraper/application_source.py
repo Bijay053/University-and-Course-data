@@ -67,7 +67,11 @@ _PARTNER_COLLEGE_TEXT_RE = re.compile(
 # course-specific proof that a part-time / workplace course is full-time or open to
 # international students.
 _GENERIC_FEE_BOILERPLATE_RE = re.compile(
-    r"\bthe\s+standard\s+(?:tuition\s+)?fee\s+for\s+full[- ]?time\s+international\s+students\s+enrolling\s+on\b[^.\n]{0,160}\.",
+    r"(?:"
+    r"\bthe\s+standard\s+(?:tuition\s+)?fee\s+for\s+full[- ]?time\s+international\s+students\s+enrolling\s+on\b[^.\n]{0,180}\."
+    r"|\b(?:our\s+)?standard\s+(?:annual\s+)?(?:full[- ]?time\s+)?international\s+(?:tuition\s+)?fees?\s+for\s+"
+    r"(?:undergraduate|postgraduate|taught|full[- ]?time|ma|msc|mba|ba|bsc)\b[^.\n]{0,180}\."
+    r")",
     re.I,
 )
 # Existing UK professional registration required on entry (post-registration courses),
@@ -415,6 +419,10 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
                 excluded.append("domestic_only")
 
     if (re.search(r"\bpart[ -]*time\b", load, re.I) and not re.search(r"\bfull[ -]*time\b", load, re.I)) or (
+        re.search(r"\bpart[ -]*time\b", mode, re.I)
+        and not re.search(r"\bfull[ -]*time\b", mode, re.I)
+        and not has_ft_anywhere
+    ) or (
         _PART_TIME_ONLY_RE.search(course_specific_text) and not has_ft_anywhere
     ) or (
         values.get("study_load") == "Part Time"
@@ -478,7 +486,8 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
 
     if "part_time_only" not in excluded:
         structured_load_ok = bool(re.search(r"\bfull[ -]*time\b", load, re.I))
-        ft_haystack = " ".join((load, mode, text("duration"), text("international_fee"), page_text))
+        _ft_fee_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
+        ft_haystack = " ".join((load, mode, text("duration"), _ft_fee_txt, course_specific_text))
         page_ft_ok = (
             values.get("study_load") in ("Full Time", None)
             and bool(re.search(r"\bfull[ -]*time\b", ft_haystack, re.I))

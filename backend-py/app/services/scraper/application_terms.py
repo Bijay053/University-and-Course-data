@@ -11,14 +11,18 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
-_TERM_KEYS = {"term", "year", "entry", "session", "year-of-entry", "entry-year"}
+_TERM_KEYS = {
+    "term", "year", "entry", "session", "year-of-entry", "entry-year",
+    "entry_year", "entryyear", "academic-year", "academic_year", "academicyear",
+    "start-year", "start_year", "startyear", "intake", "intake-year", "intake_year",
+}
 _YEAR = re.compile(r"\b(20\d{2})(?:\s*[-/]\s*(?:20)?(\d{2}))?\b")
 _MONTHS = {name.lower(): i for i, name in enumerate(calendar.month_name) if name}
 _MONTH_PATTERN = "|".join(_MONTHS)
 _DATED_MONTH = re.compile(rf"\b({_MONTH_PATTERN})\s+(20\d{{2}})\b", re.I)
 _ISO = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
 _START_LABEL = re.compile(r"^(?:start dates?|intakes?|starts|entry dates?)\s*:?\s*$", re.I)
-_ENTRY_LABEL = re.compile(r"year.of.entry|entry.year|academic.year|start.year|term|session", re.I)
+_ENTRY_LABEL = re.compile(r"year.of.entry|entry.year|academic.year|start.year|intake.year|term|session", re.I)
 
 
 class TermConflict(ValueError):
@@ -35,6 +39,24 @@ def academic_term(value):
     return f"{year}-{match[2]}" if match[2] else str(year)
 
 
+def _label_term(value):
+    """Extract an academic term from a short control label like '2027/28 entry' or 'September 2027'."""
+    s = str(value or "").strip()
+    if not s or len(s) > 64:
+        return None
+    exact = academic_term(s)
+    if exact:
+        return exact
+    matches = list(_YEAR.finditer(s))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    year = int(m[1])
+    if m[2] and int(m[2]) != (year + 1) % 100:
+        return None
+    return f"{year}-{m[2]}" if m[2] else str(year)
+
+
 def url_term(url):
     terms = {academic_term(v) for k, v in parse_qsl(urlsplit(url).query)
              if k.lower() in _TERM_KEYS and academic_term(v)}
@@ -44,13 +66,20 @@ def url_term(url):
 
 
 _PATH_TERM_RE = re.compile(r"/(20\d{2}(?:[-/]\d{2})?)(?=/|$)")
+_SLUG_TERM_RE = re.compile(r"-(20\d{2}(?:-\d{2})?)$")
 
 
 def _path_term(url):
     parts = urlsplit(url)
-    matches = _PATH_TERM_RE.findall(parts.path or "")
+    path = (parts.path or "").rstrip("/")
+    matches = _PATH_TERM_RE.findall(path)
     for raw in reversed(matches):
         t = academic_term(raw)
+        if t:
+            return t
+    m_slug = _SLUG_TERM_RE.search(path)
+    if m_slug:
+        t = academic_term(m_slug.group(1))
         if t:
             return t
     return None
@@ -59,6 +88,7 @@ def _path_term(url):
 def _course_identity(url):
     parts = urlsplit(url)
     norm_path = _PATH_TERM_RE.sub("/<term>", parts.path.rstrip("/"))
+    norm_path = _SLUG_TERM_RE.sub("-<term>", norm_path)
     return (parts.hostname, norm_path,
             sorted((k, v) for k, v in parse_qsl(parts.query) if k.lower() not in _TERM_KEYS))
 
@@ -149,12 +179,12 @@ def term_context(html, url):
         target = urljoin(url, raw) if raw_is_url else url
         term = (url_term(target) or _path_term(target)) if raw_is_url else None
         if node.name == "option" and is_selector and not term:
-            term = academic_term(node.get_text(" ", strip=True)) or academic_term(raw)
+            term = _label_term(node.get_text(" ", strip=True)) or _label_term(raw)
             if term and owner.get("name") and owner.get("name").lower() in _TERM_KEYS:
                 parts = urlsplit(url)
                 pairs = [(k, v) for k, v in parse_qsl(parts.query)
                          if k.lower() != owner["name"].lower()]
-                target = urlunsplit(parts._replace(query=urlencode(pairs + [(owner["name"], raw)])))
+                target = urlunsplit(parts._replace(query=urlencode(pairs + [(owner["name"], raw or term)])))
         if not term or _course_identity(target) != _course_identity(url):
             continue
         # URL-bearing term radios/tabs/links need no provider-specific selector ID.
