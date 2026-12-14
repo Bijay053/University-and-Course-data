@@ -884,7 +884,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
         )
         period_pattern = {
-            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
+            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|academic\s+year|20\d{2}/2\d|\b2\d/2\d\b|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
             "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
             "Per Semester": r"\bper semester\b",
         }.get(values.get("fee_term") or "Annual", r"(?!)")

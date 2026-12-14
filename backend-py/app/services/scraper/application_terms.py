@@ -250,13 +250,27 @@ def validate_term(html, url, values, evidence=(), *, today=None):
     if not context["has_terms"]:
         return context
     term = context["selected"]
+    fee_year = values.get("fee_year")
+    if not term and context["offered"]:
+        # When an already-fetched page lists term links without an explicit HTML
+        # `selected` attribute, resolve the term unambiguously if fee_year matches
+        # a single offered term or only one term is offered.
+        offered_terms = sorted(context["offered"].keys())
+        if fee_year is not None:
+            fy_str = str(fee_year).removesuffix(".0")
+            matched = [t for t in offered_terms if t[:4] == fy_str]
+            if len(matched) == 1:
+                term = matched[0]
+        if not term and len(offered_terms) == 1:
+            term = offered_terms[0]
+        if term:
+            context = {**context, "selected": term}
     if not term:
         raise TermConflict("selected_entry_term_unconfirmed")
     target = next_intake(values, evidence, today=today)
     explicit = _has_explicit_intake_dates(values, evidence)
     if not _term_covers_intakes(context, target, values, has_explicit_date=explicit):
         raise TermConflict("fee_intake_term_conflict")
-    fee_year = values.get("fee_year")
     if fee_year is None or str(fee_year).removesuffix(".0") != term[:4]:
         raise TermConflict("fee_year_term_conflict")
     context["target"] = target

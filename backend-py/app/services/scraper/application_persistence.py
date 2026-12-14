@@ -2,11 +2,30 @@
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
 from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
+
+_BOT_WALL_RE = re.compile(
+    r"(?:\b(?:403|429|503)\b|forbidden|too\s+many\s+requests|rate\s*limit|"
+    r"cloudflare|bot\s*(?:wall|protection|challenge)|challenge\s*(?:page|shell)|"
+    r"access\s+denied|just\s+a\s+moment|attention\s+required)",
+    re.I,
+)
+
+
+def _is_bot_wall_or_rate_limit_error(exc: BaseException) -> bool:
+    """Return True when a live re-check was blocked by 403/429/503 or a bot wall."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None) if resp is not None else None
+    if status in (403, 429, 503):
+        return True
+    return bool(_BOT_WALL_RE.search(f"{type(exc).__name__}: {exc}"))
 
 
 def _load_live_uni_config(uni, home: str = ""):
@@ -383,6 +402,22 @@ async def verify_row(db, row, home, *, actor):
                 seen=seen_ev,
             )
     except Exception as exc:
+        if _is_bot_wall_or_rate_limit_error(exc) and isinstance(methods.get("application_verification"), dict):
+            logging.getLogger(__name__).warning(
+                "Application row re-check hit bot wall/rate limit (%s) — treating as non-fatal and preserving existing proof",
+                type(exc).__name__,
+            )
+            methods["application_recheck_deferred"] = {
+                "type": type(exc).__name__,
+                "reason": str(exc)[:600],
+                "non_fatal": True,
+            }
+            row.extraction_method = methods
+            decision = {**apply_policy(row), "recheck_deferred": True}
+            db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
+                action="application_eligibility_recheck_deferred", old_value=old_status, new_value=row.status,
+                reason=json.dumps(decision, default=str), actor=actor))
+            return decision
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
         methods["application_source_failure"] = {"type": type(exc).__name__, "reason": str(exc)[:600]}
