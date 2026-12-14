@@ -379,7 +379,8 @@ async def run_repair(db: AsyncSession, runtime_job_id: str) -> dict:
             staged = await stage_course(db, scrape_job_id=runtime_job_id,
                 university_id=uni.id, course_name=course.name,
                 payload=payload, evidence=res.get("evidence"), source_url=url,
-                targeted_retry=True, preserve_existing=True, reuse_pending=True)
+                targeted_retry=True, preserve_existing=True, reuse_pending=True,
+                fetched_html=res.get("_fetched_html"))
             if staged.saved:
                 summary["staged"] += 1
             else:
