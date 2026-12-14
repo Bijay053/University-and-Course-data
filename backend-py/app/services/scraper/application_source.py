@@ -452,7 +452,28 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             and values.get("international_eligible") is not False
             and bool(re.search(r"\binternational\b", _fee_ev_txt or course_specific_text, re.I))
         )
-        if not (structured_market_ok or page_intl_ok):
+        # UK PGCE with QTS (school-based teacher training, excluding International PGCE / iPGCE)
+        # requires explicit international eligibility / Student visa confirmation rather than
+        # generic boilerplate fee text.
+        _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
+        _is_uk_pgce_qts = bool(
+            re.search(r"\bpgce\b", _title_and_url, re.I)
+            and not re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I)
+            and (
+                re.search(r"\bqts\b|qualified\s+teacher\s+status", _title_and_url, re.I)
+                or re.search(r"\bqualified\s+teacher\s+status\b|\bregional\s+training\s+hubs?\b", page_text, re.I)
+            )
+            and re.search(r"\b(?:school[- ]based|school\s+placements?|placements?\s+(?:in|across)\s+schools?|gcse\s+grade)\b", page_text, re.I)
+        )
+        if _is_uk_pgce_qts:
+            _explicit_pgce_intl = bool(re.search(
+                r"\b(?:student\s+(?:route\s+)?visa|visa\s+sponsorship|"
+                r"international\s+(?:students?|applicants?)\s+(?:can|may|are\s+(?:welcome|eligible)\s+to)\s+apply)\b",
+                course_specific_text, re.I,
+            ))
+            if not _explicit_pgce_intl:
+                reasons.append("eligibility_unconfirmed")
+        elif not (structured_market_ok or page_intl_ok):
             reasons.append("eligibility_unconfirmed")
 
     if "part_time_only" not in excluded:
@@ -519,7 +540,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
 
     # ── 6. International tuition fee ─────────────────────────────────────────
     from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
-    fee = text("international_fee")
+    fee = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "").strip()
     amount = values.get("international_fee")
     # Check structured multi-row scholarship/fee tables on the course page first
     # (preferred over broad prose matching so discounted/wrong-row/ambiguous figures are never used).
@@ -553,7 +574,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         amt_raw = f"{float(amount):g}"
         m_fee = re.search(
             rf"[^.\n]{{0,140}}(?:£|GBP|AUD|USD|EUR|\$)\s*(?:{re.escape(amt_int)}|{re.escape(amt_raw)})[^.\n]{{0,120}}",
-            page_text, re.I,
+            course_specific_text, re.I,
         )
         if m_fee and re.search(r"\b(?:international|overseas|tuition|fee)\b", m_fee.group(0), re.I):
             fee = m_fee.group(0).strip()

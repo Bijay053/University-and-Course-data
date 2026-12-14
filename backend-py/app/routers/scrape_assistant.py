@@ -335,6 +335,29 @@ async def response(thread, db, job_id=None):
                     if action["kind"] == "fix_fields":
                         action["_fixOutcomeVersion"] = FIX_OUTCOME_VERSION
                 changed = True
+            elif action["kind"] == "recheck_held":
+                live_task = _RECHECK_HELD_BY_ACTION.get(action["id"])
+                if live_task is not None and not live_task.done():
+                    pass  # actively running in this worker
+                elif service.now() - thread.updated_at > timedelta(seconds=45):
+                    meta = action.get("_recheckMeta")
+                    if isinstance(meta, dict) and meta.get("ids"):
+                        action["resultSummary"] = "Resuming verifier recheck after server restart..."
+                        action.pop("error", None)
+                        thread.updated_at = service.now()
+                        _spawn_recheck_held_task(
+                            thread.id, action["id"],
+                            int(meta["university_id"]),
+                            str(meta.get("home_url") or ""),
+                            str(meta.get("actor_label") or "assistant"),
+                            list(meta["ids"]),
+                            dict(meta.get("before_reasons") or {}),
+                        )
+                        changed = True
+                    elif service.now() - thread.updated_at > timedelta(minutes=3):
+                        action["state"] = "error"
+                        action["error"] = "Verifier recheck was interrupted by a server restart. Click Retry to run it again."
+                        changed = True
             elif service.now() - thread.updated_at > timedelta(minutes=3):
                 action["state"] = "error"
                 action["error"] = "Dispatch could not be confirmed. Check existing jobs before starting another correction."
@@ -1279,6 +1302,14 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             before_reasons = dict(action.get("_beforeReasons") or {})
             action["state"] = "running"
             action["resultSummary"] = f"Rechecking 0 / {len(ids)} held course(s)..."
+            action["progress"] = {"current": 0, "total": len(ids)}
+            action["_recheckMeta"] = {
+                "university_id": job.university_id,
+                "home_url": home_url,
+                "actor_label": actor_label,
+                "ids": ids,
+                "before_reasons": before_reasons,
+            }
             _recheck_bg_args = (thread.id, action_id, job.university_id, home_url, actor_label, ids, before_reasons)
         elif action["kind"] == "repair_catalogue":
             from app.routers.scrape import start_ai_repair
@@ -1295,9 +1326,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         thread.messages = deepcopy(messages)
         await db.commit()
         if _recheck_bg_args is not None:
-            _t = asyncio.create_task(_run_recheck_held_task(*_recheck_bg_args))
-            _RECHECK_HELD_TASKS.add(_t)
-            _t.add_done_callback(_RECHECK_HELD_TASKS.discard)
+            _spawn_recheck_held_task(*_recheck_bg_args)
     except Exception as exc:
         dispatch_error = (str(exc.detail) if isinstance(exc, HTTPException) and exc.status_code in {400, 403, 404, 409, 422}
                           else "This correction could not be confirmed. Check existing job progress before retrying.")
@@ -1314,6 +1343,34 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
 
 
 _RECHECK_HELD_TASKS: set[asyncio.Task] = set()
+_RECHECK_HELD_BY_ACTION: dict[str, asyncio.Task] = {}
+
+
+def _spawn_recheck_held_task(
+    thread_id: str,
+    action_id: str,
+    university_id: int,
+    home_url: str,
+    actor_label: str,
+    ids: list[int],
+    before_reasons: dict[str, int],
+) -> asyncio.Task:
+    existing = _RECHECK_HELD_BY_ACTION.get(action_id)
+    if existing is not None and not existing.done():
+        return existing
+    task = asyncio.create_task(_run_recheck_held_task(
+        thread_id, action_id, university_id, home_url, actor_label, ids, before_reasons,
+    ))
+    _RECHECK_HELD_TASKS.add(task)
+    _RECHECK_HELD_BY_ACTION[action_id] = task
+
+    def _cleanup(t: asyncio.Task) -> None:
+        _RECHECK_HELD_TASKS.discard(t)
+        if _RECHECK_HELD_BY_ACTION.get(action_id) is t:
+            _RECHECK_HELD_BY_ACTION.pop(action_id, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 async def _run_recheck_held_task(
@@ -1392,7 +1449,7 @@ async def _run_recheck_held_task(
                 after_reasons["recheck_error"] += 1
             finally:
                 checked += 1
-                if checked % 25 == 0 and checked < len(ids):
+                if (checked % 10 == 0 or checked == 1) and checked < len(ids):
                     try:
                         await _update_thread(
                             state="running",
