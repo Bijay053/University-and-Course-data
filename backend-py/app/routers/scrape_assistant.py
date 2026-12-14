@@ -969,7 +969,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             action["jobId"] = result.job_id
         elif action["kind"] == "normalize_review":
             import re as _re
-            from app.models import CourseAuditLog, University
+            from app.models import CourseAuditLog
             from app.services.scraper.application_inventory import retire_superseded_placeholders
             from app.services.scraper.application_policy import re_sign_verified_normalization
             from app.services.scraper.category import classify_category
@@ -977,9 +977,8 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             from app.services.scraper.extractors.degree_level import classify_degree_level
             from app.services.scraper.field_normalizers import normalize_multi_campus_location
 
-            uni_row = await db.get(University, job.university_id)
-            uni_name_lc = (uni_row.name or "").strip().lower() if uni_row else ""
-            uni_city_clean = (uni_row.city or "").strip() if uni_row and uni_row.city else ""
+            uni_name_lc = (uni.name or "").strip().lower() if uni else ""
+            uni_city_clean = (uni.city or "").strip() if uni and uni.city else ""
             _UNI_OF_RE = _re.compile(r"^(?:the\s+)?university\s+of\s+([A-Z][a-zA-Z\s'-]{1,40})$", _re.I)
 
             def _normalize_uni_name_location(loc: str) -> str:
