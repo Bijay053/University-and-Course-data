@@ -176,3 +176,43 @@ def test_classify_study_mode_ignores_accommodation_rooms_on_campus():
     """
     mode, snippet, _ = classify_study_mode(html)
     assert not snippet or "rooms on campus" not in snippet.lower()
+
+
+def test_filter_menu_mobile_id_does_not_trigger_selected_entry_term_unconfirmed():
+    from app.services.scraper.application_terms import term_context, validate_term
+    html = """
+    <html><body><main>
+      <h1>Financial Economics MSc</h1>
+      <select id="filterMenuMobile1" class="filterMenuMobile">
+        <option value="#about">About the course</option>
+        <option value="#careers">Careers</option>
+      </select>
+      <p>Start dates: January, March, May, July, November</p>
+    </main></body></html>
+    """
+    url = "https://www.example.ac.uk/courses/financial-economics"
+    ctx = term_context(html, url)
+    assert ctx["has_terms"] is False
+    assert validate_term(html, url, {"intake_months": ["January"], "fee_year": None})["has_terms"] is False
+
+
+def test_multi_term_page_picks_latest_term_and_only_holds_on_fee_conflict():
+    import pytest
+    from app.services.scraper.application_terms import TermConflict, validate_term
+    url = "https://www.example.ac.uk/courses/computing-msc"
+    html = f"""
+    <html><body><main>
+      <h1>Computing MSc</h1>
+      <label for="year">Year of entry</label>
+      <select id="year" name="year">
+        <option value="2026-27">2026-27</option>
+        <option value="2027-28">2027-28</option>
+      </select>
+      <h3>Start dates</h3><p>September 2026, January 2027, September 2027</p>
+    </main></body></html>
+    """
+    ctx = validate_term(html, url, {"intake_months": ["September"], "fee_year": 2027})
+    assert ctx["selected"] == "2027-28"
+    with pytest.raises(TermConflict, match="fee_year_term_conflict"):
+        validate_term(html, url, {"intake_months": ["September"], "fee_year": 2026})
+

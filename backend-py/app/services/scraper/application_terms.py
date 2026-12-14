@@ -22,7 +22,11 @@ _MONTH_PATTERN = "|".join(_MONTHS)
 _DATED_MONTH = re.compile(rf"\b({_MONTH_PATTERN})\s+(20\d{{2}})\b", re.I)
 _ISO = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
 _START_LABEL = re.compile(r"^(?:start dates?|intakes?|starts|entry dates?)\s*:?\s*$", re.I)
-_ENTRY_LABEL = re.compile(r"year.of.entry|entry.year|academic.year|start.year|intake.year|term|session", re.I)
+_ENTRY_LABEL = re.compile(
+    r"(?<![a-z])(?:year[-_\s]?of[-_\s]?entry|entry[-_\s]?year|academic[-_\s]?year|"
+    r"start[-_\s]?year|intake[-_\s]?year|entry[-_\s]?term|study[-_\s]?term|term|session)(?![a-z])",
+    re.I,
+)
 
 
 class TermConflict(ValueError):
@@ -165,7 +169,6 @@ def term_context(html, url):
         owner_id = " ".join(str(owner.get(k) or "") for k in ("id", "name", "aria-label", "class"))
         label = soup.find("label", attrs={"for": owner.get("id")}) if owner.get("id") else None
         is_selector = bool(_ENTRY_LABEL.search(owner_id + " " + (label.get_text(" ", strip=True) if label else "")))
-        has_selector = has_selector or is_selector
         raw = (
             node.get("href") if node.name == "a"
             else (node.get("data-href") or node.get("data-url") or node.get("value"))
@@ -245,33 +248,29 @@ def _has_explicit_intake_dates(values, evidence=()):
 
 
 def validate_term(html, url, values, evidence=(), *, today=None):
-    """Fail closed for a mixed fee/intake term, including offline snapshots."""
+    """Validate entry-term consistency; auto-select latest offered term when multiple
+    entry terms are listed without a pre-selected control, and hold only on genuine
+    fee/intake/redirect conflicts."""
     context = term_context(html, url)
     if not context["has_terms"]:
         return context
-    term = context["selected"]
-    fee_year = values.get("fee_year")
-    if not term and context["offered"]:
-        # When an already-fetched page lists term links without an explicit HTML
-        # `selected` attribute, resolve the term unambiguously if fee_year matches
-        # a single offered term or only one term is offered.
-        offered_terms = sorted(context["offered"].keys())
-        if fee_year is not None:
-            fy_str = str(fee_year).removesuffix(".0")
-            matched = [t for t in offered_terms if t[:4] == fy_str]
-            if len(matched) == 1:
-                term = matched[0]
-        if not term and len(offered_terms) == 1:
-            term = offered_terms[0]
-        if term:
-            context = {**context, "selected": term}
+    explicit_selected = context["selected"]
+    term = explicit_selected
     if not term:
-        raise TermConflict("selected_entry_term_unconfirmed")
+        if context["offered"]:
+            term = max(context["offered"].keys(), key=lambda t: (int(t[:4]), t))
+            context["selected"] = term
+        else:
+            return context
     target = next_intake(values, evidence, today=today)
     explicit = _has_explicit_intake_dates(values, evidence)
-    if not _term_covers_intakes(context, target, values, has_explicit_date=explicit):
+    if context["starts"] and not _term_covers_intakes(context, target, values, has_explicit_date=explicit):
         raise TermConflict("fee_intake_term_conflict")
-    if fee_year is None or str(fee_year).removesuffix(".0") != term[:4]:
+    fee_year = values.get("fee_year")
+    if fee_year is not None:
+        if str(fee_year).removesuffix(".0") != term[:4]:
+            raise TermConflict("fee_year_term_conflict")
+    elif explicit_selected and values.get("international_fee") is not None:
         raise TermConflict("fee_year_term_conflict")
     context["target"] = target
     return context
@@ -320,8 +319,14 @@ async def select_term_source(html, url, values, evidence, read, *, today=None):
             raise TermConflict("entry_term_redirect_conflict")
         if _term_covers_intakes(candidate_context, target, values, has_explicit_date=explicit):
             matches.append((candidate, resolved, candidate_context))
-    if len(matches) != 1:
+    if not matches:
         raise TermConflict("fee_intake_term_conflict")
+    if len(matches) > 1:
+        # Pick the latest term with published details rather than holding multi-intake courses.
+        matches.sort(
+            key=lambda m: (int((m[2].get("selected") or "0000")[:4]), m[2].get("selected") or ""),
+            reverse=True,
+        )
     return matches[0]
 
 
