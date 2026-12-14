@@ -328,6 +328,77 @@ def verify_central_international_eligibility(
     return None
 
 
+def extract_central_english_for_level(
+    central_sources: list[dict[str, Any]] | None,
+    home: str,
+    values: dict[str, Any],
+    course_page_text: str,
+) -> dict[str, Any] | None:
+    """Extract the university's central IELTS overall + component bands for the course's level (UG/PG/Doctorate)
+    when the course page does not publish its own IELTS score."""
+    if not central_sources:
+        return None
+    level, awards = infer_course_level_and_awards(values)
+    course_name = str(values.get("course_name") or "")
+    if not level:
+        return None
+    for src in central_sources:
+        if not isinstance(src, dict):
+            continue
+        kind = str(src.get("kind") or "auto").lower()
+        if kind not in ("auto", "english", "international", "admissions"):
+            continue
+        c_url = str(src.get("url") or "").strip()
+        c_html = str(src.get("html") or "")
+        if not c_html or not _is_official_central_url(c_url, home):
+            continue
+        soup = _clean_soup(c_html)
+        for block in _blocks_from_soup(soup):
+            if not _level_matches_text(block, level, awards):
+                continue
+            if not re.search(r"\bielts\b", block, re.I):
+                continue
+            if _exception_blocks_course(block, course_name):
+                continue
+            m_ov = re.search(
+                r"\bielts\b[^.\n]{0,60}?(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)",
+                block,
+                re.I,
+            )
+            if not m_ov:
+                continue
+            ov = float(m_ov.group(1))
+            if _course_page_contradicts_english(course_page_text, ov):
+                continue
+            out: dict[str, Any] = {
+                "ielts_overall": ov,
+                "evidence": {
+                    "value": block,
+                    "snippet": block[:400],
+                    "source_url": c_url,
+                    "promoted": True,
+                    "official_central_page": True,
+                    "method": "official_central_page:english_level_default",
+                },
+            }
+            m_band = re.search(
+                r"(?:\bno\s+(?:individual\s+)?(?:element|band|component|skill|section|sub[- ]?(?:score|test))[^.\n]{0,40}?"
+                r"(?:below|less\s+than|lower\s+than|under)\s*"
+                r"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than)\s*"
+                r"|\bminimum\s+(?:element|band|component)\s*)"
+                r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)",
+                block,
+                re.I,
+            )
+            if m_band:
+                b = float(m_band.group(1))
+                if b <= ov:
+                    for part in ("listening", "reading", "writing", "speaking"):
+                        out[f"ielts_{part}"] = b
+            return out
+    return None
+
+
 def verify_central_intakes(
     central_sources: list[dict[str, Any]] | None,
     home: str,

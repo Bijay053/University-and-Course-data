@@ -2,30 +2,11 @@
 import asyncio
 import json
 import logging
-import re
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
 from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
-
-_BOT_WALL_RE = re.compile(
-    r"(?:\b(?:403|429|503)\b|forbidden|too\s+many\s+requests|rate\s*limit|"
-    r"cloudflare|bot\s*(?:wall|protection|challenge)|challenge\s*(?:page|shell)|"
-    r"access\s+denied|just\s+a\s+moment|attention\s+required)",
-    re.I,
-)
-
-
-def _is_bot_wall_or_rate_limit_error(exc: BaseException) -> bool:
-    """Return True when a live re-check was blocked by 403/429/503 or a bot wall."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        resp = getattr(exc, "response", None)
-        status = getattr(resp, "status_code", None) if resp is not None else None
-    if status in (403, 429, 503):
-        return True
-    return bool(_BOT_WALL_RE.search(f"{type(exc).__name__}: {exc}"))
 
 
 def _load_live_uni_config(uni, home: str = ""):
@@ -52,6 +33,18 @@ def _load_live_uni_config(uni, home: str = ""):
 
 _CENTRAL_SOURCES_CACHE: dict[int, tuple[float, list[dict]]] = {}
 _CENTRAL_SOURCES_TTL_S = 900.0
+
+
+def _single_campus_city(uni) -> str | None:
+    """Return the university's city when the university has a single campus; None for multi-campus."""
+    city = str(getattr(uni, "city", None) or "").strip() if uni is not None else ""
+    if not city or len(city) > 60:
+        return None
+    if any(sep in city for sep in (",", "/", ";", "&")) or city.lower() in {
+        "multiple", "various", "multi-campus", "online", "unknown", "tbc", "n/a",
+    }:
+        return None
+    return city
 
 
 async def _resolve_central_sources(uni, uni_cfg, supplied: list[dict] | None = None) -> list[dict]:
@@ -139,7 +132,9 @@ async def check_candidate(
     uni = await db.get(University, university_id)
     uni_cfg = _load_live_uni_config(uni)
     resolved_central = await _resolve_central_sources(uni, uni_cfg, central_sources)
+    uni_city = _single_campus_city(uni)
     decl_out: dict = {}
+    resolved_out: dict = {}
     try:
         if not uni or not source_url:
             raise ValueError("Current official source missing")
@@ -171,6 +166,9 @@ async def check_candidate(
                 candidate_evidence=merged_ev,
                 central_sources=resolved_central or None,
                 staff_verified_fee=(methods.get("international_fee") == "staff_verified"),
+                central_checked=True,
+                uni_city=uni_city,
+                resolved_out=resolved_out,
             )
         else:
             proof = await asyncio.wait_for(
@@ -181,12 +179,15 @@ async def check_candidate(
                     central_sources=resolved_central or None,
                     uni_config=uni_cfg,
                     declarative_out=decl_out,
+                    central_checked=True,
+                    uni_city=uni_city,
+                    resolved_out=resolved_out,
                 ),
                 20,
             )
-        # Sync any values extracted by freshly loaded declarative YAML rules on live HTML
-        # so candidate values match proof["values"] and never trigger offering_changed_since_verification.
-        for k, v in (decl_out.get("payload") or {}).items():
+        # Sync any values extracted by freshly loaded declarative YAML rules or
+        # resolved central/TBC defaults so candidate values match proof["values"].
+        for k, v in {**(decl_out.get("payload") or {}), **resolved_out}.items():
             if hasattr(candidate, k):
                 setattr(candidate, k, v)
         candidate.extraction_method = {**methods, "application_verification": proof}
@@ -327,8 +328,10 @@ async def verify_row(db, row, home, *, actor):
     uni = await db.get(University, row.university_id) if getattr(row, "university_id", None) else None
     uni_cfg = _load_live_uni_config(uni, home=home)
     resolved_central = await _resolve_central_sources(uni, uni_cfg)
+    uni_city = _single_campus_city(uni)
     stored_candidate_ev = list(methods.get("application_candidate_evidence") or [])
     decl_out: dict = {}
+    resolved_out: dict = {}
     seen_ev: set[tuple[str, str, str]] = set()
     try:
         proof = await asyncio.wait_for(
@@ -339,11 +342,14 @@ async def verify_row(db, row, home, *, actor):
                 central_sources=resolved_central or None,
                 uni_config=uni_cfg,
                 declarative_out=decl_out,
+                central_checked=True,
+                uni_city=uni_city,
+                resolved_out=resolved_out,
             ),
             20,
         )
-        # Apply declarative rule values to non-approved rows so row matches the fresh proof.
-        decl_payload = decl_out.get("payload") or {}
+        # Apply declarative rule values and central/TBC resolved defaults to non-approved rows.
+        decl_payload = {**(decl_out.get("payload") or {}), **resolved_out}
         decl_evidence = decl_out.get("evidence") or []
         if decl_payload and row.status not in {"approved", "published"}:
             for k, v in decl_payload.items():
@@ -402,22 +408,6 @@ async def verify_row(db, row, home, *, actor):
                 seen=seen_ev,
             )
     except Exception as exc:
-        if _is_bot_wall_or_rate_limit_error(exc) and isinstance(methods.get("application_verification"), dict):
-            logging.getLogger(__name__).warning(
-                "Application row re-check hit bot wall/rate limit (%s) — treating as non-fatal and preserving existing proof",
-                type(exc).__name__,
-            )
-            methods["application_recheck_deferred"] = {
-                "type": type(exc).__name__,
-                "reason": str(exc)[:600],
-                "non_fatal": True,
-            }
-            row.extraction_method = methods
-            decision = {**apply_policy(row), "recheck_deferred": True}
-            db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
-                action="application_eligibility_recheck_deferred", old_value=old_status, new_value=row.status,
-                reason=json.dumps(decision, default=str), actor=actor))
-            return decision
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
         methods["application_source_failure"] = {"type": type(exc).__name__, "reason": str(exc)[:600]}

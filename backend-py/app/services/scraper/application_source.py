@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 from bs4 import BeautifulSoup
 
 from .application_central import (
+    extract_central_english_for_level,
     extract_table_fee_evidence,
     has_international_fee_table,
     infer_course_level_and_awards,
@@ -480,7 +481,22 @@ def _extract_intl_fulltime_table_row(
     return None
 
 
-def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: str = "", raw_text: str = "", central_sources=None, home: str = "", staff_verified_fee: bool = False):
+def _evaluate(
+    root,
+    name,
+    url,
+    values,
+    *,
+    candidate_evidence=None,
+    title_name: str = "",
+    raw_text: str = "",
+    central_sources=None,
+    home: str = "",
+    staff_verified_fee: bool = False,
+    central_checked: bool = False,
+    uni_city: str | None = None,
+    uni_recruits_international: bool = True,
+):
     page_text = _norm_ws(root.get_text(" ", strip=True))
     page_text_lc = page_text.casefold()
     raw_text_lc = raw_text.casefold() if raw_text else ""
@@ -488,7 +504,8 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     promoted = _promote_candidate_evidence(evidence, candidate_evidence, url, page_text_lc, raw_text_lc=raw_text_lc)
     evidence["course_name"] = [{"value": name or title_name, "snippet": name or title_name, "source_url": url}]
 
-    reasons, excluded = [], []
+    reasons, excluded, tbc_fields = [], [], []
+    resolved_updates: dict = {}
     # Only structured <dt>/<tr> multi-value conflicts trigger conflicting_sources.
     for field, entries in evidence.items():
         if len({_key(e["value"]) for e in entries if e["value"] and not e.get("promoted")}) > 1:
@@ -638,6 +655,17 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             )
             if central_intl_ev is not None:
                 evidence["student_market"] = [central_intl_ev]
+                promoted.add("student_market")
+            elif central_checked and not _has_structured_market_field and _is_standard_ft_oc and uni_recruits_international:
+                # Director rule: eligibility_unconfirmed must not mean "page silent".
+                # A standard full-time on-campus degree at an international-recruiting
+                # university counts as eligible unless there is a positive restriction.
+                evidence["student_market"] = [{
+                    "value": "International",
+                    "snippet": "Standard full-time on-campus degree at international-recruiting university (no domestic, online, part-time, apprenticeship, or registration restriction)",
+                    "source_url": url,
+                    "promoted": True,
+                }]
                 promoted.add("student_market")
             else:
                 reasons.append("eligibility_unconfirmed")
@@ -863,6 +891,9 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             and _intl_cell_not_closed
         ):
             tbc_fee_confirmed = True
+            tbc_fields.append("fee")
+            if str(values.get("fee_term") or "").strip().lower() != "tbc by university":
+                resolved_updates["fee_term"] = "TBC by university"
             if not evidence.get("international_fee"):
                 evidence["international_fee"] = [{
                     "value": "TBC by university",
@@ -884,7 +915,7 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             or (currency in ("AUD", "USD", "CAD", "NZD") and "$" in fee)
         )
         period_pattern = {
-            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|academic\s+year|20\d{2}/2\d|\b2\d/2\d\b|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
+            "Annual": r"\b(?:annual|per year|per annum|a year|p\.a\.|/year|standard tuition fee for full[ -]*time international|full[ -]*time|int_main_fee)\b",
             "Full Course": r"\b(?:full (?:course|programme|program)|total (?:course|programme|program)(?: tuition)? fee)\b",
             "Per Semester": r"\bper semester\b",
         }.get(values.get("fee_term") or "Annual", r"(?!)")
@@ -1045,16 +1076,145 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             if not has_ev_for_extra and not (re.search(extra_kw, extra_eng_haystack, re.I) and re.search(num_pat, extra_eng_haystack)):
                 reasons.append("english_unconfirmed")
 
+    # ── 9. Director rule: non-blocking "TBC by university" flags after checking
+    # both the course page AND the university's central fees/entry/English pages.
+    # Missing data must not block a student from applying; only positive
+    # restrictions or genuine conflicts hold or exclude.
+    if central_checked and not excluded and "conflicting_sources" not in reasons:
+        # Campus: use single-campus university city if available, otherwise TBC.
+        if "campus_unconfirmed" in reasons:
+            _has_structured_loc_conflict = bool(loc_text and "course_location" not in promoted and loc_val)
+            if not _has_structured_loc_conflict:
+                reasons = [r for r in reasons if r != "campus_unconfirmed"]
+                if uni_city and str(uni_city).strip():
+                    _city = str(uni_city).strip()
+                    resolved_updates["course_location"] = _city
+                    evidence["course_location"] = [{
+                        "value": _city,
+                        "snippet": f"Single-campus university city: {_city}",
+                        "source_url": url,
+                        "promoted": True,
+                    }]
+                else:
+                    tbc_fields.append("campus")
+                    evidence["course_location"] = [{
+                        "value": "TBC by university",
+                        "snippet": "Campus TBC by university (checked course and central pages)",
+                        "source_url": url,
+                        "promoted": True,
+                    }]
+
+        # Fee: if no genuine fee conflict (part-time/module/bursary/deposit/year mismatch/closed cell),
+        # leave fee blank with fee_term="TBC by university" and mark TBC.
+        if "fee_unconfirmed" in reasons:
+            _fee_has_disallowed_kind = bool(
+                fee and re.search(
+                    r"\b(?:part[ -]*time|deposit|bursary|payment\s+from\s+the\s+government|"
+                    r"government\s+payment|nhs\s+learning\s+support|stipend|minimum\s+payment)\b"
+                    r"|\bper\s+(?:\d+[- ]credits?\s+)?(?:module|credit|unit)\b",
+                    fee, re.I,
+                )
+            )
+            _fee_yr_conflict = bool(
+                values.get("fee_year") is not None
+                and fee
+                and set(re.findall(r"\b20\d{2}\b", fee))
+                and str(int(values["fee_year"])) not in set(re.findall(r"\b20\d{2}\b", fee))
+            )
+            _intl_closed = bool(intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1]))
+            if not (_fee_has_disallowed_kind or _fee_yr_conflict or _intl_closed):
+                reasons = [r for r in reasons if r != "fee_unconfirmed"]
+                tbc_fields.append("fee")
+                resolved_updates["international_fee"] = None
+                resolved_updates["fee_term"] = "TBC by university"
+                evidence["international_fee"] = [{
+                    "value": "TBC by university",
+                    "snippet": "International tuition fee TBC by university (checked course and central fees pages)",
+                    "source_url": url,
+                    "promoted": True,
+                }]
+
+        # Intake: mark TBC when unpublished on course & central pages (never override explicit structured conflict).
+        if "intake_unconfirmed" in reasons:
+            _has_structured_intake_conflict = bool(intake_text and "intake_months" not in promoted and expected_months)
+            if not _has_structured_intake_conflict:
+                reasons = [r for r in reasons if r != "intake_unconfirmed"]
+                tbc_fields.append("intake")
+                evidence["intake_months"] = [{
+                    "value": "TBC by university",
+                    "snippet": "Intake TBC by university (checked course and central pages)",
+                    "source_url": url,
+                    "promoted": True,
+                }]
+
+        # Duration: mark TBC when unpublished (NEVER guess from award).
+        if "duration_unconfirmed" in reasons:
+            reasons = [r for r in reasons if r != "duration_unconfirmed"]
+            tbc_fields.append("duration")
+            evidence["duration"] = [{
+                "value": "TBC by university",
+                "snippet": "Duration TBC by university (never guessed from award)",
+                "source_url": url,
+                "promoted": True,
+            }]
+
+        # English: use university's central English requirement for level (UG/PG + bands) first;
+        # only mark TBC if none published on course or central English page.
+        if "english_unconfirmed" in reasons:
+            _central_eng_default = (
+                extract_central_english_for_level(central_sources, home or url, values, page_text)
+                if central_sources
+                else None
+            )
+            if _central_eng_default is not None:
+                reasons = [r for r in reasons if r != "english_unconfirmed"]
+                for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                    if _ek in _central_eng_default:
+                        resolved_updates[_ek] = _central_eng_default[_ek]
+                evidence["ielts_overall"] = [_central_eng_default["evidence"]]
+            else:
+                _has_structured_eng_conflict = bool(
+                    english and "ielts_overall" not in promoted and ov_val is not None
+                )
+                if not _has_structured_eng_conflict:
+                    reasons = [r for r in reasons if r != "english_unconfirmed"]
+                    tbc_fields.append("english")
+                    evidence["ielts_overall"] = [{
+                        "value": "TBC by university",
+                        "snippet": "English requirement TBC by university (checked course and central English pages)",
+                        "source_url": url,
+                        "promoted": True,
+                    }]
+
     # Preserve every confirmed/promoted source candidate (including official central page URLs).
     flat = {k: {"source_url": (v[0].get("source_url") if v else None) or url,
                 "snippet": "\n".join(x["snippet"] for x in v),
                 "candidates": v} for k, v in evidence.items()}
     codes = list(dict.fromkeys(excluded or reasons))
-    return {"bucket": "excluded" if excluded else "held" if reasons else "staged",
-            "reason_codes": codes, "evidence": flat}
+    return {
+        "bucket": "excluded" if excluded else "held" if reasons else "staged",
+        "reason_codes": codes,
+        "tbc_fields": list(dict.fromkeys(tbc_fields)) if not excluded else [],
+        "resolved_updates": resolved_updates if not excluded else {},
+        "evidence": flat,
+    }
 
 
-def verify_html(html, url, home, payload, *, university_id, candidate_evidence=None, central_sources=None, staff_verified_fee: bool = False):
+def verify_html(
+    html,
+    url,
+    home,
+    payload,
+    *,
+    university_id,
+    candidate_evidence=None,
+    central_sources=None,
+    staff_verified_fee: bool = False,
+    central_checked: bool = False,
+    uni_city: str | None = None,
+    uni_recruits_international: bool = True,
+    resolved_out: dict | None = None,
+):
     from app.services.scrape_assistant_tools import official_url
     values = values_of(payload)
     base = {"version": VERSION, "university_id": university_id, "source_url": url,
@@ -1097,6 +1257,9 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
             candidate_evidence=candidate_evidence, title_name=title_name,
             raw_text=raw_text, central_sources=central_sources, home=home,
             staff_verified_fee=staff_verified_fee,
+            central_checked=central_checked,
+            uni_city=uni_city,
+            uni_recruits_international=uni_recruits_international,
         )
         for option in options
     ]
@@ -1129,6 +1292,12 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
                 "bucket": "held",
                 "reason_codes": list(dict.fromkeys([*(result.get("reason_codes") or []), *missing_tax])),
             }
+    resolved_updates = dict(result.pop("resolved_updates", None) or {})
+    if resolved_updates:
+        updated_values = values_of({**base["values"], **resolved_updates})
+        base = {**base, "values": updated_values}
+        if resolved_out is not None:
+            resolved_out.update(resolved_updates)
     return sign_proof({**base, **result, "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
@@ -1141,6 +1310,10 @@ async def _verify_current_source(
     central_sources=None,
     uni_config=None,
     declarative_out: dict | None = None,
+    central_checked: bool = False,
+    uni_city: str | None = None,
+    uni_recruits_international: bool = True,
+    resolved_out: dict | None = None,
 ):
     """Read again over the access-checked live transport, without source caches.
 
@@ -1337,6 +1510,10 @@ async def _verify_current_source(
         candidate_evidence=merged_evidence,
         central_sources=central_sources,
         staff_verified_fee=_staff_verified_fee,
+        central_checked=central_checked,
+        uni_city=uni_city,
+        uni_recruits_international=uni_recruits_international,
+        resolved_out=resolved_out,
     )
     if url != row.course_website:
         # Bind the receipt to the reviewed record's stable URL for policy checks,
@@ -1346,14 +1523,28 @@ async def _verify_current_source(
     return proof
 
 
-async def verify_current_source(row, home, *, candidate_evidence=None,
-                                central_sources=None, uni_config=None, declarative_out=None):
+async def verify_current_source(
+    row,
+    home,
+    *,
+    candidate_evidence=None,
+    central_sources=None,
+    uni_config=None,
+    declarative_out=None,
+    central_checked: bool = False,
+    uni_city: str | None = None,
+    uni_recruits_international: bool = True,
+    resolved_out: dict | None = None,
+):
     """Return an explicit signed hold for entry-term conflicts, without field writes."""
     from .application_terms import TermConflict
     try:
         return await _verify_current_source(
             row, home, candidate_evidence=candidate_evidence, central_sources=central_sources,
             uni_config=uni_config, declarative_out=declarative_out,
+            central_checked=central_checked, uni_city=uni_city,
+            uni_recruits_international=uni_recruits_international,
+            resolved_out=resolved_out,
         )
     except TermConflict as exc:
         if declarative_out is not None:

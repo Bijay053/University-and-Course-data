@@ -118,6 +118,7 @@ def assess(row):
         if bucket not in {"staged", "held", "excluded"}:
             return result
         return {**result, "bucket": bucket, "reason_codes": proof.get("reason_codes") or [],
+                "tbc_fields": list(proof.get("tbc_fields") or []),
                 "evidence": proof.get("evidence", {}), "checked_at": proof["checked_at"],
                 "option_id": proof.get("option_id")}
     except (KeyError, TypeError, ValueError, OverflowError):

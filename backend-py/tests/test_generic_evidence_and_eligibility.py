@@ -216,3 +216,98 @@ def test_multi_term_page_picks_latest_term_and_only_holds_on_fee_conflict():
     with pytest.raises(TermConflict, match="fee_year_term_conflict"):
         validate_term(html, url, {"intake_months": ["September"], "fee_year": 2026})
 
+
+def test_director_tbc_policy_stages_missing_fields_without_guessing_and_keeps_restrictions_strict():
+    html = """
+    <html><head><title>History BA (Hons) | University of Example</title></head>
+    <body><main>
+      <h1>History BA (Hons)</h1>
+      <p>Full-time on-campus undergraduate degree programme.</p>
+    </main></body></html>
+    """
+    payload = _base_payload(
+        course_name="History BA (Hons)",
+        course_location=None,
+        intake_months=None,
+        international_fee=None,
+        fee_term=None,
+        fee_year=None,
+        duration=None,
+        duration_term=None,
+        ielts_overall=None,
+        ielts_listening=None,
+        ielts_reading=None,
+        ielts_writing=None,
+        ielts_speaking=None,
+    )
+    resolved = {}
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/history-ba-hons",
+        "https://www.example.ac.uk",
+        payload,
+        university_id=113,
+        central_checked=True,
+        uni_city=None,
+        resolved_out=resolved,
+    )
+    assert proof["bucket"] == "staged", f"Expected staged, got {proof['bucket']} {proof['reason_codes']}"
+    assert set(proof["tbc_fields"]) == {"fee", "intake", "duration", "campus", "english"}
+    assert resolved["fee_term"] == "TBC by university"
+    assert proof["values"]["duration"] is None  # never guessed from award
+
+
+def test_director_tbc_policy_uses_single_campus_city_and_central_english_bands():
+    course_html = """
+    <html><body><main>
+      <h1>Computer Science BSc (Hons)</h1>
+      <p>Full-time on-campus degree.</p>
+    </main></body></html>
+    """
+    central_eng = """
+    <html><body><main>
+      <h2>Undergraduate English Language Requirements</h2>
+      <p>All undergraduate bachelor degrees require IELTS 6.0 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    payload = _base_payload(
+        course_name="Computer Science BSc (Hons)",
+        course_location=None,
+        intake_months=None,
+        international_fee=None,
+        fee_term=None,
+        fee_year=None,
+        duration=None,
+        duration_term=None,
+        ielts_overall=None,
+        ielts_listening=None,
+        ielts_reading=None,
+        ielts_writing=None,
+        ielts_speaking=None,
+    )
+    resolved = {}
+    proof = verify_html(
+        course_html,
+        "https://www.example.ac.uk/courses/computer-science-bsc-hons",
+        "https://www.example.ac.uk",
+        payload,
+        university_id=113,
+        central_sources=[{
+            "kind": "english",
+            "url": "https://www.example.ac.uk/international/english",
+            "html": central_eng,
+        }],
+        central_checked=True,
+        uni_city="Worcester",
+        resolved_out=resolved,
+    )
+    assert proof["bucket"] == "staged", f"Expected staged, got {proof['bucket']} {proof['reason_codes']}"
+    assert resolved["course_location"] == "Worcester"
+    assert resolved["ielts_overall"] == 6.0
+    assert resolved["ielts_listening"] == 5.5
+    assert resolved["ielts_writing"] == 5.5
+    assert "campus" not in proof["tbc_fields"]
+    assert "english" not in proof["tbc_fields"]
+    assert set(proof["tbc_fields"]) == {"fee", "intake", "duration"}
+
+

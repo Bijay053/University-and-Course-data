@@ -202,6 +202,7 @@ type StagedCourse = FeeVariantCarrier & {
   internationalFee: number | null;
   feeTerm: string | null;
   feeYear: number | null;
+  tbcFields?: string[] | null;
   currency: string | null;
   ieltsOverall: number | null;
   ieltsListening: number | null;
@@ -4631,6 +4632,32 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                                 Eligibility: {course.eligibilityStatus}
                               </Badge>
                             )}
+                            {(() => {
+                              const tbcSet = new Set<string>(
+                                members.flatMap((m) => [
+                                  ...(m.tbcFields ?? []),
+                                  ...(m.internationalFee == null && (m.feeTerm || "").toLowerCase() === "tbc by university" ? ["fee"] : []),
+                                ])
+                              );
+                              if (tbcSet.size === 0) return null;
+                              const labels: Record<string, string> = {
+                                fee: "Fee TBC",
+                                intake: "Intake TBC",
+                                duration: "Duration TBC",
+                                campus: "Campus TBC",
+                                english: "English TBC",
+                              };
+                              return Array.from(tbcSet).map((field) => (
+                                <Badge
+                                  key={`tbc-${field}`}
+                                  variant="outline"
+                                  title="TBC by university — checked course page and central university pages; non-blocking"
+                                  className="text-[10px] bg-amber-50 text-amber-800 border-amber-300"
+                                >
+                                  {labels[field] ?? `${field} TBC`}
+                                </Badge>
+                              ));
+                            })()}
                             {otherScrapeWarnings(course.scrapeWarnings).length > 0 && (
                               <span
                                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-700 text-[10px] font-medium cursor-help"

@@ -274,6 +274,16 @@ def _staged_row_to_dict(r) -> dict:
     d["studyMode"] = r.study_mode
     d["feeTerm"] = r.fee_term
     d["feeYear"] = r.fee_year
+    _em_tbc = r.extraction_method if isinstance(r.extraction_method, dict) else {}
+    _av_tbc = _em_tbc.get("application_verification") or _em_tbc.get("application_eligibility") or {}
+    _tbc_list = list(_av_tbc.get("tbc_fields") or []) if isinstance(_av_tbc, dict) else []
+    if (
+        "fee" not in _tbc_list
+        and r.international_fee is None
+        and str(r.fee_term or "").strip().lower() == "tbc by university"
+    ):
+        _tbc_list.append("fee")
+    d["tbcFields"] = list(dict.fromkeys(_tbc_list))
     from app.services.scraper.fee_selection import fee_selection
     d["feeSelection"] = fee_selection(r)
     from app.services.scraper.duration_review import public_duration_review_status
