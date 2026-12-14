@@ -269,6 +269,65 @@ def verify_central_english(
     return None, ""
 
 
+def verify_central_international_eligibility(
+    central_sources: list[dict[str, Any]] | None,
+    home: str,
+    values: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Confirm international admissions eligibility from an official central international / English / fees page.
+
+    Used only when the course is a standard full-time on-campus degree with no
+    domestic-only, apprenticeship/workplace, part-time, online, or registration
+    restriction on the course page.
+    """
+    if not central_sources:
+        return None
+    level, awards = infer_course_level_and_awards(values)
+    for src in central_sources:
+        if not isinstance(src, dict):
+            continue
+        kind = str(src.get("kind") or "auto").lower()
+        if kind not in ("auto", "english", "fees", "international", "admissions"):
+            continue
+        c_url = str(src.get("url") or "").strip()
+        c_html = str(src.get("html") or "")
+        if not c_html or not _is_official_central_url(c_url, home):
+            continue
+        soup = _clean_soup(c_html)
+        for block in _blocks_from_soup(soup):
+            if not re.search(
+                r"\b(?:international|overseas)\s+(?:students?|applicants?|tuition|fees?|entry|admissions?|english)\b",
+                block,
+                re.I,
+            ):
+                continue
+            if level and _level_matches_text(block, level, awards):
+                return {
+                    "value": "International",
+                    "snippet": block[:300],
+                    "source_url": c_url,
+                    "promoted": True,
+                    "official_central_page": True,
+                    "method": "official_central_page:international_eligibility",
+                }
+        full_text = _norm(soup.get_text(" ", strip=True))
+        m_intl = re.search(
+            r"[^.\n]{0,80}\b(?:international|overseas)\s+(?:students?|applicants?|tuition\s+fees?|entry\s+requirements?|admissions?)\b[^.\n]{0,140}",
+            full_text,
+            re.I,
+        )
+        if m_intl:
+            return {
+                "value": "International",
+                "snippet": m_intl.group(0).strip()[:300],
+                "source_url": c_url,
+                "promoted": True,
+                "official_central_page": True,
+                "method": "official_central_page:international_eligibility",
+            }
+    return None
+
+
 def verify_central_intakes(
     central_sources: list[dict[str, Any]] | None,
     home: str,

@@ -15,6 +15,7 @@ from .application_central import (
     verify_central_english,
     verify_central_fee,
     verify_central_intakes,
+    verify_central_international_eligibility,
 )
 from .application_policy import VERSION, archived_url, dated_source, offering_metadata, sign_proof, values_of
 from .url_identity import canonical_course_url_key
@@ -117,10 +118,102 @@ _ONLINE_ONLY_RE = re.compile(
     r"|\bdelivered\s+(?:wholly|entirely|exclusively|100%)\s+online\b",
     re.I,
 )
+_WORKPLACE_APPRENTICESHIP_TITLE_RE = re.compile(
+    r"\b(?:degree\s+apprenticeship|higher\s+apprenticeship|apprenticeship|"
+    r"assistant\s+practitioner)\b",
+    re.I,
+)
+_NOISE_EVIDENCE_SNIPPET_RE = re.compile(
+    r"(?:^\s*[\u201c\u201d\"'\u2018\u2019]"
+    r"|\bbest\s+(?:\w+\s+){0,2}(?:years?|months?)\s+of\s+my\s+life\b"
+    r"|\b(?:my\s+time\s+at|i\s+loved\s+my|i\s+really\s+enjoyed|student\s+testimonial)\b"
+    r"|\b(?:rooms?\s+on\s+campus|accommodation\s+guarantee|halls?\s+of\s+residence|"
+    r"suit\s+every\s+budget|living\s+on\s+campus|student\s+accommodation)\b)",
+    re.I,
+)
+_NON_FACT_BLOCK_SELECTORS = (
+    "blockquote",
+    "[class*=testimonial]",
+    "[id*=testimonial]",
+    "[class*=student-quote]",
+    "[class*=student_quote]",
+    "[class*=student-stor]",
+    "[class*=student_stor]",
+    "[class*=student-voice]",
+    "[class*=alumni-stor]",
+    "[class*=graduate-stor]",
+    "[class*=case-study]",
+    "[class*=case_study]",
+    "[class*=accommodation]",
+    "[id*=accommodation]",
+    "[class*=halls-of-residence]",
+    "[class*=marketing-banner]",
+    "[class*=promo-banner]",
+    "[class*=open-day]",
+)
+_STRUCTURED_FACT_SELECTORS = (
+    "dl",
+    "table",
+    "[class*=key-fact]",
+    "[class*=key_fact]",
+    "[class*=keyfact]",
+    "[id*=key-fact]",
+    "[id*=keyfact]",
+    "[class*=course-detail]",
+    "[class*=course_detail]",
+    "[id*=course-detail]",
+    "[class*=course-info]",
+    "[class*=course-fact]",
+    "[class*=course-summary]",
+    "[class*=course-overview]",
+    "[id*=fees]",
+    "[class*=fees]",
+    "[id*=entry-req]",
+    "[class*=entry-req]",
+    "[id*=international]",
+    "[class*=international]",
+    "aside",
+    "[role=tabpanel]",
+    ".tab-content",
+    ".accordion",
+)
 _GRADUATE_OUTCOMES_RE = re.compile(
     r"\b\d+\s+(?:months?|years?)\s+(?:after|following|post)[- ]+(?:graduat(?:ing|ion)|completing|finish(?:ing)?)\b",
     re.I,
 )
+
+
+def _strip_non_fact_blocks(soup: BeautifulSoup) -> None:
+    """Remove testimonials, student quotes, accommodation blurbs, and marketing chrome
+    without ever removing <main>, <h1>, or key-facts/fees/entry sections."""
+    for sel in _NON_FACT_BLOCK_SELECTORS:
+        for node in list(soup.select(sel)):
+            if node.parent is None:
+                continue
+            if node.find(["h1", "main"]):
+                continue
+            # Preserve any container that holds a structured tuition/entry table or <dl>.
+            if node.find(["dl", "table"]) and re.search(
+                r"\b(?:tuition|fee|ielts|entry\s+requirement|duration|start\s+date|ucas)\b",
+                node.get_text(" ", strip=True),
+                re.I,
+            ):
+                continue
+            node.decompose()
+
+
+def _extract_structured_facts_text(root: BeautifulSoup) -> str:
+    """Collect text from structured course-fact containers (key facts, course details,
+    fees & entry requirements tabs, international student sections) in document order."""
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for sel in _STRUCTURED_FACT_SELECTORS:
+        for el in root.select(sel):
+            txt = _norm_ws(el.get_text(" ", strip=True))
+            if txt and txt not in seen:
+                seen.add(txt)
+                chunks.append(txt)
+    return " ".join(chunks)
 
 
 def _key(value):
@@ -267,6 +360,10 @@ def _promote_candidate_evidence(
         src = str(item.get("source_url") or item.get("sourceUrl") or url).strip()
         if not snippet or snippet.lower().startswith(("ai_fallback:", "gemini_primary:", "ai_rule:")):
             continue
+        # Reject testimonial quotes and accommodation/marketing blurbs as evidence
+        # for factual offering fields (duration, study_mode, study_load, course_location).
+        if fk in ("duration", "study_mode", "study_load", "course_location") and _NOISE_EVIDENCE_SNIPPET_RE.search(snippet):
+            continue
         # Only promote evidence from the exact same official course page.
         if page_key and canonical_course_url_key(src) != page_key:
             continue
@@ -403,9 +500,14 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     # ── 1. Clear ineligibility -> EXCLUDED (never held) ───────────────────────
     # Strip generic university-wide standard-fee boilerplate before evaluating
     # course-specific full-time / international availability.
+    structured_facts_text = _extract_structured_facts_text(root)
     course_specific_text = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", page_text)
     has_ft_anywhere = bool(re.search(r"\bfull[ -]*time\b", load or course_specific_text, re.I))
     has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or course_specific_text, re.I))
+    _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
+
+    if _WORKPLACE_APPRENTICESHIP_TITLE_RE.search(_title_and_url):
+        excluded.append("workplace_based")
 
     if _UK_REG_REQUIRED_RE.search(page_text) and _WORKPLACE_EMPLOYER_RE.search(page_text):
         excluded.append("requires_uk_registration_workplace")
@@ -468,22 +570,49 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
     ):
         excluded.append("online_only")
 
-    # ── 2. Eligibility confirmation (structured OR promoted/page-verified) ───
-    if "domestic_only" not in excluded and "requires_uk_registration_workplace" not in excluded:
+    # ── 2. Eligibility confirmation (structured OR course-page fee/entry OR central intl page) ───
+    if "domestic_only" not in excluded and "requires_uk_registration_workplace" not in excluded and "workplace_based" not in excluded:
         structured_market_ok = bool(re.fullmatch(
             r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
             market.strip(), re.I,
         ))
-        _fee_ev_txt = _GENERIC_FEE_BOILERPLATE_RE.sub(" ", text("international_fee") or "")
-        page_intl_ok = (
-            not market.strip()
+        _raw_fee_ev_txt = text("international_fee") or ""
+        _eng_ev_txt = text("ielts_overall") or ""
+        _is_standard_ft_oc = (
+            not excluded
+            and has_ft_anywhere
+            and _key(values.get("study_load")).replace("-", " ") in ("full time", "fulltime", "")
+            and _key(values.get("study_mode")).replace("-", " ") in ("on campus", "in person", "campus", "blended", "hybrid", "")
             and values.get("international_eligible") is not False
-            and bool(re.search(r"\binternational\b", _fee_ev_txt or course_specific_text, re.I))
+            and values.get("on_campus_available") is not False
+            and (has_oc_anywhere or bool(text("course_location")) or bool(values.get("course_location")))
+        )
+        # Confirm international eligibility from:
+        #  (a) course-page international fee or international entry/IELTS evidence (never short-circuited by stripped boilerplate),
+        #  (b) course-page international student / tuition / entry section, or
+        #  (c) official central international admissions / English / fees page for standard full-time on-campus degrees.
+        _course_fee_or_entry_intl = bool(
+            re.search(r"\b(?:international|overseas)\b", _raw_fee_ev_txt, re.I)
+            or re.search(r"\b(?:international|overseas|ielts)\b", _eng_ev_txt, re.I)
+            or re.search(
+                r"\b(?:international|overseas)\s+(?:students?|applicants?|tuition|fees?|entry|requirements?|qualifications?)\b",
+                page_text if _is_standard_ft_oc else course_specific_text,
+                re.I,
+            )
+            or re.search(r"\binternational\b", course_specific_text, re.I)
+        )
+        _has_structured_market_field = bool(
+            [e for e in evidence.get("student_market", []) if not e.get("promoted")]
+        )
+        page_intl_ok = (
+            not _has_structured_market_field
+            and not market.strip()
+            and values.get("international_eligible") is not False
+            and _course_fee_or_entry_intl
         )
         # UK PGCE with QTS (school-based teacher training, excluding International PGCE / iPGCE)
         # requires explicit international eligibility / Student visa confirmation rather than
         # generic boilerplate fee text.
-        _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
         _is_uk_pgce_qts = bool(
             re.search(r"\bpgce\b", _title_and_url, re.I)
             and not re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I)
@@ -502,7 +631,38 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
             if not _explicit_pgce_intl:
                 excluded.append("pgce_teacher_training")
         elif not (structured_market_ok or page_intl_ok):
-            reasons.append("eligibility_unconfirmed")
+            central_intl_ev = (
+                verify_central_international_eligibility(central_sources, home or url, values)
+                if (not _has_structured_market_field and _is_standard_ft_oc and central_sources)
+                else None
+            )
+            if central_intl_ev is not None:
+                evidence["student_market"] = [central_intl_ev]
+                promoted.add("student_market")
+            else:
+                reasons.append("eligibility_unconfirmed")
+        elif page_intl_ok and not evidence.get("student_market"):
+            # Record grounded course-page international eligibility snippet for reviewer transparency.
+            _m_intl_ev = (
+                re.search(
+                    r"[^.\n]{0,80}\b(?:international|overseas)\s+(?:students?|applicants?|tuition|fees?|entry|requirements?)\b[^.\n]{0,120}",
+                    structured_facts_text or page_text,
+                    re.I,
+                )
+            )
+            _intl_snip = (
+                _m_intl_ev.group(0).strip()
+                if _m_intl_ev
+                else (_raw_fee_ev_txt or _eng_ev_txt)[:240]
+            )
+            if _intl_snip:
+                evidence["student_market"] = [{
+                    "value": "International",
+                    "snippet": _intl_snip,
+                    "source_url": url,
+                    "promoted": True,
+                }]
+                promoted.add("student_market")
 
     if "part_time_only" not in excluded:
         structured_load_ok = bool(re.search(r"\bfull[ -]*time\b", load, re.I))
@@ -524,6 +684,24 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         )
         if not (structured_mode_ok or page_oc_ok):
             reasons.append("no_full_time_on_campus_option")
+        elif not evidence.get("study_mode") and page_oc_ok:
+            _m_mode = re.search(
+                r"[^.\n]{0,60}\b(?:on[ -]*campus|in[ -]*person|full[ -]*time)\b[^.\n]{0,60}",
+                structured_facts_text or course_specific_text,
+                re.I,
+            )
+            _mode_snip = (
+                _m_mode.group(0).strip()
+                if (_m_mode and not _NOISE_EVIDENCE_SNIPPET_RE.search(_m_mode.group(0)))
+                else (f"Location: {values.get('course_location')}" if values.get("course_location") else "On Campus")
+            )
+            evidence["study_mode"] = [{
+                "value": _mode_snip,
+                "snippet": _mode_snip,
+                "source_url": url,
+                "promoted": True,
+            }]
+            promoted.add("study_mode")
 
     # ── 3. Course name & offering values ─────────────────────────────────────
     if not _name_matches(name, values.get("course_name"), title_name=title_name):
@@ -752,16 +930,27 @@ def _evaluate(root, name, url, values, *, candidate_evidence=None, title_name: s
         and re.search(r"\b" + re.escape(dur_term.rstrip("s")) + r"s?\b", duration_txt, re.I)
     )
     if not dur_matched and dur_val and dur_term:
-        for _src_txt in (page_text, raw_text):
+        # Search structured course-fact containers first (preferring labelled / full-time
+        # duration clauses), then noise-cleaned page text, skipping any testimonial quotes.
+        for _src_txt in (structured_facts_text, page_text, raw_text):
             if not _src_txt:
                 continue
             clean_page = _GRADUATE_OUTCOMES_RE.sub(" ", _src_txt)
-            m_dur = re.search(
+            _dur_found = None
+            for _pat in (
+                rf"[^.\n]{{0,40}}\bduration\b[^.\n]{{0,40}}{dur_num_pat}\s+{re.escape(dur_term.rstrip('s'))}s?\b[^.\n]{{0,50}}",
+                rf"[^.\n]{{0,40}}{dur_num_pat}\s+{re.escape(dur_term.rstrip('s'))}s?\s+full[- ]?time\b[^.\n]{{0,50}}",
                 rf"[^.\n]{{0,50}}{dur_num_pat}\s+{re.escape(dur_term.rstrip('s'))}s?\b[^.\n]{{0,50}}",
-                clean_page, re.I,
-            )
-            if m_dur:
-                duration_txt = m_dur.group(0).strip()
+            ):
+                for _m_cand in re.finditer(_pat, clean_page, re.I):
+                    _cand_snip = _m_cand.group(0).strip()
+                    if not _NOISE_EVIDENCE_SNIPPET_RE.search(_cand_snip):
+                        _dur_found = _cand_snip
+                        break
+                if _dur_found:
+                    break
+            if _dur_found:
+                duration_txt = _dur_found
                 evidence["duration"] = [{"value": duration_txt, "snippet": duration_txt, "source_url": url, "promoted": True}]
                 promoted.add("duration")
                 break
@@ -893,6 +1082,7 @@ def verify_html(html, url, home, payload, *, university_id, candidate_evidence=N
     # university start dates, fees, and IELTS sections routinely render inside them.
     for node in soup.select("script,style,nav,footer,[class*=related]"):
         node.decompose()
+    _strip_non_fact_blocks(soup)
     mains = soup.find_all("main")
     # Use full body when <main> omits a sibling key-facts <aside> or hero <header>.
     root = soup if (soup.find("aside") and (not mains or not mains[0].find("aside"))) else (

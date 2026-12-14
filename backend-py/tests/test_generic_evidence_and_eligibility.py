@@ -1,0 +1,178 @@
+"""Generic verifier + extractor regression tests for:
+1. Structured course facts evidence (ignoring testimonials, quotes, accommodation & marketing blurbs)
+2. International eligibility confirmation (course fee/entry OR central international admissions page)
+3. Workplace-based exclusion for apprenticeships & Assistant Practitioner (never held)
+"""
+from __future__ import annotations
+
+from app.services.scraper.application_source import verify_html
+from app.services.scraper.extractors.study_mode import classify_study_mode
+
+
+def _base_payload(**overrides):
+    p = {
+        "course_name": "Theatre, Acting and Performance BA (Hons)",
+        "degree_level": "Bachelor",
+        "category": "Creative Arts & Design",
+        "course_location": "Worcester",
+        "intake_months": ["September"],
+        "international_fee": 17700.0,
+        "currency": "GBP",
+        "fee_term": "Annual",
+        "fee_year": 2027,
+        "duration": 3.0,
+        "duration_term": "Year",
+        "ielts_overall": 6.0,
+        "ielts_listening": 5.5,
+        "ielts_reading": 5.5,
+        "ielts_writing": 5.5,
+        "ielts_speaking": 5.5,
+        "study_mode": "On Campus",
+        "study_load": "Full Time",
+        "international_eligible": True,
+        "on_campus_available": True,
+    }
+    p.update(overrides)
+    return p
+
+
+def test_ignores_testimonial_and_accommodation_evidence_and_confirms_eligibility():
+    html = """
+    <html><head><title>Theatre, Acting and Performance BA (Hons) | University of Example</title></head>
+    <body><main>
+      <h1>Theatre, Acting and Performance</h1>
+      <section class="key-facts">
+        <p>Start date and location: Sep 2027 - Worcester</p>
+        <p>Duration: 3 years full-time (part-time option available)</p>
+        <p>Fees: UK and EU £10,050 | International £17,700</p>
+      </section>
+      <section class="student-testimonials">
+        <blockquote>“It was the best three years of my life and it is fantastic that the hard work paid off.”</blockquote>
+      </section>
+      <section class="accommodation">
+        <p>Accommodation guarantee. We have rooms on campus to suit every budget including en-suite halls.</p>
+      </section>
+      <section id="fees-and-entry">
+        <p>The standard tuition fee for full-time international students enrolling on BA/BSc/LLB degrees and FdA/FdSc degrees in the academic year 2027/28 is £17,700 per year.</p>
+        <p>If English is not your first language you will need to show that you have language skills at IELTS level 6.0 (with no skill below 5.5) or equivalent. For country specific information see our international student pages.</p>
+      </section>
+    </main></body></html>
+    """
+    noisy_candidate_ev = [
+        {
+            "field_key": "duration",
+            "snippet": "“It was the best three years of my life and it is fantastic that the hard work",
+            "source_url": "https://www.example.ac.uk/courses/theatre-acting-and-performance-ba-hons",
+            "extraction_method": "regex",
+            "selected": True,
+        },
+        {
+            "field_key": "study_mode",
+            "snippet": "tion guarantee. We have rooms on campus to suit every budget includin",
+            "source_url": "https://www.example.ac.uk/courses/theatre-acting-and-performance-ba-hons",
+            "extraction_method": "study_mode:rule",
+            "selected": True,
+        },
+        {
+            "field_key": "international_fee",
+            "snippet": "nal students The standard tuition fee for full-time international students enrolling on BA/BSc/LLB degrees and FdA/FdSc degrees in the academic year 2027/28 is £17,700 per year. Tuition fees are revie",
+            "source_url": "https://www.example.ac.uk/courses/theatre-acting-and-performance-ba-hons",
+            "extraction_method": "fee:rule",
+            "selected": True,
+        },
+    ]
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/theatre-acting-and-performance-ba-hons",
+        "https://www.example.ac.uk",
+        _base_payload(),
+        university_id=113,
+        candidate_evidence=noisy_candidate_ev,
+    )
+    assert proof["bucket"] == "staged", f"Expected staged, got {proof['bucket']} {proof['reason_codes']}"
+    assert "best three years" not in proof["evidence"]["duration"]["snippet"].lower()
+    assert "3 years" in proof["evidence"]["duration"]["snippet"].lower()
+    assert "rooms on campus" not in proof["evidence"]["study_mode"]["snippet"].lower()
+    assert proof["evidence"].get("student_market"), "Expected grounded international eligibility evidence"
+
+
+def test_central_international_page_confirms_standard_full_time_on_campus_degree():
+    course_html = """
+    <html><head><title>History BA (Hons) | University of Example</title></head>
+    <body><main>
+      <h1>History BA (Hons)</h1>
+      <dl>
+        <dt>Location</dt><dd>Main Campus</dd>
+        <dt>Duration</dt><dd>3 years full-time</dd>
+        <dt>Start date</dt><dd>September 2027</dd>
+      </dl>
+      <p>Tuition fees for 2027/28 are to be confirmed by the university.</p>
+    </main></body></html>
+    """
+    central_html = """
+    <html><body><main>
+      <h2>International students entry requirements</h2>
+      <p>International students applying for undergraduate BA/BSc degrees require IELTS 6.0 overall with no element below 5.5.</p>
+    </main></body></html>
+    """
+    payload = _base_payload(
+        course_name="History BA (Hons)",
+        course_location="Main Campus",
+        international_fee=None,
+        fee_term="TBC by university",
+        fee_year=None,
+    )
+    proof = verify_html(
+        course_html,
+        "https://www.example.ac.uk/courses/history-ba-hons",
+        "https://www.example.ac.uk",
+        payload,
+        university_id=113,
+        central_sources=[{
+            "kind": "english",
+            "url": "https://www.example.ac.uk/international/entry-requirements",
+            "html": central_html,
+        }],
+    )
+    assert proof["bucket"] == "staged", f"Expected staged, got {proof['bucket']} {proof['reason_codes']}"
+    assert proof["evidence"]["student_market"]["source_url"] == "https://www.example.ac.uk/international/entry-requirements"
+
+
+def test_apprenticeship_and_assistant_practitioner_excluded_as_workplace_based():
+    for title, slug in (
+        ("Physiotherapy Degree Apprenticeship BSc (Hons)", "physiotherapy-degree-apprenticeship"),
+        ("Assistant Practitioner (Health and Social Care)", "assistant-practitioner-health-and-social-care"),
+        ("Social Worker Degree Apprenticeship BA (Hons)", "social-worker-degree-apprenticeship"),
+    ):
+        html = f"""
+        <html><body><main>
+          <h1>{title}</h1>
+          <dl>
+            <dt>Location</dt><dd>Worcester</dd>
+            <dt>Duration</dt><dd>3 years full-time</dd>
+            <dt>Start date</dt><dd>September</dd>
+          </dl>
+          <p>The standard tuition fee for full-time international students is £17,700 per year.</p>
+          <p>IELTS 6.0 with no skill below 5.5.</p>
+        </main></body></html>
+        """
+        proof = verify_html(
+            html,
+            f"https://www.example.ac.uk/courses/{slug}",
+            "https://www.example.ac.uk",
+            _base_payload(course_name=title),
+            university_id=113,
+        )
+        assert proof["bucket"] == "excluded", f"{title}: expected excluded, got {proof['bucket']} {proof['reason_codes']}"
+        assert "workplace_based" in proof["reason_codes"]
+
+
+def test_classify_study_mode_ignores_accommodation_rooms_on_campus():
+    html = """
+    <html><body><main>
+      <h1>Drama BA (Hons)</h1>
+      <p>Accommodation guarantee. We have rooms on campus to suit every budget including en-suite halls.</p>
+    </main></body></html>
+    """
+    mode, snippet, _ = classify_study_mode(html)
+    assert not snippet or "rooms on campus" not in snippet.lower()

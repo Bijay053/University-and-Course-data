@@ -1559,6 +1559,15 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             # Demand a positive duration-context word in the same
             # sentence AND no anti-context. Patterns 0 and 1 are already
             # context-bound and unaffected.
+            # Never extract duration from student testimonial quotes or accommodation blurbs.
+            if re.search(
+                r"(?:^\s*[\u201c\u201d\"'\u2018\u2019]"
+                r"|\bbest\s+(?:\w+\s+){0,2}(?:years?|months?)\s+of\s+my\s+life\b"
+                r"|\b(?:my\s+time\s+at|i\s+loved\s+my|i\s+really\s+enjoyed|student\s+testimonial)\b)",
+                s,
+                re.IGNORECASE,
+            ):
+                continue
             if pat_idx == 2 and (is_cap_sentence or not duration_context or anti_duration_context):
                 continue
             # Block Pattern-1 (full-time anchor) and Pattern-2 (loose fallback)

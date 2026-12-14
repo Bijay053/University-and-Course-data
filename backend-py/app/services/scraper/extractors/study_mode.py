@@ -593,13 +593,18 @@ def classify_study_mode(
     plain = _strip_tags(page_text)
     plain = _ONLINE_TEST_FORMAT_RE.sub(r"\1", plain)
 
-    # Strip "Recently viewed" sidebar from the keyword-fallback text so
-    # campus names / mode keywords from unrelated courses in the widget
-    # don't trigger the "On Campus" pattern for the current course.
-    # The structural pre-passes above (span-id, data-attribute, strong-label)
-    # already returned if they found authoritative evidence — this only
-    # affects the greedy keyword scan that runs on the whole tag-stripped text.
+    # Strip "Recently viewed" sidebar and accommodation/testimonial marketing blurbs
+    # from the keyword-fallback text so unrelated housing copy ("We have rooms on
+    # campus to suit every budget") or student quotes never become study_mode evidence.
     plain = _RECENTLY_VIEWED_SM_RE.sub("", plain)
+    plain = re.sub(
+        r"[^.\n]{0,120}\b(?:rooms?\s+on\s+campus|accommodation\s+guarantee|"
+        r"halls?\s+of\s+residence|living\s+on\s+campus|student\s+accommodation|"
+        r"suit\s+every\s+budget)\b[^.\n]{0,120}",
+        " ",
+        plain,
+        flags=re.I,
+    )
 
     label_match = _LABEL_RE.search(plain)
     nocolon_m = _STUDY_MODES_NOCOLON_RE.search(plain)
