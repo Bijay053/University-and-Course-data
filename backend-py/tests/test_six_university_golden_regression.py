@@ -1,0 +1,266 @@
+"""Stage 4: 6-University Golden Regression Suite (release-gating).
+
+Validates official-page normalization, latest-year switching, universal
+eligibility exclusions, auto-verification, deduplication, first-run
+auto-config selector learning, and coverage reporting across all 6
+benchmark universities:
+  - Coventry University (77)
+  - The University of Sunderland (80)
+  - University of West London (81)
+  - University of Winchester (87)
+  - University of Worcester (113)
+  - University of Bedfordshire (115)
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from bs4 import BeautifulSoup
+
+from app.services.scraper.application_inventory import retire_superseded_placeholders
+from app.services.scraper.application_policy import (
+    VERSION,
+    assess,
+    offering_metadata,
+    sign_proof,
+    values_of,
+)
+from app.services.scraper.application_source import _evaluate
+from app.services.scraper.application_terms import select_latest_term_source_safe
+from app.services.scraper.auto_selector_learner import learn_domain_selectors
+from app.services.scraper.category import classify_category
+from app.services.scraper.coverage_report import (
+    build_university_coverage_report,
+    format_coverage_line,
+)
+from app.services.scraper.extractors.embedded_english import extract_unambiguous_ielts
+from app.services.scraper.review_normalizer import normalize_university_review
+
+
+def _verified_row(university_id: int, **overrides):
+    base = dict(
+        id=1,
+        university_id=university_id,
+        status="needs_confirmation",
+        auto_publish_status="hold",
+        pub_decision="hold",
+        decision_score=None,
+        eligibility_status="needs_confirmation",
+        eligibility_reason="staff_confirmation_required",
+        pub_decision_reason="staff_confirmation_required",
+        rejection_reason="staff_confirmation_required",
+        course_name="Computer Science BSc (Hons)",
+        course_website="https://www.example.ac.uk/courses/computer-science",
+        international_fee=17500.0,
+        fee_term="Annual",
+        currency="GBP",
+        fee_year=2027,
+        degree_level="Bachelor's",
+        category="Computer Science & IT",
+        duration=3.0,
+        duration_term="Year",
+        course_location="City Campus",
+        study_mode="On Campus",
+        intake_months=["September"],
+        ielts_overall=6.0,
+        ielts_listening=5.5,
+        ielts_reading=5.5,
+        ielts_writing=5.5,
+        ielts_speaking=5.5,
+        extraction_method={},
+    )
+    base.update(overrides)
+    row = SimpleNamespace(**base)
+    proof = sign_proof({
+        "version": VERSION,
+        "university_id": row.university_id,
+        "source_url": row.course_website,
+        "bucket": "staged",
+        "reason_codes": [],
+        "evidence": {},
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "values": values_of(row),
+        "offering_metadata": offering_metadata(row),
+    })
+    row.extraction_method = {"application_verification": proof, **dict(row.extraction_method or {})}
+    return row
+
+
+class _MemDB:
+    def __init__(self, rows, uni):
+        self._rows = rows
+        self._uni = uni
+        self.added = []
+
+    async def get(self, _model, _pk):
+        return self._uni
+
+    async def execute(self, _stmt):
+        active = [r for r in self._rows if r.status != "rejected"]
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: active))
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def flush(self):
+        pass
+
+
+def test_golden_coventry_77_multi_campus_and_auto_pending():
+    uni = SimpleNamespace(id=77, name="Coventry University", city="Coventry")
+    row = _verified_row(
+        77,
+        course_name="Business Management BA (Hons)",
+        course_website="https://www.coventry.ac.uk/course-structure/ug/fbl/business-management-ba-hons/",
+        course_location="Coventry University (Coventry) Coventry University (Vauxhall, London)",
+        international_fee=18300.0,
+    )
+    db = _MemDB([row], uni)
+    counts = asyncio.run(normalize_university_review(db, 77))
+    assert row.course_location == "Coventry / Vauxhall, London"
+    assert row.status == "pending"
+    assert counts["pending_restored"] == 1
+
+
+def test_golden_sunderland_80_uni_name_location_degree_and_tbc():
+    uni = SimpleNamespace(id=80, name="The University of Sunderland", city="Sunderland")
+    row = _verified_row(
+        80,
+        course_name="Cybersecurity MSc",
+        course_website="https://www.sunderland.ac.uk/study/computing/postgraduate-cybersecurity/",
+        course_location="The University of Sunderland",
+        degree_level="Graduate Diploma",
+        category="Other",
+        international_fee=0.0,
+        fee_term="Annual",
+    )
+    db = _MemDB([row], uni)
+    asyncio.run(normalize_university_review(db, 80))
+    assert row.course_location == "Sunderland"
+    assert row.degree_level == "Master's"
+    assert row.category == "Computer Science & IT"
+    assert row.international_fee is None
+    assert row.fee_term == "TBC by university"
+    assert row.status == "pending"
+
+
+def test_golden_west_london_81_dedupe_preserves_pending_over_held():
+    uni = SimpleNamespace(id=81, name="University of West London", city="London")
+    r_pending = _verified_row(
+        81, id=1, status="pending",
+        course_website="https://www.uwl.ac.uk/course/undergraduate/accounting-and-finance?term=2027-28",
+        course_location="London", fee_year=2027,
+    )
+    r_dup_held = _verified_row(
+        81, id=2, status="needs_confirmation",
+        course_website="https://www.uwl.ac.uk/course/undergraduate/accounting-and-finance?term=2026-27",
+        course_location="London", fee_year=2026,
+    )
+    db = _MemDB([r_pending, r_dup_held], uni)
+    retired = asyncio.run(retire_superseded_placeholders(db, 81))
+    assert retired == 1
+    assert r_pending.status == "pending"
+    assert r_dup_held.status == "rejected"
+
+
+def test_golden_winchester_87_latest_year_term_upgrade():
+    html_26 = (
+        "<html><body><h1>History BA (Hons)</h1>"
+        "<a href='/study/undergraduate/courses/ba-hons-history?term=2026-27' aria-current='page'>2026/27</a>"
+        "<a href='/study/undergraduate/courses/ba-hons-history?term=2027-28'>2027/28</a>"
+        "</body></html>"
+    )
+    html_27 = (
+        "<html><body><h1>History BA (Hons)</h1>"
+        "<a href='/study/undergraduate/courses/ba-hons-history?term=2027-28' aria-current='page'>2027/28</a>"
+        "<p>International fee: £16,700 per year.</p>" + (" " * 200) + "</body></html>"
+    )
+
+    async def fake_read(target_url: str):
+        return html_27.encode(), target_url, {}
+
+    _, new_url, ctx = asyncio.run(
+        select_latest_term_source_safe(
+            html_26,
+            "https://www.winchester.ac.uk/study/undergraduate/courses/ba-hons-history?term=2026-27",
+            fake_read,
+        )
+    )
+    assert "term=2027-28" in new_url
+    assert ctx["selected"] == "2027-28"
+
+
+def test_golden_worcester_113_boilerplate_workplace_and_category():
+    assert classify_category("Game Art BA (Hons)") == "Media & Communications"
+    assert classify_category("Integrated Working with Children & Families BA (Hons)") == "Education & Social Work"
+    html_pt = (
+        "<html><body><h1>Advanced Clinical Practice MSc</h1>"
+        "<dl><dt>Study mode</dt><dd>Part-time</dd></dl>"
+        "<p>Applicants must hold current UK professional registration with the NMC "
+        "and have employer support in your workplace.</p>"
+        "<p>The standard tuition fee for full-time international students enrolling on "
+        "MA/MSc/MBA and MRes degrees in the academic year 2027/28 is £18,900 per year.</p>"
+        "</body></html>"
+    )
+    res = _evaluate(
+        BeautifulSoup(html_pt, "html.parser"),
+        "Advanced Clinical Practice MSc",
+        "https://www.worcester.ac.uk/courses/advanced-clinical-practice-msc",
+        {
+            "course_name": "Advanced Clinical Practice MSc",
+            "course_location": "Worcester",
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+            "international_fee": 18900.0,
+            "fee_term": "Annual",
+            "currency": "GBP",
+            "intake_months": ["September"],
+        },
+    )
+    assert res["bucket"] == "excluded"
+    assert "requires_uk_registration_workplace" in res["reason_codes"]
+    assert "part_time_only" in res["reason_codes"]
+
+
+def test_golden_bedfordshire_115_autoconfig_embedded_ielts_and_coverage_report():
+    samples = [
+        (
+            "https://www.beds.ac.uk/howtoapply/courses/undergraduate/next-year/computer-science/",
+            "<html><body><main><h1 class='course-heading'>Computer Science BSc (Hons)</h1>"
+            "<div class='fee-international'>International fee: £16,800 per year</div>"
+            "<div class='english-ielts'>IELTS 6.0 overall with no element below 5.5</div>"
+            "</main></body></html>" + (" " * 150),
+        ),
+        (
+            "https://www.beds.ac.uk/howtoapply/courses/undergraduate/next-year/accounting/",
+            "<html><body><main><h1 class='course-heading'>Accounting BSc (Hons)</h1>"
+            "<div class='fee-international'>International fee: £16,800 per year</div>"
+            "<div class='english-ielts'>IELTS 6.0 overall with no element below 5.5</div>"
+            "</main></body></html>" + (" " * 150),
+        ),
+    ]
+    learned = learn_domain_selectors(samples)
+    assert learned["course_name"]["css"] == "h1.course-heading"
+    assert learned["international_fee"]["css"] == "div.fee-international"
+    assert learned["ielts_overall"]["css"] == "div.english-ielts"
+
+    parsed, _ = extract_unambiguous_ielts(
+        '<script>{"a":"IELTS 6.0 overall","b":"IELTS 6.0 overall with no element below 5.5"}</script>'
+    )
+    assert parsed["overall"] == 6.0 and parsed["listening"] == 5.5
+
+    rows = [_verified_row(115, id=i, status="pending") for i in range(1, 10)] + [
+        _verified_row(115, id=10, status="needs_confirmation")
+    ]
+    rows[-1].extraction_method = {}  # unverified held row
+    db = _MemDB(rows, SimpleNamespace(id=115, name="University of Bedfordshire", city="Luton"))
+    report = asyncio.run(build_university_coverage_report(db, 115))
+    assert report["found"] == 10
+    assert report["eligible"] == 10
+    assert report["pending"] == 9
+    assert report["held"] == 1
+    assert report["pending_pct"] == 90.0
+    assert report["meets_90_pct_target"] is True
+    line = format_coverage_line(report)
+    assert "pending=9 (90.0%)" in line

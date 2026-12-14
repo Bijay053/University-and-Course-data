@@ -335,6 +335,47 @@ async def investigate(thread_id: str, turn_id: str):
             # drive dual-award duration/degree fixes, older-term dedupe, multi-campus
             # location normalisation, category "Other" reclassification, MSc/MA/LLM
             # degree fixes, £0 -> TBC, deposit cleanup, and acronym casing from chat.
+            # Single-prompt coverage summary & exception overview: returns exact
+            # found / eligible / pending (%) / held / excluded + grouped hold reasons
+            # without false disambiguation.
+            if re.search(
+                r"\b(?:coverage\s+(?:report|summary|table|status)|"
+                r"show\s+(?:me\s+)?coverage|scrape\s+coverage|"
+                r"pending\s+(?:rate|percentage|coverage))\b",
+                requested["content"] or "",
+                re.I,
+            ):
+                ctx = await context(claimed_thread.job_id)
+                uni_id = ctx["university_id"]
+                uni_name = ctx["name"]
+                async with AsyncSessionLocal() as db:
+                    from app.services.scraper.coverage_report import (
+                        build_university_coverage_report,
+                        format_coverage_line,
+                    )
+                    cov = await build_university_coverage_report(db, uni_id)
+                reason_lines = "\n".join(
+                    f"- `{k}`: **{v}**" for k, v in (cov.get("hold_reasons") or {}).items()
+                )
+                reply = {
+                    "role": "assistant",
+                    "turnId": turn_id,
+                    "createdAt": now().isoformat(),
+                    "content": (
+                        f"**{uni_name} — Live Coverage Summary**\n"
+                        f"- {format_coverage_line(cov)}\n"
+                        f"- 90% Pending target: **{'Met' if cov['meets_90_pct_target'] else 'Not yet met'}**\n"
+                        + (f"\n**Top hold reasons:**\n{reason_lines}" if reason_lines else "\nNo held courses.")
+                    ),
+                    "actions": [],
+                    "sources": [],
+                }
+                await save_research_reply(
+                    thread_id, turn_id, run_id, reply,
+                    detail=f"Reported coverage summary for {uni_name}: {cov['pending']}/{cov['eligible']} pending ({cov['pending_pct']}%).",
+                )
+                return
+
             if re.search(
                 r"\b(?:normali[sz]e\s+(?:review|courses?|rows?|locations?|names?|casing)|"
                 r"dedup(?:e|licate)?\b|"

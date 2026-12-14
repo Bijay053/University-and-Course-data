@@ -1,0 +1,91 @@
+"""Per-university structured scrape coverage reporting.
+
+Runs at the end of every scrape run (orchestrator.py) and on demand from
+the Scrape Assistant so staff immediately see:
+  found / eligible / pending (with %) / held / excluded + grouped hold reasons.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import ScrapedCourse
+from app.services.scraper.application_policy import assess
+
+_ACTIVE_REVIEW_STATUSES = (
+    "pending",
+    "review",
+    "review_ready",
+    "needs_confirmation",
+    "held",
+    "excluded",
+)
+_PENDING_STATUSES = {"pending", "review", "review_ready"}
+_HELD_STATUSES = {"needs_confirmation", "held"}
+
+
+async def build_university_coverage_report(
+    db: AsyncSession,
+    university_id: int,
+    *,
+    top_reasons_limit: int = 10,
+) -> dict[str, Any]:
+    """Compute live coverage counts and grouped hold reasons for one university."""
+    rows = (await db.execute(
+        select(ScrapedCourse).where(
+            ScrapedCourse.university_id == university_id,
+            ScrapedCourse.status.in_(_ACTIVE_REVIEW_STATUSES),
+        ).order_by(ScrapedCourse.id)
+    )).scalars().all()
+
+    pending = 0
+    held = 0
+    excluded = 0
+    hold_reasons: Counter[str] = Counter()
+
+    for row in rows:
+        st = row.status
+        if st in _PENDING_STATUSES:
+            pending += 1
+        elif st in _HELD_STATUSES:
+            held += 1
+            dec = assess(row)
+            codes = dec.get("reason_codes") or []
+            if not codes:
+                em = row.extraction_method if isinstance(row.extraction_method, dict) else {}
+                ae = em.get("application_eligibility") or em.get("application_verification") or {}
+                codes = ae.get("reason_codes") if isinstance(ae, dict) else None
+            for code in (codes or ["unverified"]):
+                hold_reasons[str(code)] += 1
+        elif st == "excluded":
+            excluded += 1
+
+    eligible = pending + held
+    found = eligible + excluded
+    pending_pct = round((pending / eligible) * 100.0, 1) if eligible else 0.0
+    return {
+        "university_id": university_id,
+        "found": found,
+        "eligible": eligible,
+        "pending": pending,
+        "held": held,
+        "excluded": excluded,
+        "pending_pct": pending_pct,
+        "meets_90_pct_target": eligible > 0 and pending_pct >= 90.0,
+        "hold_reasons": dict(hold_reasons.most_common(top_reasons_limit)),
+    }
+
+
+def format_coverage_line(report: dict[str, Any]) -> str:
+    """Format a compact one-line summary for scrape logs and assistant replies."""
+    top = report.get("hold_reasons") or {}
+    top_str = ", ".join(f"{k}:{v}" for k, v in list(top.items())[:5])
+    base = (
+        f"Coverage: found={report.get('found', 0)} | eligible={report.get('eligible', 0)} | "
+        f"pending={report.get('pending', 0)} ({report.get('pending_pct', 0.0)}%) | "
+        f"held={report.get('held', 0)} | excluded={report.get('excluded', 0)}"
+    )
+    return f"{base} | top_hold={top_str}" if top_str else base

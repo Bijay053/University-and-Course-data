@@ -64,6 +64,9 @@ if ! redis_ready; then
   exit 2
 fi
 
+echo "Running 6-university golden regression gate."
+bash scripts/run_six_uni_golden_gate.sh
+
 echo "Redis dependency ready at ${REDIS_HOST}:${REDIS_PORT}."
 PYTHONPATH=. python -m pytest -q "$@" &
 PYTEST_PID=$!

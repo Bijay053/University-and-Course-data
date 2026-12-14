@@ -9484,6 +9484,20 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 }
         except Exception as _norm_exc:
             log.warning("[FINALIZE] in-run review normalization failed (non-fatal): %s", _norm_exc)
+        _coverage_report = None
+        try:
+            from app.services.scraper.coverage_report import (
+                build_university_coverage_report,
+                format_coverage_line,
+            )
+            _coverage_report = await build_university_coverage_report(db, uni_id)
+            _dc_cov = dict(job.discovered_config or {})
+            _dc_cov["coverage_report"] = _coverage_report
+            job.discovered_config = _dc_cov
+            await db.commit()
+            _done_msg += f" | {format_coverage_line(_coverage_report)}"
+        except Exception as _cov_exc:
+            log.warning("[FINALIZE] coverage report failed (non-fatal): %s", _cov_exc)
         if _application_coverage is not None:
             counts = _application_coverage["buckets"]
             _done_msg += (f" | Application buckets: staged {counts['staged']}, held {counts['held']}, "
@@ -9492,6 +9506,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
             "done",
             _done_msg,
             application_coverage=_application_coverage,
+            coverage_report=_coverage_report,
             phase="complete",
             totalFound=summary.get("discovered", 0),
             imported=_total_imported,
