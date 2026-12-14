@@ -180,11 +180,13 @@ def apply_policy(row):
     return decision
 
 
-def publication_block(row):
+def publication_block(row, *, staff_explicit_approval: bool = False):
     if getattr(row, "status", None) in {HOLD, EXCLUDED}:
         return getattr(row, "eligibility_reason", None) or "Application eligibility needs confirmation"
     decision = assess(row)
-    if decision["bucket"] != "staged":
+    if decision["bucket"] == "excluded":
+        return ", ".join(decision["reason_codes"]) or "excluded"
+    if not staff_explicit_approval and decision["bucket"] != "staged":
         return ", ".join(decision["reason_codes"])
     missing = []
     if hasattr(row, "degree_level") and not (getattr(row, "degree_level", None) or "").strip():

@@ -184,6 +184,7 @@ async def approve_scraped_course(
     offering_cohort: list[ScrapedCourse] | None = None,
     qualification_proof_context=None,
     allow_intake_schedules: bool = False,
+    staff_explicit_approval: bool = False,
 ) -> dict:
     """Idempotent: if a course with the same (university_id, name CI) exists,
     the row is updated rather than duplicated.
@@ -200,7 +201,7 @@ async def approve_scraped_course(
             f"scraped_course id={sc.id} has empty course_name; cannot promote"
         )
     from app.services.scraper.application_policy import publication_block
-    blocked_reason = publication_block(sc)
+    blocked_reason = publication_block(sc, staff_explicit_approval=staff_explicit_approval)
     if blocked_reason:
         raise ApprovalValidationError(
             "Publication blocked: " + blocked_reason
