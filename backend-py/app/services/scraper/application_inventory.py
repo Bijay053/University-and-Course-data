@@ -99,7 +99,7 @@ async def retire_superseded_placeholders(db, university_id: int) -> int:
     """
     rows = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == university_id,
-        ScrapedCourse.status.in_(REVIEW | {HOLD, "held"}),
+        ScrapedCourse.status.in_(REVIEW | {HOLD, "held", "approved", "published"}),
     ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
 
     by_base: dict[str, list[ScrapedCourse]] = {}
@@ -241,15 +241,16 @@ async def finalize_inventory(db, university_id, job_id, inventory, outcomes):
                 "verification_attempted": True,
             }
             continue
-        decisions = [apply_policy(row) for row in group]
+        active_group = [r for r in group if r.status != "rejected"]
+        decisions = [apply_policy(row) for row in active_group]
         if len({d["bucket"] for d in decisions}) > 1:
-            # Conflicting non-confirmed histories stay held without touching confirmed rows.
-            for row in group:
+            # Conflicting active non-confirmed histories stay held without touching confirmed rows.
+            for row in active_group:
                 if row.status not in REVIEW:
                     row.status = HOLD
                     row.extraction_method = {**(row.extraction_method or {}),
                         "application_pending_reason_codes": ["conflicting_sources"]}
-            decisions = [apply_policy(row) for row in group]
+            decisions = [apply_policy(row) for row in active_group]
         if decisions:
             bucket = decisions[0]["bucket"]
             codes = list(dict.fromkeys(code for d in decisions for code in d["reason_codes"]))

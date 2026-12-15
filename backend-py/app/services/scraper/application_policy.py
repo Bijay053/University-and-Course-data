@@ -143,7 +143,8 @@ def assess(row):
     if archived_url(result["source_url"]):
         return {**result, "bucket": "excluded", "reason_codes": ["archived_page"]}
     verified_target = proof.get("verified_source_url") if isinstance(proof, dict) else None
-    if dated_source(result["source_url"]) and not (
+    dated_verified_current = bool(proof.get("dated_slug_verified_current")) if isinstance(proof, dict) else False
+    if dated_source(result["source_url"]) and not dated_verified_current and not (
         verified_target and not dated_source(verified_target) and not archived_url(verified_target)
     ):
         return {**result, "reason_codes": ["current_source_unconfirmed", "year_suffixed_source"]}

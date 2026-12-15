@@ -280,7 +280,20 @@ def validate_term(html, url, values, evidence=(), *, today=None):
                 raise TermConflict("fee_intake_term_conflict")
     fee_year = values.get("fee_year")
     if fee_year is not None:
-        if str(fee_year).removesuffix(".0") != term[:4]:
+        fy_str = str(fee_year).removesuffix(".0")
+        term_year = term[:4]
+        # Permanent year-suffixed CMS slugs (e.g. -2024 or -2021) can carry a
+        # current/upcoming fee_year (e.g. 2027) on the live page; only treat as
+        # a term conflict when the page's term is current/upcoming and disagrees
+        # with fee_year, or when fee_year is not actually confirmed on the page.
+        _is_past_slug_with_current_fee = (
+            term_year.isdigit()
+            and fy_str.isdigit()
+            and int(term_year) < (today or date.today()).year
+            and int(fy_str) >= (today or date.today()).year
+            and fy_str in (html or "")
+        )
+        if fy_str != term_year and not _is_past_slug_with_current_fee:
             raise TermConflict("fee_year_term_conflict")
     elif explicit_selected and values.get("international_fee") is not None:
         raise TermConflict("fee_year_term_conflict")

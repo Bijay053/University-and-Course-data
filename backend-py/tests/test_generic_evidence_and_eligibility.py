@@ -726,6 +726,53 @@ def test_category_and_degree_level_integrated_masters_medicine_and_celta():
         assert dl == expected, f"{title} -> got {dl!r}, expected {expected!r}"
 
 
+def test_permanent_year_slug_with_current_facts_is_not_held_as_year_suffixed_source():
+    from app.services.scraper.application_source import verify_html
+
+    current_html = """
+    <html><body><main>
+      <h1>Criminology BA (Hons)</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>3 years full-time</dd>
+        <dt>Start date</dt><dd>September 2027</dd>
+      </dl>
+      <p>International tuition fees for 2027/28: £17,700 per year for full-time international students.</p>
+      <p>IELTS 6.0 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    proof = verify_html(
+        current_html,
+        "https://www.example.ac.uk/courses/criminology-ba-hons-2024",
+        "https://www.example.ac.uk",
+        _base_payload(course_name="Criminology BA (Hons)", course_location="Worcester", international_fee=17700.0, duration=3.0, fee_year=2027),
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+    )
+    assert proof["bucket"] == "staged"
+    assert proof.get("dated_slug_verified_current") is True
+
+    archived_html = """
+    <html><body><main>
+      <h1>Criminology BA (Hons)</h1>
+      <p>This page is for 2021/22 entry only. Archived course.</p>
+    </main></body></html>
+    """
+    archived_proof = verify_html(
+        archived_html,
+        "https://www.example.ac.uk/courses/criminology-ba-hons-2021",
+        "https://www.example.ac.uk",
+        _base_payload(course_name="Criminology BA (Hons)", course_location="Worcester", international_fee=None, duration=3.0, fee_year=None),
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+    )
+    assert archived_proof["bucket"] == "held"
+    assert "year_suffixed_source" in archived_proof["reason_codes"]
+
+
+
 
 
 

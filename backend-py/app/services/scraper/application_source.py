@@ -1356,6 +1356,36 @@ async def resolve_dated_source_url(url: str, home: str) -> str | None:
     return None
 
 
+_PAST_INTAKE_ONLY_RE = re.compile(
+    r"(?i)\b(?:"
+    r"archived\s+(?:course|programme|program|prospectus|handbook|page)"
+    r"|no\s+longer\s+(?:accepting\s+applications|recruiting|offered|running)"
+    r"|(?:this\s+page\s+is\s+for|information\s+for)\s+20(?:1\d|2[0-4])(?:/\d{2})?\s+entry\s+only"
+    r"|you\s+are\s+viewing\s+(?:the\s+)?20(?:1\d|2[0-4])(?:/\d{2})?\s+(?:course|entry|archive)"
+    r")\b"
+)
+_CURRENT_UPCOMING_YEAR_RE = re.compile(r"\b20(?:26|27|28|29)\b")
+
+
+def _dated_page_is_past_only(url: str, html: str) -> bool:
+    """Return True ONLY when a year-suffixed URL's own page says it is a past/archived
+    intake (not a permanent slug linked by the current official catalogue)."""
+    if not dated_source(url):
+        return False
+    m = re.search(r"20(\d{2})(?!\d)", url)
+    slug_year = int(f"20{m.group(1)}") if m else None
+    cur_year = datetime.now(timezone.utc).year
+    if slug_year is not None and slug_year >= cur_year:
+        return False
+    if _PAST_INTAKE_ONLY_RE.search(html or ""):
+        return True
+    # If the page explicitly shows current/upcoming entry/fee years (e.g. 2026/2027/2028),
+    # the year in the URL is a permanent CMS slug, not a past-intake archive.
+    if _CURRENT_UPCOMING_YEAR_RE.search(html or ""):
+        return False
+    return True
+
+
 def verify_html(
     html,
     url,
@@ -1386,9 +1416,12 @@ def verify_html(
                            "reason_codes": [str(exc)], "evidence": {}})
     if archived_url(url):
         return sign_proof({**base, "bucket": "excluded", "reason_codes": ["archived_page"], "evidence": {}})
+    _dated_verified_current = False
     if dated_source(url):
-        return sign_proof({**base, "bucket": "held", "reason_codes": [
-            "current_source_unconfirmed", "year_suffixed_source"], "evidence": {}})
+        if _dated_page_is_past_only(url, html):
+            return sign_proof({**base, "bucket": "held", "reason_codes": [
+                "current_source_unconfirmed", "year_suffixed_source"], "evidence": {}})
+        _dated_verified_current = True
     raw_text = _extract_embedded_json_text(html)
     soup = BeautifulSoup(html, "html.parser")
     raw_title = soup.title.get_text(" ", strip=True) if soup.title else ""
@@ -1499,6 +1532,8 @@ def verify_html(
         base = {**base, "values": updated_values}
         if resolved_out is not None:
             resolved_out.update(resolved_updates)
+    if _dated_verified_current:
+        base = {**base, "dated_slug_verified_current": True}
     return sign_proof({**base, **result, "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
