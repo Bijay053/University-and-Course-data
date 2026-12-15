@@ -58,6 +58,48 @@ def _from_aut_points(html: str, url: str) -> tuple[float, str] | None:
         return None
     return years, f'AUT meta[name="points"]: {points:g} points / 120 points per year'
 
+_WORD_NUM_MAP = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+}
+_WORD_NUM_UNIT_RE = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight)\s+(years?|yrs?|months?)\b",
+    re.I,
+)
+_PER_YEAR_WEEKS_CLAUSE_RE = re.compile(
+    r"(?:(?:with\s+)?each\s+year\s+(?:is|being|comprising|consists?\s+of|has|includes?|of)\s+\d+(?:\.\d+)?\s*weeks?|"
+    r"\b\d+(?:\.\d+)?\s*weeks?\s*(?:per|a|each)\s+year\b|"
+    r"\b(?:plus|with)\s+(?:one|two|three|four|five|six|seven|eight|\d+)\s*weeks?\s*(?:of\s+)?(?:designated\s+)?(?:holiday|leave|vacation|break)\b)",
+    re.I,
+)
+_CAREER_TOPUP_DURATION_RE = re.compile(
+    r"\b(?:careers?\s+as|go\s+into\s+careers?|top[- ]?up\s+(?:to|degree|course|route|year)|"
+    r"after\s+(?:qualifying|completing|graduating)|upon\s+(?:qualifying|completion|graduation)|"
+    r"progress(?:ion)?\s+(?:on)?to\s+(?:the\s+)?(?:full|bsc|ba|registered))\b",
+    re.I,
+)
+_DEGREE_MIN_24M_RE = re.compile(
+    r"\b(?:ba|bsc|beng|llb|bmus|bed|bpharm|bmedsci|mbchb|mbbs|fda|fdsc|fdeng|"
+    r"bachelor(?:'s)?|foundation\s+degree|pre[- ]?reg(?:istration)?)\b",
+    re.I,
+)
+
+
+def _normalise_duration_prose(sentence: str) -> str:
+    """Remove per-year week breakdowns and convert spelled-out year/month counts to digits."""
+    cleaned = _PER_YEAR_WEEKS_CLAUSE_RE.sub(" ", sentence)
+    return _WORD_NUM_UNIT_RE.sub(
+        lambda m: f"{_WORD_NUM_MAP[m.group(1).lower()]} {m.group(2)}",
+        cleaned,
+    )
+
+
 _PATTERNS = (
     re.compile(rf"\b(?:{_LABELS})\b[\s:.\-]{{0,40}}(\d+(?:\.\d+)?)\s*({_UNIT})\b", re.I),
     re.compile(rf"\bfull[- ]?time\b[\s:.\-]{{0,20}}(\d+(?:\.\d+)?)\s*({_UNIT})\b", re.I),
@@ -1366,6 +1408,9 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
     # participates in the tournament at ×1 priority (lowest).
     parsed: list[tuple[float, float, str, str]] = list(parsed_sub_year)
     for s in sentences:
+        s = _normalise_duration_prose(s)
+        if _CAREER_TOPUP_DURATION_RE.search(s) and not re.search(rf"\b(?:{_LABELS})\b", s, re.I):
+            continue
         if _ACCELERATED.search(s):
             cleaned = compact(_ACCELERATED_DURATION_CLAUSE_RE.sub(" ", s))
             if cleaned == compact(s) or not _DURATION_VALUE_RE.search(cleaned):
@@ -1698,6 +1743,16 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             _, amount, unit, snippet = _month_same_n
 
     amount, unit = _convert_weeks(amount, unit)  # Issue 4: week→year/month
+    # Generic guard: a Bachelor's, Foundation Degree (FdSc/FdA), or Pre-registration
+    # Master's cannot legitimately be < 24 months. If the tournament winner is a
+    # sub-24-month value (e.g. a placement or module length), prefer the strongest
+    # Year candidate (>= 2 years) from the same page instead.
+    if unit == "Month" and amount < 24.0:
+        _title_hint = f"{url} {html[:4000]}"
+        if _DEGREE_MIN_24M_RE.search(_title_hint):
+            _yr_cands = [p for p in parsed if p[2] == "Year" and p[1] >= 2.0]
+            if _yr_cands:
+                _, amount, unit, snippet = _yr_cands[0]
     return [
         ExtractionResult(
             field_key="duration",

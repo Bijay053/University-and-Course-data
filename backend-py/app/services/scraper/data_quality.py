@@ -736,6 +736,16 @@ def _check_course(
                     add("warning", "suspicious_duration",
                         f"Duration {dur_val} month(s) is outside the expected range "
                         f"(0 < duration ≤ {_DURATION_MONTH_MAX}).")
+                elif dur_val < 24 and re.search(
+                    r"\b(?:bachelor(?:'s)?|ba|bsc|beng|llb|fdsc|fda|foundation\s+degree|"
+                    r"pre[- ]?reg(?:istration)?)\b",
+                    f"{name} {degree_level_raw}",
+                    re.I,
+                ):
+                    add("warning", "suspicious_duration",
+                        f"Duration {dur_val:g} month(s) is under 24 months for a Bachelor's, "
+                        "Foundation Degree, or Pre-registration Master's — likely a placement, "
+                        "module, or weeks-per-year value; re-extract full-time course length in years.")
             elif duration_term in ("week", "weeks"):
                 if dur_val <= 0 or dur_val > _DURATION_WEEK_MAX:
                     add("warning", "suspicious_duration",

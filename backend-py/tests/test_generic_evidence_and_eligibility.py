@@ -821,6 +821,40 @@ def test_student_visa_eligibility_pgce_included_and_non_visa_excluded():
         assert expected_code in p["reason_codes"], f"{title} expected {expected_code}, got {p['reason_codes']}"
 
 
+def test_duration_word_numbers_ignore_weeks_per_year_and_career_topup():
+    import asyncio
+    from app.services.scraper.extractors import duration as dur_ext
+
+    midwifery_html = """
+    <html><body><main>
+      <h1>Midwifery BSc (Hons)</h1>
+      <p>Overview: This is a three year full-time degree, each year is 45 weeks with seven weeks designated holiday.</p>
+    </main></body></html>
+    """
+    res_mid = asyncio.run(dur_ext.extract(midwifery_html, "https://www.example.ac.uk/courses/midwifery-bsc-hons"))
+    assert res_mid and res_mid[0].value == 3.0 and res_mid[0].normalized["duration_term"] == "Year"
+
+    physio_html = """
+    <html><body><main>
+      <h1>Physiotherapy (Pre-registration) MSc</h1>
+      <p>The course is studied full-time over two years, with each year comprising 46 weeks of learning to incorporate placements.</p>
+    </main></body></html>
+    """
+    res_phy = asyncio.run(dur_ext.extract(physio_html, "https://www.example.ac.uk/courses/physiotherapy-msc-pre-registration"))
+    assert res_phy and res_phy[0].value == 2.0 and res_phy[0].normalized["duration_term"] == "Year"
+
+    na_html = """
+    <html><body><main>
+      <h1>Nursing Associate FdSc</h1>
+      <p>Study this course over two years full-time on campus.</p>
+      <p>Students can go into careers as clinical associates and top-up to full BSc Nursing in 18 months.</p>
+    </main></body></html>
+    """
+    res_na = asyncio.run(dur_ext.extract(na_html, "https://www.example.ac.uk/courses/nursing-associate-fdsc"))
+    assert res_na and res_na[0].value == 2.0 and res_na[0].normalized["duration_term"] == "Year"
+
+
+
 
 
 
