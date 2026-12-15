@@ -615,6 +615,24 @@ def _evaluate(
 
     if _WORKPLACE_APPRENTICESHIP_TITLE_RE.search(_title_and_url):
         excluded.append("workplace_based")
+    elif re.search(
+        r"\b(?:assessment\s+only(?:\s+route)?(?:\s+to\s+qts)?|school\s+direct\s*\(?\s*salaried|"
+        r"salaried\s+pgce|pgclthe|learning\s+and\s+teaching\s+in\s+higher\s+education|"
+        r"teaching\s+and\s+learning\s+support\s*(?:fda|foundation\s+degree)?|"
+        r"early\s+years\s*\(?\s*0\s*[-–]\s*8\s*\)?)\b",
+        _title_and_url,
+        re.I,
+    ):
+        excluded.append("workplace_based")
+
+    if re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I):
+        excluded.append("online_only")
+
+    if re.search(r"\b(?:subject\s+knowledge\s+enhancement|celta|delta)\b", _title_and_url, re.I):
+        excluded.append("short_non_visa_course")
+
+    if re.search(r"\breturn\s+to\s+(?:nursing|midwifery|healthcare|clinical|social\s+work|practice)\b", _title_and_url, re.I):
+        excluded.append("requires_uk_registration_workplace")
 
     if _UK_REG_REQUIRED_RE.search(page_text) and _WORKPLACE_EMPLOYER_RE.search(page_text):
         excluded.append("requires_uk_registration_workplace")
@@ -686,7 +704,12 @@ def _evaluate(
         excluded.append("online_only")
 
     # ── 2. Eligibility confirmation (structured OR course-page fee/entry OR central intl page) ───
-    if "domestic_only" not in excluded and "requires_uk_registration_workplace" not in excluded and "workplace_based" not in excluded:
+    if (
+        "domestic_only" not in excluded
+        and "requires_uk_registration_workplace" not in excluded
+        and "workplace_based" not in excluded
+        and "short_non_visa_course" not in excluded
+    ):
         structured_market_ok = bool(re.fullmatch(
             r"(?:international(?: students| applicants)?|(?:home|domestic)(?: students)? and international(?: students)?)",
             market.strip(), re.I,
@@ -725,27 +748,11 @@ def _evaluate(
             and values.get("international_eligible") is not False
             and _course_fee_or_entry_intl
         )
-        # UK PGCE with QTS (school-based teacher training, excluding International PGCE / iPGCE)
-        # requires explicit international eligibility / Student visa confirmation rather than
-        # generic boilerplate fee text.
-        _is_uk_pgce_qts = bool(
-            re.search(r"\bpgce\b", _title_and_url, re.I)
-            and not re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I)
-            and (
-                re.search(r"\bqts\b|qualified\s+teacher\s+status", _title_and_url, re.I)
-                or re.search(r"\bqualified\s+teacher\s+status\b|\bregional\s+training\s+hubs?\b", page_text, re.I)
-            )
-            and re.search(r"\b(?:school[- ]based|school\s+placements?|placements?\s+(?:in|across)\s+schools?|gcse\s+grade)\b", page_text, re.I)
-        )
-        if _is_uk_pgce_qts:
-            _explicit_pgce_intl = bool(re.search(
-                r"\b(?:student\s+(?:route\s+)?visa|visa\s+sponsorship|"
-                r"international\s+(?:students?|applicants?)\s+(?:can|may|are\s+(?:welcome|eligible)\s+to)\s+apply)\b",
-                course_specific_text, re.I,
-            ))
-            if not _explicit_pgce_intl:
-                excluded.append("pgce_teacher_training")
-        elif not (structured_market_ok or page_intl_ok):
+        # Full-time on-campus PGCEs (Primary, Secondary, Further Education) are
+        # Student-visa eligible unless restricted to home students, part-time,
+        # salaried/School Direct salaried, apprenticeship, Assessment Only, or
+        # offshore International PGCE (iPGCE) — all handled above.
+        if not (structured_market_ok or page_intl_ok):
             central_intl_ev = (
                 verify_central_international_eligibility(central_sources, home or url, values)
                 if (not _has_structured_market_field and _is_standard_ft_oc and central_sources)

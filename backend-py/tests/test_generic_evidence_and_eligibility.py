@@ -717,7 +717,7 @@ def test_category_and_degree_level_integrated_masters_medicine_and_celta():
         ("Chemistry MChem (Hons)", "Master's"),
         ("Mathematics MMath (Hons)", "Master's"),
         ("Biology MBiol (Hons)", "Master's"),
-        ("Medicine MBChB", "Bachelor of Medicine"),
+        ("Medicine MBChB", "MBChB"),
         ("Medicine MBBS", "Bachelor of Medicine"),
         ("CELTA", "Certificate"),
         ("Learning and Teaching in Higher Education (PGCLTHE)", "Graduate Certificate"),
@@ -770,6 +770,56 @@ def test_permanent_year_slug_with_current_facts_is_not_held_as_year_suffixed_sou
     )
     assert archived_proof["bucket"] == "held"
     assert "year_suffixed_source" in archived_proof["reason_codes"]
+
+
+def test_student_visa_eligibility_pgce_included_and_non_visa_excluded():
+    from app.services.scraper.application_source import verify_html
+
+    pgce_html = """
+    <html><body><main>
+      <h1>PGCE Secondary Mathematics with QTS</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+        <dt>Start date</dt><dd>September 2027</dd>
+      </dl>
+      <p>International tuition fees for 2027/28: £18,900 per year for full-time international students.</p>
+      <p>Includes school placements and leads to Qualified Teacher Status (QTS). IELTS 6.5 overall with no band below 6.0.</p>
+    </main></body></html>
+    """
+    pgce_proof = verify_html(
+        pgce_html,
+        "https://www.example.ac.uk/courses/pgce-secondary-mathematics-with-qts",
+        "https://www.example.ac.uk",
+        _base_payload(course_name="PGCE Secondary Mathematics with QTS", course_location="Worcester", international_fee=18900.0, duration=1.0, fee_year=2027, ielts_overall=6.5, ielts_listening=6.0, ielts_reading=6.0, ielts_writing=6.0, ielts_speaking=6.0),
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+    )
+    assert pgce_proof["bucket"] == "staged"
+
+    for title, slug, expected_code in (
+        ("International PGCE", "international-pgce", "online_only"),
+        ("CELTA", "celta", "short_non_visa_course"),
+        ("Subject Knowledge Enhancement", "subject-knowledge-enhancement", "short_non_visa_course"),
+        ("Return to Nursing Practice", "return-to-nursing-practice", "requires_uk_registration_workplace"),
+        ("Learning and Teaching in Higher Education (PGCLTHE)", "learning-and-teaching-in-higher-education-pgclthe", "workplace_based"),
+        ("Assessment Only Route to QTS", "assessment-only-route", "workplace_based"),
+        ("Early Years (0-8) Foundation Degree", "early-years-0-8-foundation-degree", "workplace_based"),
+        ("Teaching and Learning Support FdA", "teaching-and-learning-support-fda", "workplace_based"),
+    ):
+        p = verify_html(
+            pgce_html.replace("PGCE Secondary Mathematics with QTS", title),
+            f"https://www.example.ac.uk/courses/{slug}",
+            "https://www.example.ac.uk",
+            _base_payload(course_name=title, course_location="Worcester", international_fee=18900.0, duration=1.0, fee_year=2027),
+            university_id=113,
+            central_checked=True,
+            uni_city="Worcester",
+        )
+        assert p["bucket"] == "excluded", f"{title} expected excluded, got {p['bucket']}"
+        assert expected_code in p["reason_codes"], f"{title} expected {expected_code}, got {p['reason_codes']}"
+
 
 
 

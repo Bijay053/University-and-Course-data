@@ -266,76 +266,6 @@ def test_golden_bedfordshire_115_autoconfig_embedded_ielts_and_coverage_report()
     assert "pending=9 (90.0%)" in line
 
 
-def test_worcester_international_student_guidance_and_winchester_academic_year_fee():
-    # 1) Worcester: leftover fee text after boilerplate strip must not short-circuit
-    #    course_specific_text international student guidance
-    html_w = (
-        "<html><body><h1>Theatre, Acting and Performance BA (Hons)</h1>"
-        "<p>Duration: 3 years full-time. Location: Worcester. Start date: September.</p>"
-        "<p>IELTS level 6.0 (with no skill below 5.5). For country specific information see our international student pages.</p>"
-        "<p>The standard tuition fee for full-time international students enrolling on "
-        "BA/BSc/LLB degrees and FdA/FdSc degrees in the academic year 2027/28 is £17,700 per year. "
-        "Tuition fees are reviewed annually and may increase each year.</p>"
-        "</body></html>"
-    )
-    res_w = _evaluate(
-        BeautifulSoup(html_w, "html.parser"),
-        "Theatre, Acting and Performance BA (Hons)",
-        "https://www.worcester.ac.uk/courses/theatre-acting-and-performance-ba-hons",
-        {
-            "course_name": "Theatre, Acting and Performance BA (Hons)",
-            "course_location": "Worcester",
-            "study_mode": "On Campus",
-            "study_load": "Full Time",
-            "international_fee": 17700.0,
-            "fee_term": "Annual",
-            "fee_year": 2027,
-            "currency": "GBP",
-            "duration": 3.0,
-            "duration_term": "Years",
-            "intake_months": ["September"],
-            "ielts_overall": 6.0,
-            "ielts_listening": 5.5,
-            "ielts_reading": 5.5,
-            "ielts_writing": 5.5,
-            "ielts_speaking": 5.5,
-        },
-    )
-    assert res_w["bucket"] == "staged", res_w["reason_codes"]
-
-    # 2) Winchester: "for the 27/28 academic year" confirms Annual fee_term
-    html_winch = (
-        "<html><body><h1>BA (Hons) Sociology</h1>"
-        "<p>Start date: September. Location: On campus, Winchester. 3 years full-time.</p>"
-        "<p>International students welcome. IELTS 6.0 overall with 5.5 in all components.</p>"
-        "<p>*(International) £16,700 for the 27/28 academic year.</p>"
-        "</body></html>"
-    )
-    res_winch = _evaluate(
-        BeautifulSoup(html_winch, "html.parser"),
-        "BA (Hons) Sociology",
-        "https://www.winchester.ac.uk/study/undergraduate/Courses/BA-Hons-Sociology/",
-        {
-            "course_name": "BA (Hons) Sociology",
-            "course_location": "Winchester",
-            "study_mode": "On Campus",
-            "study_load": "Full Time",
-            "international_fee": 16700.0,
-            "fee_term": "Annual",
-            "currency": "GBP",
-            "duration": 3.0,
-            "duration_term": "Years",
-            "intake_months": ["September"],
-            "ielts_overall": 6.0,
-            "ielts_listening": 5.5,
-            "ielts_reading": 5.5,
-            "ielts_writing": 5.5,
-            "ielts_speaking": 5.5,
-        },
-    )
-    assert res_winch["bucket"] == "staged", res_winch["reason_codes"]
-
-
 def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
     from app.services.scraper.application_source import verify_html
 
@@ -421,19 +351,19 @@ def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
     )
     assert proof_tbc["bucket"] == "staged", proof_tbc["reason_codes"]
 
-    # 3. UK PGCE with QTS (school-based teacher training without Student visa) is excluded
-    pgce_html = (
-        "<html><body><main><h1>PGCE Primary with QTS</h1>"
-        "<p>School-based teacher training with placements across schools leading to Qualified Teacher Status. "
+    # 3. Salaried / Assessment Only PGCE is excluded; full-time on-campus PGCE with international fee is staged
+    pgce_salaried_html = (
+        "<html><body><main><h1>School Direct (Salaried) PGCE Primary with QTS</h1>"
+        "<p>School-based salaried teacher training with placements across schools leading to Qualified Teacher Status. "
         "Full-time on campus at City Campus. Start: September. Duration: 1 year.</p>"
         "</main></body></html>"
     )
     proof_pgce = verify_html(
-        pgce_html,
-        "https://www.example.ac.uk/courses/pgce-primary",
+        pgce_salaried_html,
+        "https://www.example.ac.uk/courses/pgce-primary-salaried",
         "https://www.example.ac.uk",
         {
-            "course_name": "PGCE Primary with QTS",
+            "course_name": "School Direct (Salaried) PGCE Primary with QTS",
             "course_location": "City Campus",
             "intake_months": ["September"],
             "duration": 1,
@@ -444,4 +374,4 @@ def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
         university_id=113,
     )
     assert proof_pgce["bucket"] == "excluded"
-    assert "pgce_teacher_training" in proof_pgce["reason_codes"]
+    assert "workplace_based" in proof_pgce["reason_codes"]

@@ -33,6 +33,7 @@ field_key = "degree_level"
 CANONICAL_DEGREE_LEVELS: frozenset[str] = frozenset({
     "Bachelor's",
     "Bachelor of Medicine",
+    "MBChB",
     "Master's",
     "Doctorate",
     "Graduate Certificate",
@@ -129,7 +130,8 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ), "Master's"),
     (re.compile(r"\bintegrated\s+masters?\b", re.IGNORECASE), "Master's"),
     # ── Bachelor of Medicine (MBChB / MBBS / BMBS) ───────────────────────────
-    (re.compile(r"\b(?:mbchb|mb\s*chb|mbbs|mb\s*bs|bmbs|bm\s*bs|mb\s*bch|bm\s*bch)\b", re.IGNORECASE), "Bachelor of Medicine"),
+    (re.compile(r"\b(?:mbchb|mb\s*chb)\b", re.IGNORECASE), "MBChB"),
+    (re.compile(r"\b(?:mbbs|mb\s*bs|bmbs|bm\s*bs|mb\s*bch|bm\s*bch)\b", re.IGNORECASE), "Bachelor of Medicine"),
     # ── Bachelor's ───────────────────────────────────────────────────────────
     # UK nursing/midwifery/law abbreviations added:
     #   BNurs = Bachelor of Nursing
