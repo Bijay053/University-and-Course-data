@@ -1293,6 +1293,8 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     tbcCount: number;
   };
   const [universityResults, setUniversityResults] = useState<UniversityScrapeResult[]>([]);
+  const [universityResultsPage, setUniversityResultsPage] = useState(1);
+  const UNIVERSITY_RESULTS_PAGE_SIZE = 10;
   const fetchUniversityResults = useCallback(() => {
     fetch("/api/scrape/university-results", { cache: "no-store", credentials: "include" })
       .then((r) => (r.ok ? r.json() : null))
@@ -5269,7 +5271,12 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
         <section className="mt-4" aria-label="Review conversation" data-testid="review-assistant-zero-pending">{assistantPanel}</section>
       )}
 
-      {universityResults.length > 0 && (
+      {universityResults.length > 0 && (() => {
+        const totalUniPages = Math.max(1, Math.ceil(universityResults.length / UNIVERSITY_RESULTS_PAGE_SIZE));
+        const safeUniPage = Math.min(universityResultsPage, totalUniPages);
+        const startIdx = (safeUniPage - 1) * UNIVERSITY_RESULTS_PAGE_SIZE;
+        const pageRows = universityResults.slice(startIdx, startIdx + UNIVERSITY_RESULTS_PAGE_SIZE);
+        return (
         <Card className="border border-gray-200" data-testid="card-university-scrape-results">
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
@@ -5298,7 +5305,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {universityResults.map((row) => (
+                  {pageRows.map((row) => (
                     <tr key={row.universityId} className="hover:bg-gray-50/70">
                       <td className="py-2 pr-3 font-medium text-gray-900">{row.universityName}</td>
                       <td className="py-2 px-2">
@@ -5339,9 +5346,40 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                 </tbody>
               </table>
             </div>
+            {totalUniPages > 1 && (
+              <div className="flex items-center justify-between gap-2 pt-3 mt-2 border-t text-xs text-muted-foreground">
+                <span>
+                  Showing {startIdx + 1}–{Math.min(startIdx + UNIVERSITY_RESULTS_PAGE_SIZE, universityResults.length)} of {universityResults.length} universities
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={safeUniPage <= 1}
+                    onClick={() => setUniversityResultsPage((p) => Math.max(1, p - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <span className="px-2 tabular-nums">
+                    Page {safeUniPage} of {totalUniPages}
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={safeUniPage >= totalUniPages}
+                    onClick={() => setUniversityResultsPage((p) => Math.min(totalUniPages, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
-      )}
+        );
+      })()}
 
       {/* Force-cancel confirmation dialog — replaces native browser confirm() */}
       <Dialog open={showForceCancelDialog} onOpenChange={setShowForceCancelDialog}>
