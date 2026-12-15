@@ -420,13 +420,20 @@ async def generate(
                 _append_call_log(call_type, model_name, in_tok, out_tok, cost, duration_ms, True, None, course_url)
                 return GeminiResponse(text, in_tok, out_tok, cost, call_type=call_type, model=model_name)
             except asyncio.TimeoutError:
-                # Genuine SDK/API slowness — do NOT retry (that would double the
-                # per-course wall-time this task is trying to cut).  Record the
-                # timeout so repeated ones open the circuit breaker.
+                # Retry transient AI fallback timeouts with bounded backoff before
+                # recording a circuit-breaker timeout; never drop or skip the course.
+                if attempt < min(_MAX_RETRIES, 2):
+                    wait = 2.0 * (2 ** attempt)
+                    log.warning(
+                        "[GEMINI TIMEOUT] %s attempt %d timed out after %ss [%s] — retrying in %.1fs",
+                        model_name, attempt + 1, timeout_s, call_type, wait,
+                    )
+                    await asyncio.sleep(wait)
+                    continue
                 _quota_tracker.record_timeout(timeout_s)
                 duration_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
                 log.warning(
-                    "[GEMINI TIMEOUT] %s timed out after %ss [%s]",
+                    "[GEMINI TIMEOUT] %s timed out after %ss [%s] (retries exhausted)",
                     model_name, timeout_s, call_type,
                 )
                 _append_call_log(

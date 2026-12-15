@@ -122,10 +122,38 @@ async def quarantine_reextracted_online_course(
     return True
 
 
+_BOOLEAN_MODEL_FIELDS: frozenset[str] = frozenset({
+    "international_eligible",
+    "on_campus_available",
+    "duolingo_accepted",
+    "cambridge_accepted",
+    "pte_accepted",
+    "toefl_accepted",
+    "has_central_fee_page",
+})
+_FLOAT_MODEL_FIELDS: frozenset[str] = frozenset({
+    "duration", "international_fee",
+    "ielts_overall", "ielts_listening", "ielts_speaking", "ielts_writing", "ielts_reading",
+    "pte_overall", "pte_listening", "pte_speaking", "pte_writing", "pte_reading",
+    "toefl_overall", "toefl_listening", "toefl_speaking", "toefl_writing", "toefl_reading",
+    "cambridge_overall", "duolingo_overall",
+    "academic_score", "eligibility_confidence", "decision_score",
+    "avg_verification_confidence", "pub_score",
+})
+_INT_MODEL_FIELDS: frozenset[str] = frozenset({
+    "intake_days", "completeness", "academic_level_option_id", "course_id",
+})
+
+
 def _clean_model_value(field_name: str, value: Any) -> Any:
-    """Normalize extractor values to the types required by ScrapedCourse."""
+    """Normalize extractor values to the strict types required by ScrapedCourse
+    so a single malformed field never aborts the whole row INSERT."""
     if isinstance(value, float) and not math.isfinite(value):
         return None
+
+    if field_name in _BOOLEAN_MODEL_FIELDS:
+        from app.services.scraper.application_policy import coerce_bool
+        return coerce_bool(value)
 
     if field_name == "fee_year":
         if value is None or isinstance(value, bool):
@@ -141,6 +169,41 @@ def _clean_model_value(field_name: str, value: Any) -> Any:
                 year = int(m_year.group(1))
                 return year if 1900 <= year <= 2200 else None
             return None
+        return None
+
+    if field_name in _FLOAT_MODEL_FIELDS:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            fval = float(value)
+            return fval if math.isfinite(fval) else None
+        if isinstance(value, str):
+            s = value.strip().replace(",", "")
+            if not s:
+                return None
+            try:
+                fval = float(s)
+                return fval if math.isfinite(fval) else None
+            except ValueError:
+                return None
+        return None
+
+    if field_name in _INT_MODEL_FIELDS:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return int(value) if value.is_integer() else None
+        if isinstance(value, str):
+            s = value.strip()
+            if not s:
+                return None
+            try:
+                return int(float(s))
+            except ValueError:
+                return None
+        return None
 
     return value
 

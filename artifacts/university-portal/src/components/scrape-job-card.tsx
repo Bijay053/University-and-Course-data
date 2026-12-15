@@ -538,6 +538,7 @@ export type ScrapeJobCardProps = {
   /** Running server job attached when opening /scraping in another browser/tab. */
   initialJobId?: string;
   initialStartedAt?: string | null;
+  initialStatus?: string | null;
 };
 
 const MAX_LOGS = 5000;
@@ -649,7 +650,7 @@ function UniPicker({ value, onChange, universities, disabled }: {
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversityId, currentReview, onReviewReady, onReportStarted, onRemove, canRemove, forceResetKey, initialJobId, initialStartedAt }: ScrapeJobCardProps) {
+export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversityId, currentReview, onReviewReady, onReportStarted, onRemove, canRemove, forceResetKey, initialJobId, initialStartedAt, initialStatus }: ScrapeJobCardProps) {
   const { toast } = useToast();
   const { can } = useCan();
   const slotKey = `scrape_slot_${slotId}_jobId`;
@@ -910,9 +911,20 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     if (!savedJobId) return;
     if (activeJobId === savedJobId && (phase === "running" || phase === "done")) return;
     sessionStorage.setItem(slotKey, savedJobId);
+    const terminalStatuses = new Set([
+      "completed", "completed_with_warnings", "failed", "failed_degraded", "stopped", "cancelled",
+    ]);
+    const isFinished = Boolean(initialStatus && terminalStatuses.has(initialStatus));
+    setActiveJobId(savedJobId);
+    if (isFinished) {
+      // Finished runs must load with their final status immediately — never flash "Running" or Stop.
+      setScraping(false);
+      setPhase("done");
+      pollJobStatus(savedJobId);
+      return;
+    }
     setScraping(true);
     setPhase("running");
-    setActiveJobId(savedJobId);
     // Restore elapsed timer — prefer server startedAt when provided, else saved start time
     const serverT0 = parseServerTimestampMs(initialStartedAt);
     const savedT0 = sessionStorage.getItem(startTimeKey);
@@ -923,7 +935,7 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     }
     setNow(Date.now());
     pollJobStatus(savedJobId);
-  }, [initialJobId, initialStartedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [initialJobId, initialStartedAt, initialStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Tick the clock every second while running
   useEffect(() => {

@@ -1278,7 +1278,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     }
     return [...restored].sort((a, b) => a - b);
   });
-  const [slotServerJobs, setSlotServerJobs] = useState<Record<number, { jobId: string; startedAt?: string | null }>>({});
+  const [slotServerJobs, setSlotServerJobs] = useState<Record<number, { jobId: string; startedAt?: string | null; status?: string | null }>>({});
 
   type UniversityScrapeResult = {
     universityId: number;
@@ -1326,7 +1326,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
           const rawList = data?.slots ?? data?.activeJobs ?? [];
           if (cancelled || !rawList.length) return;
           const serverActive = rawList
-            .map((j) => ({ jobId: j.runtimeJobId ?? j.jobId ?? j.id ?? "", startedAt: j.startedAt ?? null }))
+            .map((j) => ({ jobId: j.runtimeJobId ?? j.jobId ?? j.id ?? "", startedAt: j.startedAt ?? null, status: j.status ?? null }))
             .filter((j) => Boolean(j.jobId));
           if (!serverActive.length) return;
 
@@ -1340,7 +1340,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
             }
           }
 
-          const assigned: Record<number, { jobId: string; startedAt?: string | null }> = {};
+          const assigned: Record<number, { jobId: string; startedAt?: string | null; status?: string | null }> = {};
           const neededSlots = new Set<number>();
           for (const item of serverActive) {
             const existingSlot = existingByJob.get(item.jobId);
@@ -4029,6 +4029,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               forceResetKey={forceResetKey}
               initialJobId={slotServerJobs[id]?.jobId}
               initialStartedAt={slotServerJobs[id]?.startedAt}
+              initialStatus={slotServerJobs[id]?.status}
             />
           ))}
         </div>

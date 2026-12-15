@@ -25,10 +25,58 @@ _NUMERIC_PROTECTED = frozenset({
     "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
     "pte_overall", "toefl_overall", "cambridge_overall", "duolingo_overall",
 })
+_BOOL_PROTECTED = frozenset({
+    "international_eligible", "on_campus_available",
+})
+
+_TRUTHY_BOOL_STRINGS = frozenset({
+    "true", "1", "yes", "y", "available", "eligible", "open", "accepted",
+    "international", "international students", "international applicants",
+    "overseas", "overseas students", "home and international",
+    "home and international students", "uk and international",
+    "domestic and international", "all students",
+    "on campus", "on-campus", "in person", "in-person", "campus",
+})
+_FALSY_BOOL_STRINGS = frozenset({
+    "false", "0", "no", "n", "unavailable", "ineligible", "not available",
+    "not eligible", "not accepted", "closed", "domestic", "domestic only",
+    "domestic students", "domestic students only", "uk only", "uk students",
+    "uk students only", "home only", "home students", "home students only",
+    "online only", "distance only",
+})
+
+
+def coerce_bool(value):
+    """Coerce extractor labels ('International Students', 'Yes', 'Available', etc.)
+    into strict Python bool or None so PostgreSQL BOOLEAN inserts never crash."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        norm = " ".join(value.strip().lower().split())
+        if not norm:
+            return None
+        if norm in _TRUTHY_BOOL_STRINGS:
+            return True
+        if norm in _FALSY_BOOL_STRINGS:
+            return False
+        if "international" in norm and not any(x in norm for x in ("not ", "no ", "ineligible", "unavailable", "domestic only", "uk only")):
+            return True
+        if any(x in norm for x in ("domestic only", "uk only", "home only", "not available", "ineligible", "online only")):
+            return False
+        return None
+    return None
 
 
 def values_of(row):
-    def clean(value, *, numeric: bool = False):
+    def clean(value, *, numeric: bool = False, boolean: bool = False):
+        if boolean:
+            return coerce_bool(value)
         if isinstance(value, (list, tuple)):
             return [clean(x) for x in value]
         if value is None or isinstance(value, bool):
@@ -40,11 +88,13 @@ def values_of(row):
                     try:
                         return float(stripped)
                     except ValueError:
-                        return value
+                        return None
+                return None
             return value
         return float(value)
     return {key: clean(row.get(key) if isinstance(row, dict) else getattr(row, key, None),
-                       numeric=key in _NUMERIC_PROTECTED)
+                       numeric=key in _NUMERIC_PROTECTED,
+                       boolean=key in _BOOL_PROTECTED)
             for key in PROTECTED}
 
 

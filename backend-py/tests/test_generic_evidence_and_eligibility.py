@@ -453,4 +453,29 @@ def test_pre_masters_classified_as_foundation_not_masters():
     assert classify_degree_level("Business Administration MSc")[0] == "Master's"
 
 
+def test_typed_boolean_and_numeric_coercion_prevents_insert_typeerror():
+    from app.services.scraper.application_policy import coerce_bool, values_of
+    from app.services.scraper.stage_course import _clean_model_value
+
+    assert coerce_bool("International Students") is True
+    assert coerce_bool("Yes") is True
+    assert coerce_bool("Available") is True
+    assert coerce_bool("UK students only") is False
+    assert coerce_bool("Online only") is False
+    assert coerce_bool("not a boolean label") is None
+
+    assert _clean_model_value("international_eligible", "International Students") is True
+    assert _clean_model_value("on_campus_available", "On Campus") is True
+    assert _clean_model_value("international_eligible", "unknown-label") is None
+    assert _clean_model_value("international_fee", "18,045") == 18045.0
+    assert _clean_model_value("international_fee", "TBC") is None
+    assert _clean_model_value("fee_year", "2027/28") == 2027
+    assert _clean_model_value("completeness", "88") == 88
+
+    vals = values_of({"international_eligible": "International Students", "on_campus_available": "Yes"})
+    assert vals["international_eligible"] is True
+    assert vals["on_campus_available"] is True
+
+
+
 
