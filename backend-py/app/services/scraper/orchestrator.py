@@ -5005,12 +5005,30 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
             job.discovered_config = {
                 **(job.discovered_config or {}),
                 "catalogue_inventory": _catalogue_inventory,
-                "catalogue_total": _inventory["total"],
+                "catalogue_total": _inventory.get("catalogue_total") or _inventory["total"],
+                "effective_catalogue_total": _inventory.get("effective_catalogue_total") or _inventory["total"],
+                "catalogue_found": len(links),
+                "catalogue_gap_pct": _inventory.get("catalogue_gap_pct", 0.0),
+                "catalogue_gap_warning": bool(_inventory.get("catalogue_gap_warning")),
+                "joint_honours_hubs_skipped": _inventory.get("joint_honours_hubs_skipped", 0),
             }
+            if _inventory.get("catalogue_gap_warning"):
+                await emit(
+                    "status",
+                    f"[DISCOVER WARNING] Official catalogue gap > 2%: found {len(links)} of "
+                    f"{_inventory.get('effective_catalogue_total', _inventory['total'])} "
+                    f"(reported total {_inventory.get('catalogue_total', _inventory['total'])}, "
+                    f"gap {_inventory.get('catalogue_gap_pct', 0.0)}%)",
+                    phase="discover",
+                    kind="catalogue_coverage_gap",
+                    count=len(links),
+                    total_candidates=_inventory.get("catalogue_total") or _inventory["total"],
+                    gap_pct=_inventory.get("catalogue_gap_pct", 0.0),
+                )
             await emit("status", format_fast_mode_cap_message(
-                len(links), _inventory["total"], fast_mode=bool(job.fast_mode)),
+                len(links), _inventory.get("catalogue_total") or _inventory["total"], fast_mode=bool(job.fast_mode)),
                 phase="discover", kind="static_catalogue_inventory",
-                count=len(links), total_candidates=_inventory["total"])
+                count=len(links), total_candidates=_inventory.get("catalogue_total") or _inventory["total"])
         elif not _targeted_retry and links and not _catalogue_inventory:
             _catalogue_inventory = [
                 {

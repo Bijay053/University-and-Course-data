@@ -599,6 +599,75 @@ def test_name_matches_strips_site_pipe_and_parenthetical_slug_suffixes():
     assert not _name_matches("Postgraduate study", "Terrorism, International Crime and Global Security MA")
 
 
+def test_catalogue_inventory_js_pagination_joint_honours_and_gap_warning():
+    import asyncio, json
+    from app.services.scraper.catalogue_inventory import is_joint_honours_hub, read_static_catalogue
+
+    assert is_joint_honours_hub("Animation (Joint Honours)", "https://www.example.ac.uk/courses/animation-joint-honours")
+    assert not is_joint_honours_hub("Animation and Filmmaking BA (Hons)", "https://www.example.ac.uk/courses/animation-and-filmmaking-ba-hons")
+    assert not is_joint_honours_hub("Psychology and Sociology BA/BSc (Hons)", "https://www.example.ac.uk/courses/psychology-and-sociology-babsc-hons")
+
+    pages_map = {
+        "https://www.example.ac.uk/study/find-a-course/home.aspx": (
+            '<html><head><script src="/js/course-finder.js"></script></head><body>'
+            '<div id="results-count"></div></body></html>'
+        ),
+        "https://www.example.ac.uk/js/course-finder.js": (
+            'function r(){var e="https://api.example.ac.uk",t="/course-search";'
+            'fetch(e+t).then(function(){var l="/courses/"+i.sys.slug;updateURLPath("index",1);})}'
+        ),
+        "https://api.example.ac.uk/course-search": json.dumps({
+            "TotalCount": 4, "PageCount": 2, "PageIndex": 0, "PageSize": 2,
+            "Items": [
+                {"title": "Animation (Joint Honours)", "sys": {"slug": "animation-joint-honours"}},
+                {"title": "Animation and Filmmaking BA (Hons)", "sys": {"slug": "animation-and-filmmaking-ba-hons"}},
+            ],
+        }),
+        "https://api.example.ac.uk/course-search?index=1": json.dumps({
+            "TotalCount": 4, "PageCount": 2, "PageIndex": 1, "PageSize": 2,
+            "Items": [
+                {"title": "Animation and Game Art BA (Hons)", "sys": {"slug": "animation-and-game-art-ba-hons"}},
+                {"title": "Psychology and Sociology BA/BSc (Hons)", "sys": {"slug": "psychology-and-sociology-babsc-hons"}},
+            ],
+        }),
+    }
+
+    async def fake_fetch(url):
+        return pages_map.get(url, "")
+
+    inv = asyncio.run(read_static_catalogue(
+        ["https://www.example.ac.uk/study/find-a-course/home.aspx"],
+        "https://www.example.ac.uk",
+        [r"^https://www\.example\.ac\.uk/courses/[^/?#]+/?$"],
+        [],
+        max_courses=100,
+        fetch=fake_fetch,
+    ))
+    sel_urls = {x["url"] for x in inv["selected"]}
+    assert inv["catalogue_total"] == 4
+    assert inv["joint_honours_hubs_skipped"] == 1
+    assert len(sel_urls) == 3
+    assert "https://www.example.ac.uk/courses/animation-joint-honours" not in sel_urls
+    assert "https://www.example.ac.uk/courses/animation-and-filmmaking-ba-hons" in sel_urls
+    assert "https://www.example.ac.uk/courses/animation-and-game-art-ba-hons" in sel_urls
+    assert "https://www.example.ac.uk/courses/psychology-and-sociology-babsc-hons" in sel_urls
+    assert inv["catalogue_gap_pct"] == 0.0
+    assert inv["catalogue_gap_warning"] is False
+
+    # Cap at 2 courses -> 33.3% gap (>2%) must trigger catalogue_gap_warning
+    capped = asyncio.run(read_static_catalogue(
+        ["https://www.example.ac.uk/study/find-a-course/home.aspx"],
+        "https://www.example.ac.uk",
+        [r"^https://www\.example\.ac\.uk/courses/[^/?#]+/?$"],
+        [],
+        max_courses=2,
+        fetch=fake_fetch,
+    ))
+    assert capped["catalogue_gap_pct"] > 2.0
+    assert capped["catalogue_gap_warning"] is True
+
+
+
 
 
 

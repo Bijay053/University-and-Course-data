@@ -15,14 +15,16 @@
 discovery:
   official_catalogue_fallback: false
   static_catalogue_urls:
+    - https://www.worcester.ac.uk/study/find-a-course/home.aspx
     - https://www.worcester.ac.uk/study/find-a-course/a-z-of-courses.aspx
   prefer_current_year_slug: true
   use_wayback: false
   seed_urls:
+    - https://www.worcester.ac.uk/study/find-a-course/home.aspx
     - https://www.worcester.ac.uk/study/find-a-course/a-z-of-courses.aspx
   allow_url_patterns:
     - '^https://www\.worcester\.ac\.uk/courses/[^/?#]+/?$'
-  expected_min_courses: 180
+  expected_min_courses: 250
 
 extraction:
   fees:

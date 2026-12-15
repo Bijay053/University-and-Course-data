@@ -13,7 +13,7 @@ from app.models.course import Course
 from app.models import ScrapedCourse
 from app.services.scrape_assistant_tools import public_request, official_url
 
-MAX_CANDIDATES = 200
+MAX_CANDIDATES = 1000
 MAX_PAGES = 8
 AWARD = re.compile(r"\b(?:bachelor|master|doctor|diploma|certificate|associate|phd|bsc|msc|mba|llm)\b", re.I)
 
@@ -109,6 +109,47 @@ async def inspect_comparison(config, home, university_id, factory):
     candidates, sources, seen = {}, [], set()
     pages={}
     discovery = config.discovery
+
+    # Fast, complete path when official catalogue URLs (static A-Z or JS-rendered course search)
+    # are configured: read every page including JS pagination without truncating at 200.
+    static_urls = list(getattr(discovery, "static_catalogue_urls", None) or [])
+    if static_urls:
+        try:
+            from app.services.scraper.catalogue_inventory import read_static_catalogue
+            inv = await asyncio.wait_for(
+                read_static_catalogue(
+                    static_urls,
+                    home,
+                    list(discovery.allow_url_patterns or []),
+                    list(discovery.block_url_patterns or []),
+                    max_courses=MAX_CANDIDATES,
+                    prefer_current_year_slug=bool(getattr(discovery, "prefer_current_year_slug", False)),
+                ),
+                timeout=24,
+            )
+            cat_candidates = [
+                {"url": item["url"], "title": (item.get("name") or item["url"])[:240]}
+                for item in (inv.get("selected") or [])
+            ]
+            rows = await compare_candidates(cat_candidates, university_id, factory)
+            cat_total = inv.get("catalogue_total") or len(cat_candidates)
+            return {
+                "available": bool(rows),
+                "complete": True,
+                "observed": len(rows),
+                "catalogue_total": cat_total,
+                "note": (
+                    f"Compared {len(rows)} official catalogue course(s) (official search total: {cat_total}, "
+                    f"{inv.get('joint_honours_hubs_skipped', 0)} joint-honours hub page(s) skipped) against all stored portal records."
+                ),
+                "sources": [{"url": u, "status": "checked"} for u in static_urls],
+                "courses": rows,
+                "counts": {status: sum(row["status"] == status for row in rows)
+                           for status in ("published", "pending", "recorded", "missing")},
+            }
+        except Exception:
+            pass
+
     queue = list(dict.fromkeys(list(discovery.seed_urls or []) + [home]))[:MAX_PAGES]
 
     def add(url, title, base):

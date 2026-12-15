@@ -1251,15 +1251,25 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
     if review_wide:
         source_prompt = topic_messages[0]["content"] + " " + source_prompt
     urls, check_catalogue = known_sources(source_prompt, ctx, sampled)
+    catalogue_intent = check_catalogue or bool(re.search(
+        r"\b(?:missing\s+(?:from|courses?)|official\s+(?:catalogue|catalog|course\s+search)|"
+        r"catalogue\s+(?:coverage|gap|courses?)|catalog\s+(?:coverage|gap|courses?)|"
+        r"not\s+in\s+pending|which\s+courses?\s+from\s+the\s+official)\b",
+        source_prompt,
+        re.I,
+    ))
     if recent_user_urls:
         # An open review is context, not the referent of "this course".
-        urls, check_catalogue = recent_user_urls[:3], False
+        # Preserve check_catalogue when the user is explicitly asking about missing catalogue courses.
+        urls, check_catalogue = recent_user_urls[:3], catalogue_intent
         if not all(urlsplit(value).path.lower().endswith(".pdf") for value in recent_user_urls):
             # Resolve explicit URLs against the full pending cohort, not the
             # already-truncated 40-row relevance sample. Otherwise generic
             # words such as "course" can push the linked row out of context.
             sampled = [item for item in ctx["samples"] if item.get("url", "").rstrip("/") in
                        {value.rstrip("/") for value in recent_user_urls}][:40]
+    elif catalogue_intent:
+        check_catalogue = True
     inventory = await inventory_for_urls(ctx["university_id"], recent_user_urls[:3])
     if not urls:
         await progress(thread_id, turn_id, "Locating official source pages", run_id)
@@ -1558,12 +1568,14 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
     citations = []
     for citation in ([] if targeted_review else result.get("citations", [])[:6]):
         if not isinstance(citation, dict):
-            raise ValueError("Invalid citation.")
+            continue
         source = verified.get(citation.get("url"))
         excerpt = next((item for item in (source or {}).get("excerpts", []) if item["id"] == citation.get("quoteId")), None)
         quote = excerpt["text"] if excerpt else ""
         if not source or not quote_in_source(quote, source):
-            raise ValueError("A claimed source excerpt could not be verified.")
+            # Drop unverifiable citations rather than aborting a read-only answer;
+            # write actions are still strictly gated below (line 1614).
+            continue
         citations.append({
             "url": source["url"], "title": source["title"], "excerpt": quote,
             **({"page": excerpt["page"], "quoteId": excerpt["id"]} if "page" in excerpt else {}),

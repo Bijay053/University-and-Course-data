@@ -81,9 +81,37 @@ async def build_university_coverage_report(
     eligible = pending + held
     found = eligible + excluded
     pending_pct = round((pending / eligible) * 100.0, 1) if eligible else 0.0
+
+    # Include latest official catalogue_total vs found and flag any gap > 2%.
+    catalogue_total: int | None = None
+    catalogue_gap_pct: float | None = None
+    catalogue_gap_warning = False
+    try:
+        from app.models import ScrapeRuntimeJob
+        latest_job = (await db.execute(
+            select(ScrapeRuntimeJob.result_payload, ScrapeRuntimeJob.total_found)
+            .where(ScrapeRuntimeJob.university_id == university_id)
+            .order_by(ScrapeRuntimeJob.created_at.desc())
+            .limit(1)
+        )).first()
+        if latest_job:
+            rp = latest_job.result_payload if isinstance(latest_job.result_payload, dict) else {}
+            dc = rp.get("discovered_config") if isinstance(rp.get("discovered_config"), dict) else {}
+            ct = rp.get("catalogue_total") or dc.get("effective_catalogue_total") or dc.get("catalogue_total")
+            if isinstance(ct, int) and ct > 0:
+                catalogue_total = ct
+                run_found = int(latest_job.total_found or found)
+                catalogue_gap_pct = round(max(0, ct - run_found) / ct * 100.0, 1)
+                catalogue_gap_warning = catalogue_gap_pct > 2.0
+    except Exception:
+        pass
+
     return {
         "university_id": university_id,
+        "catalogue_total": catalogue_total,
         "found": found,
+        "catalogue_gap_pct": catalogue_gap_pct,
+        "catalogue_gap_warning": catalogue_gap_warning,
         "eligible": eligible,
         "pending": pending,
         "held": held,
@@ -102,8 +130,14 @@ def format_coverage_line(report: dict[str, Any]) -> str:
     top_str = ", ".join(f"{k}:{v}" for k, v in list(top.items())[:5])
     tbc_map = report.get("tbc_by_field") or {}
     tbc_str = ", ".join(f"{k}:{v}" for k, v in tbc_map.items())
+    cat_total = report.get("catalogue_total")
+    cat_str = ""
+    if cat_total:
+        gap = report.get("catalogue_gap_pct") or 0.0
+        warn = " [GAP>2%!]" if report.get("catalogue_gap_warning") else ""
+        cat_str = f"catalogue={cat_total} (gap={gap}%{warn}) | "
     base = (
-        f"Coverage: found={report.get('found', 0)} | eligible={report.get('eligible', 0)} | "
+        f"Coverage: {cat_str}found={report.get('found', 0)} | eligible={report.get('eligible', 0)} | "
         f"pending={report.get('pending', 0)} ({report.get('pending_pct', 0.0)}%) | "
         f"tbc={report.get('tbc_courses', 0)}"
         + (f" ({tbc_str})" if tbc_str else "")
