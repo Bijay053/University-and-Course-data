@@ -1,5 +1,11 @@
 type StagedCourseStatus = { status?: unknown };
 
+const PENDING_REVIEW_STATUSES = new Set(["pending", "review", "review_ready"]);
+
+export function isPendingReviewStatus(status: unknown): boolean {
+  return typeof status === "string" && PENDING_REVIEW_STATUSES.has(status);
+}
+
 /**
  * Count the rows that the Review screen can actually display.
  *
@@ -21,6 +27,6 @@ export function countPendingReviewCourses(payload: unknown): number | null {
   return rows.filter((row) =>
     row !== null
     && typeof row === "object"
-    && (row as StagedCourseStatus).status === "pending",
+    && isPendingReviewStatus((row as StagedCourseStatus).status),
   ).length;
 }

@@ -266,6 +266,76 @@ def test_golden_bedfordshire_115_autoconfig_embedded_ielts_and_coverage_report()
     assert "pending=9 (90.0%)" in line
 
 
+def test_worcester_international_student_guidance_and_winchester_academic_year_fee():
+    # 1) Worcester: leftover fee text after boilerplate strip must not short-circuit
+    #    course_specific_text international student guidance
+    html_w = (
+        "<html><body><h1>Theatre, Acting and Performance BA (Hons)</h1>"
+        "<p>Duration: 3 years full-time. Location: Worcester. Start date: September.</p>"
+        "<p>IELTS level 6.0 (with no skill below 5.5). For country specific information see our international student pages.</p>"
+        "<p>The standard tuition fee for full-time international students enrolling on "
+        "BA/BSc/LLB degrees and FdA/FdSc degrees in the academic year 2027/28 is £17,700 per year. "
+        "Tuition fees are reviewed annually and may increase each year.</p>"
+        "</body></html>"
+    )
+    res_w = _evaluate(
+        BeautifulSoup(html_w, "html.parser"),
+        "Theatre, Acting and Performance BA (Hons)",
+        "https://www.worcester.ac.uk/courses/theatre-acting-and-performance-ba-hons",
+        {
+            "course_name": "Theatre, Acting and Performance BA (Hons)",
+            "course_location": "Worcester",
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+            "international_fee": 17700.0,
+            "fee_term": "Annual",
+            "fee_year": 2027,
+            "currency": "GBP",
+            "duration": 3.0,
+            "duration_term": "Years",
+            "intake_months": ["September"],
+            "ielts_overall": 6.0,
+            "ielts_listening": 5.5,
+            "ielts_reading": 5.5,
+            "ielts_writing": 5.5,
+            "ielts_speaking": 5.5,
+        },
+    )
+    assert res_w["bucket"] == "staged", res_w["reason_codes"]
+
+    # 2) Winchester: "for the 27/28 academic year" confirms Annual fee_term
+    html_winch = (
+        "<html><body><h1>BA (Hons) Sociology</h1>"
+        "<p>Start date: September. Location: On campus, Winchester. 3 years full-time.</p>"
+        "<p>International students welcome. IELTS 6.0 overall with 5.5 in all components.</p>"
+        "<p>*(International) £16,700 for the 27/28 academic year.</p>"
+        "</body></html>"
+    )
+    res_winch = _evaluate(
+        BeautifulSoup(html_winch, "html.parser"),
+        "BA (Hons) Sociology",
+        "https://www.winchester.ac.uk/study/undergraduate/Courses/BA-Hons-Sociology/",
+        {
+            "course_name": "BA (Hons) Sociology",
+            "course_location": "Winchester",
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+            "international_fee": 16700.0,
+            "fee_term": "Annual",
+            "currency": "GBP",
+            "duration": 3.0,
+            "duration_term": "Years",
+            "intake_months": ["September"],
+            "ielts_overall": 6.0,
+            "ielts_listening": 5.5,
+            "ielts_reading": 5.5,
+            "ielts_writing": 5.5,
+            "ielts_speaking": 5.5,
+        },
+    )
+    assert res_winch["bucket"] == "staged", res_winch["reason_codes"]
+
+
 def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
     from app.services.scraper.application_source import verify_html
 
@@ -351,7 +421,8 @@ def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
     )
     assert proof_tbc["bucket"] == "staged", proof_tbc["reason_codes"]
 
-    # 3. Salaried / Assessment Only PGCE is excluded; full-time on-campus PGCE with international fee is staged
+    # 3. Salaried / School Direct / Assessment Only / iPGCE / home-only PGCEs are excluded,
+    #    while full-time on-campus PGCEs with a published international fee (or no home-only restriction) are staged
     pgce_salaried_html = (
         "<html><body><main><h1>School Direct (Salaried) PGCE Primary with QTS</h1>"
         "<p>School-based salaried teacher training with placements across schools leading to Qualified Teacher Status. "
@@ -375,3 +446,212 @@ def test_generic_verifier_central_english_award_fee_tbc_and_pgce_exclusion():
     )
     assert proof_pgce["bucket"] == "excluded"
     assert "workplace_based" in proof_pgce["reason_codes"]
+
+    pgce_eligible_html = (
+        "<html><body><main><h1>PGCE Secondary Mathematics with QTS</h1>"
+        "<p>Location: City Campus. Study mode: Full-time on campus. Start date: September. Duration: 1 year full-time.</p>"
+        "<p>Includes school placements leading to Qualified Teacher Status (QTS). "
+        "International tuition fee for 2027/28: £18,900 per year for full-time international students. "
+        "IELTS 6.5 overall with 6.0 in each band.</p>"
+        "</main></body></html>"
+    )
+    proof_pgce_eligible = verify_html(
+        pgce_eligible_html,
+        "https://www.example.ac.uk/courses/pgce-secondary-mathematics",
+        "https://www.example.ac.uk",
+        {
+            "course_name": "PGCE Secondary Mathematics with QTS",
+            "course_location": "City Campus",
+            "intake_months": ["September"],
+            "international_fee": 18900.0,
+            "currency": "GBP",
+            "fee_term": "Annual",
+            "fee_year": 2027,
+            "duration": 1,
+            "duration_term": "Year",
+            "ielts_overall": 6.5,
+            "ielts_listening": 6.0,
+            "ielts_reading": 6.0,
+            "ielts_writing": 6.0,
+            "ielts_speaking": 6.0,
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+            "degree_level": "Postgraduate",
+            "category": "Education & Teaching",
+        },
+        university_id=113,
+    )
+    assert proof_pgce_eligible["bucket"] == "staged", proof_pgce_eligible["reason_codes"]
+
+    pgce_home_only_html = (
+        "<html><body><main><h1>PGCE Primary with QTS</h1>"
+        "<p>This course is only available to UK home students. "
+        "Full-time on campus at City Campus. Start: September. Duration: 1 year.</p>"
+        "</main></body></html>"
+    )
+    proof_pgce_home = verify_html(
+        pgce_home_only_html,
+        "https://www.example.ac.uk/courses/pgce-primary-home",
+        "https://www.example.ac.uk",
+        {
+            "course_name": "PGCE Primary with QTS",
+            "course_location": "City Campus",
+            "intake_months": ["September"],
+            "duration": 1,
+            "duration_term": "Year",
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+        },
+        university_id=113,
+    )
+    assert proof_pgce_home["bucket"] == "excluded"
+    assert "domestic_only" in proof_pgce_home["reason_codes"]
+
+    ipgce_html = (
+        "<html><body><main><h1>International PGCE (iPGCE)</h1>"
+        "<p>Distance learning teacher training. Duration: 1 year.</p>"
+        "</main></body></html>"
+    )
+    proof_ipgce = verify_html(
+        ipgce_html,
+        "https://www.example.ac.uk/courses/ipgce",
+        "https://www.example.ac.uk",
+        {
+            "course_name": "International PGCE (iPGCE)",
+            "course_location": "Online",
+            "intake_months": ["September"],
+            "duration": 1,
+            "duration_term": "Year",
+            "study_mode": "Online",
+            "study_load": "Full Time",
+        },
+        university_id=113,
+    )
+    assert proof_ipgce["bucket"] == "excluded"
+    assert "online_only" in proof_ipgce["reason_codes"]
+
+
+def test_tbc_fee_normalization_preserves_hmac_proof_and_central_sources_merge(monkeypatch):
+    from app.services.scraper import application_persistence as ap
+    from app.services.scraper.application_central import verify_central_intakes
+    from app.services.scraper.application_policy import apply_policy
+    from app.services.scraper.application_source import verify_html
+
+    # 1) TBC-fee course with fee_term=None, international_fee=None: check_candidate
+    #    must normalize candidate.fee_term = "TBC by university" AND re-sign proof
+    #    so apply_policy passes without offering_changed_since_verification.
+    tbc_html = (
+        "<html><body><main><h1>Data Science MSc</h1>"
+        "<p>International students welcome. Full-time on campus at City Campus. "
+        "Start date: September. Duration: 1 year full-time. "
+        "IELTS 6.5 overall with 6.0 in each band. Tuition fees to be confirmed.</p>"
+        "</main></body></html>" + (" " * 120)
+    )
+    uni = SimpleNamespace(
+        id=9991,
+        name="Example University",
+        website="https://www.example.ac.uk",
+        scrape_url="https://www.example.ac.uk/courses",
+        scrape_config={},
+    )
+    db = _MemDB([], uni)
+    cand, decision = asyncio.run(
+        ap.check_candidate(
+            db,
+            9991,
+            "Data Science MSc",
+            {
+                "course_location": "City Campus",
+                "intake_months": ["September"],
+                "international_fee": None,
+                "fee_term": None,
+                "duration": 1,
+                "duration_term": "Year",
+                "ielts_overall": 6.5,
+                "ielts_listening": 6.0,
+                "ielts_reading": 6.0,
+                "ielts_writing": 6.0,
+                "ielts_speaking": 6.0,
+                "study_mode": "On Campus",
+                "study_load": "Full Time",
+                "degree_level": "Master's",
+                "category": "Computer Science & IT",
+            },
+            "https://www.example.ac.uk/courses/data-science-msc",
+            fetched_html=tbc_html,
+        )
+    )
+    assert decision["bucket"] == "staged", decision
+    assert cand.fee_term == "TBC by university"
+    recheck = apply_policy(cand)
+    assert recheck["bucket"] == "staged", recheck
+    assert "offering_changed_since_verification" not in recheck["reason_codes"]
+
+    # 2) _resolve_central_sources merges supplied fees page with configured English page
+    ap._CENTRAL_SOURCES_CACHE.pop(9992, None)
+    uni_merge = SimpleNamespace(
+        id=9992,
+        scrape_config={"uniPages": {"requirementsPage": "https://www.example.ac.uk/english"}},
+    )
+    async def _fake_fetch(u: str) -> str:
+        return "<html><body><p>English requirements: IELTS 6.0 overall with 5.5 in each band.</p>" + (" " * 200) + "</body></html>"
+
+    monkeypatch.setattr("app.services.scraper.http_fetcher.fetch_html", _fake_fetch)
+    merged = asyncio.run(
+        ap._resolve_central_sources(
+            uni_merge,
+            None,
+            supplied=[{"kind": "fees", "url": "https://www.example.ac.uk/fees", "html": "<html>fees" + (" " * 200) + "</html>"}],
+        )
+    )
+    kinds = {s["kind"] for s in merged}
+    assert "fees" in kinds and "english" in kinds
+
+    # 3) Implicit TBC fallback must NOT accept amount=None when the page publishes an international fee
+    pub_fee_html = (
+        "<html><body><main><h1>Accounting BSc (Hons)</h1>"
+        "<p>International students welcome. Full-time on campus at City Campus. "
+        "Start date: September. Duration: 3 years full-time. IELTS 6.0 overall with 5.5 in all bands.</p>"
+        "<p>International tuition fee: £18,500 per year.</p>"
+        "</main></body></html>"
+    )
+    proof_pub = verify_html(
+        pub_fee_html,
+        "https://www.example.ac.uk/courses/accounting",
+        "https://www.example.ac.uk",
+        {
+            "course_name": "Accounting BSc (Hons)",
+            "course_location": "City Campus",
+            "intake_months": ["September"],
+            "international_fee": None,
+            "fee_term": None,
+            "duration": 3,
+            "duration_term": "Years",
+            "ielts_overall": 6.0,
+            "ielts_listening": 5.5,
+            "ielts_reading": 5.5,
+            "ielts_writing": 5.5,
+            "ielts_speaking": 5.5,
+            "study_mode": "On Campus",
+            "study_load": "Full Time",
+            "degree_level": "Bachelor's",
+            "category": "Business & Management",
+        },
+        university_id=9991,
+    )
+    assert proof_pub["bucket"] == "held"
+    assert "fee_unconfirmed" in proof_pub["reason_codes"]
+
+    # 4) verify_central_intakes must not match modal verb "may" as the month May
+    modal_sources = [{
+        "kind": "dates",
+        "url": "https://www.example.ac.uk/dates",
+        "html": "<html><body><p>Academic year term dates may vary by faculty.</p></body></html>",
+    }]
+    assert verify_central_intakes(modal_sources, "https://www.example.ac.uk", ["May"]) is None
+    real_may_sources = [{
+        "kind": "dates",
+        "url": "https://www.example.ac.uk/dates",
+        "html": "<html><body><p>Main intake start dates: September, January, and May.</p></body></html>",
+    }]
+    assert verify_central_intakes(real_may_sources, "https://www.example.ac.uk", ["May"]) is not None

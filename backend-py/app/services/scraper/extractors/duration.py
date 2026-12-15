@@ -267,6 +267,9 @@ _DURATION_ANTI_CONTEXT = re.compile(
     r"\b\d+\s+(?:months?|years?)\s+(?:after|following|post)[- ]+(?:graduat(?:ing|ion)|completing|finish(?:ing)?)\b|"
     # DBS / overseas police-check clauses ("lived or worked abroad for a minimum of 3 months")
     r"\b(?:lived\s+or\s+worked\s+abroad|worked\s+abroad|lived\s+abroad|police\s+check|dbs\s+check|criminal\s+record)\b|"
+    # Pupil / child age ranges on PGCE / Early Years / Education pages ("aged 5-11 years", "3-7 years")
+    r"\b(?:aged|ages|age\s+range|children\s+aged|pupils?\s+aged)\s*\d+\s*(?:[-–]|to)\s*\d+\s*years?\b|"
+    r"\b(?:0|3|4|5|7)\s*[-–]\s*(?:5|7|11|14|16|18)\s*years?\b|"
     r"complet(?:e|ed|ing|ion)(?:\s+\w+){0,4}\s+within\s+\d+\s+years?|"
     # Admission-requirements boilerplate.  These sentences contain "completed"
     # which triggers _DURATION_CONTEXT, so Pattern-2 would otherwise fire on
@@ -1726,7 +1729,10 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             # bare-number fallback) keeps ×1.
             pattern_priority = (
                 100.0 if pat_idx in (0, 3)
-                else (10.0 if pat_idx == 1 else 1.0)
+                else (
+                    100.0 if (pat_idx == 2 and re.search(r"\b\d+(?:\.\d+)?\s*years?\s+full[- ]?time\b", m.group(0), re.I))
+                    else (10.0 if pat_idx == 1 else 1.0)
+                )
             )
             weeks = amount * _WEEKS[unit]
             parsed.append((

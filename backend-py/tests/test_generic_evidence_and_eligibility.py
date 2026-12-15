@@ -854,6 +854,41 @@ def test_duration_word_numbers_ignore_weeks_per_year_and_career_topup():
     res_na = asyncio.run(dur_ext.extract(na_html, "https://www.example.ac.uk/courses/nursing-associate-fdsc"))
     assert res_na and res_na[0].value == 2.0 and res_na[0].normalized["duration_term"] == "Year"
 
+    pgce_sendi_html = """
+    <html><body><main>
+      <h1>PGCE Primary with SENDI</h1>
+      <p>International £18,900 1 year full-time Placement Apply now</p>
+      <p>You will train to teach pupils aged 5-11 years across Key Stage 1 and Key Stage 2.</p>
+    </main></body></html>
+    """
+    res_pgce = asyncio.run(dur_ext.extract(pgce_sendi_html, "https://www.example.ac.uk/courses/pgce-primary-education-with-sendi-qts"))
+    assert res_pgce and res_pgce[0].value == 1.0 and res_pgce[0].normalized["duration_term"] == "Year"
+
+
+def test_workplace_required_entry_text_excludes_course():
+    from app.services.scraper.application_source import verify_html
+
+    html = """
+    <html><body><main>
+      <h1>Professional Practice BA (Hons) Top-up Degree</h1>
+      <p>Location: Somerset Centre for Integrated Learning. Full-time, 1 year.</p>
+      <p>Applicants must have current experience of working in a relevant professional setting.</p>
+      <p>International tuition fee 2027/28: £17,700 per year.</p>
+    </main></body></html>
+    """
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/professional-practice-ba-hons-top-up-degree",
+        "https://www.example.ac.uk",
+        _base_payload(course_name="Professional Practice BA (Hons) Top-up Degree", course_location="Somerset Centre for Integrated Learning", international_fee=17700.0, duration=1.0, fee_year=2027),
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+    )
+    assert proof["bucket"] == "excluded"
+    assert "workplace_based" in proof["reason_codes"]
+
+
 
 
 

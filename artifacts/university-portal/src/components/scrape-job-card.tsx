@@ -528,7 +528,7 @@ export type ScrapeJobCardProps = {
   /** Optional university to preselect when opening a new card. */
   defaultUniversityId?: number;
   /** Persisted visible review rows override the completion-time snapshot. */
-  currentReview?: { jobId: string; count: number };
+  currentReview?: { jobId: string; count: number; runCount?: number };
   onReviewReady: (jobId: string, uniName: string, force?: boolean) => void;
   onReportStarted?: () => void;
   onRemove?: () => void;
@@ -694,9 +694,12 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
   // `imported` is the total staged by the scrape. The Review screen only shows
   // rows still awaiting a decision, so keep its count independently.
   const [pendingReviewCount, setPendingReviewCount] = useState<number | null>(null);
+  const [pendingRunCount, setPendingRunCount] = useState<number | null>(null);
   const pendingReviewCountJobRef = useRef<string | null>(null);
   const visiblePendingReviewCount = currentReview?.jobId === completedJobId
     ? currentReview.count : pendingReviewCount;
+  const visiblePendingRunCount = currentReview?.jobId === completedJobId && typeof currentReview.runCount === "number"
+    ? currentReview.runCount : pendingRunCount;
   const [continuingUnresolved, setContinuingUnresolved] = useState(false);
   const [browserRescueAttempted, setBrowserRescueAttempted] = useState(false);
   const [isContinuationJob, setIsContinuationJob] = useState(false);
@@ -1639,13 +1642,20 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     if (!jobId) return;
     void fetchQualityData(jobId);
     pendingReviewCountJobRef.current = jobId;
-    void fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary`, {
+    void fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary&scope=university`, {
       cache: "no-store", headers: { "Cache-Control": "no-cache" }, credentials: "include",
     })
       .then(async (response) => {
         if (!response.ok) return;
-        const count = countPendingReviewCourses(await readResponseJson<unknown>(response));
-        if (count !== null && pendingReviewCountJobRef.current === jobId) setPendingReviewCount(count);
+        const payload = await readResponseJson<unknown>(response);
+        const count = countPendingReviewCourses(payload);
+        if (count !== null && pendingReviewCountJobRef.current === jobId) {
+          setPendingReviewCount(count);
+          const runs = payload && typeof payload === "object" && !Array.isArray(payload) && Array.isArray((payload as { runBreakdown?: unknown[] }).runBreakdown)
+            ? (payload as { runBreakdown: unknown[] }).runBreakdown.length
+            : null;
+          setPendingRunCount(runs);
+        }
       })
       .catch(() => { /* keep previous count */ });
   }, [completedJobId, activeJobId, fetchQualityData]);
@@ -2004,7 +2014,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
           // count always matches the review table rather than overstating work.
           pendingReviewCountJobRef.current = jobId;
           setPendingReviewCount(null);
-          void fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary`, {
+          setPendingRunCount(null);
+          void fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary&scope=university`, {
             cache: "no-store",
             headers: { "Cache-Control": "no-cache" },
           })
@@ -2014,6 +2025,10 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
               const count = countPendingReviewCourses(payload);
               if (count !== null && pendingReviewCountJobRef.current === jobId) {
                 setPendingReviewCount(count);
+                const runs = payload && typeof payload === "object" && !Array.isArray(payload) && Array.isArray((payload as { runBreakdown?: unknown[] }).runBreakdown)
+                  ? (payload as { runBreakdown: unknown[] }).runBreakdown.length
+                  : null;
+                setPendingRunCount(runs);
               }
             })
             .catch(() => {
@@ -4869,7 +4884,7 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
 
             {/* Full log (scrollable) */}
             <CurrentReviewSummary pendingCount={visiblePendingReviewCount}
-              originallyStaged={resultSummary?.imported} />
+              originallyStaged={resultSummary?.imported} runCount={visiblePendingRunCount} />
             <p className="text-xs text-muted-foreground">Original scrape log — historical totals, not the current pending review.</p>
             <div className="relative">
               <div ref={doneLogRef} className="max-h-[600px] overflow-y-auto bg-gray-950 rounded-lg p-2 font-mono text-[10px] leading-relaxed">

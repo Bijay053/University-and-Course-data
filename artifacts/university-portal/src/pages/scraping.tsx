@@ -42,6 +42,13 @@ import {
 import { ScrapeJobCard } from "@/components/scrape-job-card";
 import { ScrapePromptAssistant } from "@/components/scrape-prompt-assistant";
 import { CurrentReviewSummary } from "@/components/current-review-summary";
+import {
+  ReviewRunBreakdown,
+  RunCoverageSummary,
+  type ReviewRunBreakdownItem,
+  type RunCoverageReport,
+} from "@/components/run-coverage-summary";
+import { isPendingReviewStatus } from "@/utils/pending-review-count";
 import { preferFreshRepair, startVisiblePolling } from "@/lib/visible-polling";
 import { CourseReport, type CourseReportPrefillCourse } from "@/components/course-report";
 import { EnglishSourceGapNotice } from "@/components/english-source-gap-notice";
@@ -431,6 +438,8 @@ export type ScrapingInitialReviewState = {
   courses: StagedCourse[];
   universityId: number;
   jobId: string;
+  coverageReport?: RunCoverageReport | null;
+  runBreakdown?: ReviewRunBreakdownItem[];
 };
 
 type ReviewEvidence = {
@@ -1462,7 +1471,13 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   };
   const [qualityExpanded, setQualityExpanded] = useState<Set<number>>(new Set());
   const [qualitySortDesc, setQualitySortDesc] = useState(false);
-  const [lastScrapeInfo, setLastScrapeInfo] = useState<{ jobId: string; startedAt: string | null; completedAt: string | null; durationMs: number | null; totalFound: number; staged: number; skipped: number; errors: number } | null>(null);
+  const [lastScrapeInfo, setLastScrapeInfo] = useState<{ jobId: string; startedAt: string | null; completedAt: string | null; durationMs: number | null; totalFound: number; staged: number; skipped: number; errors: number; coverageReport?: RunCoverageReport | null } | null>(null);
+  const [runCoverageReport, setRunCoverageReport] = useState<RunCoverageReport | null>(
+    initialReviewState?.coverageReport ?? null,
+  );
+  const [reviewRunBreakdown, setReviewRunBreakdown] = useState<ReviewRunBreakdownItem[]>(
+    initialReviewState?.runBreakdown ?? [],
+  );
   const [reviewReloadedAt, setReviewReloadedAt] = useState<number | null>(null);
   const [showReview, setShowReview] = useState(Boolean(initialReviewState));
   const [reviewJobId, setReviewJobId] = useState<string | null>(
@@ -2211,7 +2226,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
     campusLoadBusy.current = true;
     setCampusProgress({ done: 0, total: 0 });
     try {
-      const res = await fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary`, {
+      const res = await fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary&scope=university`, {
         signal: controller.signal,
         credentials: "include",
         cache: "no-store",
@@ -2229,12 +2244,21 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
           ? (payload as StagedCourse[])
           : ((payload as { courses?: StagedCourse[] }).courses ?? []))
           .map((course) => normalizeStagedCourse(course));
-        const lastScrape = Array.isArray(payload)
+        const payloadObj = Array.isArray(payload)
           ? null
-          : ((payload as { lastScrape?: typeof lastScrapeInfo }).lastScrape ?? null);
+          : (payload as {
+            courses?: StagedCourse[];
+            lastScrape?: typeof lastScrapeInfo;
+            coverageReport?: RunCoverageReport | null;
+            runBreakdown?: ReviewRunBreakdownItem[];
+          });
+        const lastScrape = payloadObj?.lastScrape ?? null;
+        const coverageReport = lastScrape?.coverageReport ?? payloadObj?.coverageReport ?? null;
         setLastScrapeInfo(lastScrape);
+        setRunCoverageReport(coverageReport);
+        setReviewRunBreakdown(Array.isArray(payloadObj?.runBreakdown) ? payloadObj.runBreakdown : []);
         if (controller.signal.aborted) return false;
-        const pending = data.filter((c: StagedCourse) => c.status === "pending");
+        const pending = data.filter((c: StagedCourse) => isPendingReviewStatus(c.status));
 
         // If this job has been cleared by a newer scrape, auto-load the latest instead.
         const _latestJobId = latestAvailableJobIdRef.current;
@@ -3596,7 +3620,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   const refreshFeeCourse = async (id: number, version: number) => {
     const jobId = reviewJobIdRef.current;
     if (!jobId) throw new Error("No review job is open.");
-    const res = await fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary`, { credentials: "include", cache: "no-store" });
+    const res = await fetch(`/api/scrape/staged/${encodeURIComponent(jobId)}?view=summary&scope=university`, { credentials: "include", cache: "no-store" });
     if (!res.ok) throw new Error(await getFetchErrorMessage(res));
     const payload = await readResponseJson<StagedCourse[] | { courses: StagedCourse[] }>(res);
     if (reviewJobIdRef.current !== jobId || qualityRefreshVersion.current[id] !== version) return;
@@ -4023,7 +4047,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
               slotId={id}
               slotIndex={index}
               universities={uniData?.data || []}
-              currentReview={reviewJobId ? { jobId: reviewJobId, count: stagedCourses.length } : undefined}
+              currentReview={reviewJobId ? { jobId: reviewJobId, count: stagedCourses.length, runCount: reviewRunBreakdown.length || undefined } : undefined}
               onReviewReady={handleReviewReady}
               onReportStarted={() => void fetchHistory()}
               onRemove={() => removeSlot(id)}
@@ -4042,26 +4066,29 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
 
       {showReview && stagedCourses.length === 0 && lastScrapeInfo?.staged === 0 && selectedUni && selectedUni !== ALL && (
         <Card className="border border-amber-200 bg-amber-50">
-          <CardContent className="py-4 flex items-center justify-between gap-4">
-            <div className="flex items-start gap-2">
-              <AlertTriangle className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
-              <div>
-                <p className="text-sm font-medium text-amber-900">No pending courses — scrape returned 0 results</p>
-                <p className="text-xs text-amber-700 mt-0.5">
-                  Previously rejected courses block re-staging for 30 days. Click <strong>Clear rejected</strong> to remove that block, then scrape again.
-                </p>
+          <CardContent className="py-4 space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-amber-900">No pending courses — scrape returned 0 results</p>
+                  <p className="text-xs text-amber-700 mt-0.5">
+                    Previously rejected courses block re-staging for 30 days. Click <strong>Clear rejected</strong> to remove that block, then scrape again.
+                  </p>
+                </div>
               </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="text-purple-600 border-purple-200 hover:bg-purple-50 shrink-0"
+                onClick={handleClearRejected}
+                disabled={clearingRejected}
+              >
+                {clearingRejected ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <XCircle className="w-3 h-3 mr-1" />}
+                Clear rejected
+              </Button>
             </div>
-            <Button
-              size="sm"
-              variant="outline"
-              className="text-purple-600 border-purple-200 hover:bg-purple-50 shrink-0"
-              onClick={handleClearRejected}
-              disabled={clearingRejected}
-            >
-              {clearingRejected ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <XCircle className="w-3 h-3 mr-1" />}
-              Clear rejected
-            </Button>
+            {runCoverageReport && <RunCoverageSummary report={runCoverageReport} />}
           </CardContent>
         </Card>
       )}
@@ -4302,9 +4329,12 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                     </Badge>
                   )}
                 </CardTitle>
-                <div className="mt-2">
+                <div className="mt-2 space-y-2">
                   <CurrentReviewSummary pendingCount={stagedCourses.length}
-                    originallyStaged={lastScrapeInfo?.staged} refreshedAt={reviewReloadedAt} />
+                    originallyStaged={lastScrapeInfo?.staged} refreshedAt={reviewReloadedAt}
+                    runCount={reviewRunBreakdown.length || undefined} />
+                  <ReviewRunBreakdown runs={reviewRunBreakdown} />
+                  <RunCoverageSummary report={runCoverageReport} />
                 </div>
                 {lastScrapeInfo && (
                   <details className="text-xs text-gray-500 mt-2" data-testid="original-scrape-history">

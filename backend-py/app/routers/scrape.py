@@ -5100,10 +5100,17 @@ async def staged_one(
     sc_id_or_job: str,
     db: Annotated[AsyncSession, Depends(get_db)],
     view: str = Query(default="full", pattern="^(full|summary)$"),
+    scope: str = Query(default="job", pattern="^(job|university)$"),
 ):
-    """Handle both /staged/123 (single course by id) and /staged/job_xxx (all staged for job)."""
+    """Handle both /staged/123 (single course by id) and /staged/job_xxx (all staged for job).
+
+    When ``scope=university`` is requested for a job id, return ALL pending rows
+    across every run for that job's university (main scrape, recoveries, Excel
+    imports, older runs) together with a per-run breakdown and coverage report.
+    Default ``scope=job`` preserves exact job / continuation-chain scoping.
+    """
     from app.models import ScrapedCourse
-    
+
     # If it looks like a job_id, return BOTH the staged courses and the
     # job summary so the UI's "Last scrape: …" banner has the data it
     # needs without a second round-trip. Mirrors Node's response shape
@@ -5112,52 +5119,147 @@ async def staged_one(
     # ``Array.isArray(payload)`` as the legacy branch.
     if not sc_id_or_job.isdigit():
         job = await db.get(ScrapeRuntimeJob, sc_id_or_job)
-        # A targeted "Continue unresolved" run is a child of the completed run
-        # whose unresolved URLs it retries.  The review screen must show the
-        # union of that explicit continuation chain (e.g. 120 original + 50
-        # recovered = 170), not only the newest child's rows.  Walk backwards
-        # through retrySourceJobId, bounded and cycle-safe.  Unrelated older
-        # scrapes remain excluded, preserving the exact-job scope for normal
-        # standalone runs.
-        from app.services.scraper.replay_extraction import continuation_review_scope
-        review_job_ids, scope_university_id, resume_course_ids, _ = (
-            await continuation_review_scope(db, sc_id_or_job)
-        )
+        run_breakdown: list[dict] | None = None
+        scope_university_id: int | None = job.university_id if job else None
 
-        where_clause = ScrapedCourse.scrape_job_id.in_(review_job_ids)
-        if resume_course_ids and scope_university_id is not None:
-            where_clause = or_(
-                where_clause,
-                and_(
-                    ScrapedCourse.id.in_(resume_course_ids),
-                    ScrapedCourse.university_id == scope_university_id,
+        if scope == "university":
+            if scope_university_id is None:
+                from app.services.scraper.replay_extraction import continuation_review_scope
+                review_job_ids, scope_university_id, resume_course_ids, _ = (
+                    await continuation_review_scope(db, sc_id_or_job)
+                )
+            else:
+                review_job_ids, resume_course_ids = [sc_id_or_job], []
+
+            if scope_university_id is not None:
+                deduped_rows = (await db.execute(
+                    select(ScrapedCourse).where(
+                        ScrapedCourse.university_id == scope_university_id,
+                        ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+                    ).order_by(ScrapedCourse.created_at.desc(), ScrapedCourse.id.desc())
+                )).scalars().all()
+            else:
+                deduped_rows = (await db.execute(
+                    select(ScrapedCourse).where(
+                        ScrapedCourse.scrape_job_id.in_(review_job_ids),
+                        ScrapedCourse.status.in_(("pending", "review", "review_ready")),
+                    ).order_by(ScrapedCourse.created_at.desc(), ScrapedCourse.id.desc())
+                )).scalars().all()
+
+            # Build per-run breakdown across all pending rows for this university.
+            counts_by_run: dict[str | None, int] = {}
+            latest_ts_by_run: dict[str | None, str] = {}
+            for row in deduped_rows:
+                jid = (getattr(row, "scrape_job_id", None) or "").strip() or None
+                counts_by_run[jid] = counts_by_run.get(jid, 0) + 1
+                ts = row.created_at.isoformat() if getattr(row, "created_at", None) else ""
+                if ts > latest_ts_by_run.get(jid, ""):
+                    latest_ts_by_run[jid] = ts
+
+            non_null_jids = [jid for jid in counts_by_run if jid is not None]
+            rt_jobs_by_id: dict[str, ScrapeRuntimeJob] = {}
+            if non_null_jids:
+                rt_rows = (await db.execute(
+                    select(ScrapeRuntimeJob).where(
+                        ScrapeRuntimeJob.runtime_job_id.in_(non_null_jids)
+                    )
+                )).scalars().all()
+                rt_jobs_by_id = {r.runtime_job_id: r for r in rt_rows}
+
+            def _classify_run_label(jid: str | None, rt: ScrapeRuntimeJob | None) -> str:
+                if not jid:
+                    return "Excel / manual import"
+                low = jid.lower()
+                if any(tok in low for tok in ("excel", "import", "manual", "bulk_upload")):
+                    return "Excel / manual import"
+                raw_req = getattr(rt, "request_payload", None) if rt else None
+                req = raw_req if isinstance(raw_req, dict) else {}
+                is_recovery = (
+                    low.startswith("job_air_")
+                    or bool(req.get("retrySourceJobId"))
+                    or bool(req.get("targetedRetry"))
+                )
+                if jid == sc_id_or_job:
+                    return "Current recovery" if is_recovery else "Current scrape"
+                if is_recovery:
+                    return "Recovery / retry"
+                return "Older scrape"
+
+            run_breakdown = []
+            for jid, cnt in counts_by_run.items():
+                rt = rt_jobs_by_id.get(jid) if jid else None
+                run_breakdown.append({
+                    "jobId": jid,
+                    "label": _classify_run_label(jid, rt),
+                    "count": cnt,
+                    "status": getattr(rt, "status", None) if rt else None,
+                    "startedAt": rt.started_at.isoformat() if (rt and rt.started_at) else None,
+                    "completedAt": rt.completed_at.isoformat() if (rt and rt.completed_at) else None,
+                    "isCurrentJob": bool(jid and jid == sc_id_or_job),
+                    "_sortTs": (
+                        rt.completed_at.isoformat() if (rt and rt.completed_at)
+                        else rt.started_at.isoformat() if (rt and rt.started_at)
+                        else latest_ts_by_run.get(jid, "")
+                    ),
+                })
+            # Keep current job first, then newest timestamp descending.
+            run_breakdown.sort(
+                key=lambda item: (
+                    1 if item["isCurrentJob"] else 0,
+                    item["_sortTs"],
+                    item["count"],
                 ),
+                reverse=True,
             )
-        rows = (await db.execute(
-            select(ScrapedCourse).where(where_clause, ScrapedCourse.status == "pending")
-            .order_by(ScrapedCourse.created_at.desc(), ScrapedCourse.id.desc())
-        )).scalars().all()
-        # Recovery/continuation jobs deliberately preserve their source rows
-        # for audit and rollback.  The review screen spans that explicit chain,
-        # so the same canonical course can otherwise appear once per run.
-        # Rows are newest-first: retain the newest review candidate per URL
-        # without deleting or mutating the preserved history.
-        from app.services.scraper.url_identity import canonical_course_url_key
-        deduped_rows = []
-        seen_review_urls: set[tuple[int, str, str]] = set()
-        for row in rows:
-            canonical_url = (
-                getattr(row, "canonical_course_url", None)
-                or canonical_course_url_key(getattr(row, "course_website", None))
+            for item in run_breakdown:
+                item.pop("_sortTs", None)
+        else:
+            # A targeted "Continue unresolved" run is a child of the completed run
+            # whose unresolved URLs it retries.  The review screen must show the
+            # union of that explicit continuation chain (e.g. 120 original + 50
+            # recovered = 170), not only the newest child's rows.  Walk backwards
+            # through retrySourceJobId, bounded and cycle-safe.  Unrelated older
+            # scrapes remain excluded, preserving the exact-job scope for normal
+            # standalone runs.
+            from app.services.scraper.replay_extraction import continuation_review_scope
+            review_job_ids, scope_university_id, resume_course_ids, _ = (
+                await continuation_review_scope(db, sc_id_or_job)
             )
-            if canonical_url:
-                # Campus offerings share the source URL but are distinct review
-                # identities. Only collapse repeated copies of the same scope.
-                identity = (row.university_id, canonical_url, getattr(row, "fee_scope_key", None) or "")
-                if identity in seen_review_urls:
-                    continue
-                seen_review_urls.add(identity)
-            deduped_rows.append(row)
+
+            where_clause = ScrapedCourse.scrape_job_id.in_(review_job_ids)
+            if resume_course_ids and scope_university_id is not None:
+                where_clause = or_(
+                    where_clause,
+                    and_(
+                        ScrapedCourse.id.in_(resume_course_ids),
+                        ScrapedCourse.university_id == scope_university_id,
+                    ),
+                )
+            rows = (await db.execute(
+                select(ScrapedCourse).where(where_clause, ScrapedCourse.status == "pending")
+                .order_by(ScrapedCourse.created_at.desc(), ScrapedCourse.id.desc())
+            )).scalars().all()
+            # Recovery/continuation jobs deliberately preserve their source rows
+            # for audit and rollback.  The review screen spans that explicit chain,
+            # so the same canonical course can otherwise appear once per run.
+            # Rows are newest-first: retain the newest review candidate per URL
+            # without deleting or mutating the preserved history.
+            from app.services.scraper.url_identity import canonical_course_url_key
+            deduped_rows = []
+            seen_review_urls: set[tuple[int, str, str]] = set()
+            for row in rows:
+                canonical_url = (
+                    getattr(row, "canonical_course_url", None)
+                    or canonical_course_url_key(getattr(row, "course_website", None))
+                )
+                if canonical_url:
+                    # Campus offerings share the source URL but are distinct review
+                    # identities. Only collapse repeated copies of the same scope.
+                    identity = (row.university_id, canonical_url, getattr(row, "fee_scope_key", None) or "")
+                    if identity in seen_review_urls:
+                        continue
+                    seen_review_urls.add(identity)
+                deduped_rows.append(row)
 
         quality_blocked_count = sum(
             1
@@ -5182,12 +5284,29 @@ async def staged_one(
             await _attach_evidence_bulk(db, courses)
         await _attach_recovery_counts_bulk(db, courses)
         last_scrape = None
+        coverage_report: dict | None = None
         if job:
             duration_ms: int | None = None
             if job.started_at and job.completed_at:
                 duration_ms = int(
                     (job.completed_at - job.started_at).total_seconds() * 1000
                 )
+            discovered_config = (
+                job.discovered_config
+                if isinstance(job.discovered_config, dict)
+                else {}
+            )
+            raw_coverage = discovered_config.get("coverage_report")
+            if isinstance(raw_coverage, dict):
+                coverage_report = raw_coverage
+            if coverage_report is None and scope == "university" and scope_university_id is not None:
+                try:
+                    from app.services.scraper.coverage_report import build_university_coverage_report
+                    coverage_report = await build_university_coverage_report(
+                        db, scope_university_id, scrape_job_id=sc_id_or_job,
+                    )
+                except Exception:
+                    coverage_report = None
             last_scrape = {
                 "jobId": job.runtime_job_id,
                 "startedAt": job.started_at.isoformat() if job.started_at else None,
@@ -5199,11 +5318,20 @@ async def staged_one(
                 "errors": job.errors or 0,
                 "qualityBlocked": quality_blocked_count,
             }
-        return {
+            if coverage_report is not None:
+                last_scrape["coverageReport"] = coverage_report
+        response = {
             "courses": courses,
             "lastScrape": last_scrape,
             "qualityBlocked": quality_blocked_count,
         }
+        if coverage_report is not None:
+            response["coverageReport"] = coverage_report
+        if scope == "university":
+            response["scope"] = "university"
+            response["universityPendingTotal"] = len(courses)
+            response["runBreakdown"] = run_breakdown or []
+        return response
     
     # Otherwise treat as integer sc_id
     try:
