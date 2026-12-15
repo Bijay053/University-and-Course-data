@@ -471,14 +471,28 @@ _NAME_QUALIFIER_TOKENS = {
 }
 
 
+def _strip_title_suffixes(raw: str) -> str:
+    """Strip trailing site/campus pipe suffixes ('| CU Coventry') and trailing
+    parenthetical disambiguators ('(Business Mgt Leadership)') while preserving
+    degree qualifiers like '(Hons)' or '(Top-up)'."""
+    s = re.split(r"\s+\|\s+", str(raw or ""), maxsplit=1)[0].strip()
+    s = re.sub(
+        r"\s*\((?!(?:hons|honours|honors|top[- ]?up|shortened|full[- ]?time|part[- ]?time)\b)[^()]{3,60}\)\s*$",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+    return s
+
+
 def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = "") -> bool:
-    b = _key(str(expected_name or "").replace("&", " and "))
+    b = _key(_strip_title_suffixes(str(expected_name or "")).replace("&", " and "))
     if not b:
         return False
     toks_b = set(re.findall(r"[a-z0-9]+", b))
     core_b = toks_b - _NAME_QUALIFIER_TOKENS
     for cand in (h1_name, title_name):
-        a = _key(str(cand or "").replace("&", " and "))
+        a = _key(_strip_title_suffixes(str(cand or "")).replace("&", " and "))
         if not a:
             continue
         if a == b:

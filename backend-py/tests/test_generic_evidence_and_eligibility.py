@@ -586,6 +586,20 @@ def test_missing_or_undated_intake_on_multi_term_page_becomes_non_blocking_tbc()
     assert "intake" in proof["tbc_fields"]
 
 
+def test_name_matches_strips_site_pipe_and_parenthetical_slug_suffixes():
+    from app.services.scraper.application_source import _name_matches
+
+    assert _name_matches("Applied Biosciences BSc (Hons)", "BSc (Hons) Applied Biosciences | Cu Coventry")
+    assert _name_matches("Architecture BSc (Hons)", "BSc (Hons) Architecture | Cu Coventry")
+    assert _name_matches(
+        "Business Management and Leadership BA (Hons)",
+        "Business Management and Leadership BA (Hons) (Business Mgt Leadership)",
+    )
+    assert not _name_matches("Course finder", "Metrology for Industry Foundation Degree")
+    assert not _name_matches("Postgraduate study", "Terrorism, International Crime and Global Security MA")
+
+
+
 
 
 
