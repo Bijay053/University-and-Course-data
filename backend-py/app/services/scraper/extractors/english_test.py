@@ -143,8 +143,38 @@ _ENGLISH_SUBTEST_REQUIREMENT_RE = re.compile(
 )
 
 
+# Exit / graduation / professional-registration language requirements describe
+# the score needed AFTER completing the degree (e.g. "When you graduate, you
+# will then need to show that you have language skills at IELTS level 7.0 with
+# no element below 6.5" or NMC/HCPC/SWE registration). They must never override
+# the course's entry/admission IELTS requirement.
+_EXIT_ENGLISH_SENTENCE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"when\s+you\s+graduate"
+    r"|(?:upon|on|after|at|by|before)\s+(?:your\s+)?graduation"
+    r"|to\s+graduate\b"
+    r"|exit\s+(?:english|language|ielts)\s+requirement"
+    r"|(?:for|to\s+apply\s+for|to\s+achieve|for\s+entry\s+onto)\s+"
+    r"(?:professional\s+|nmc|hcpc|gmc|swe|gphc|gdc|sra|ahpra|nursing|midwifery|social\s+work)\s*registration"
+    r"|register\s+with\s+(?:the\s+)?(?:nmc|hcpc|gmc|swe|gphc|gdc|ahpra|social\s+work\s+england)"
+    r"|on\s+completion\s+of\s+(?:the|your)\s+(?:course|degree|programme|program)"
+    r")\b"
+)
+
+
+def _strip_exit_english_requirements(text: str) -> str:
+    """Remove sentences describing exit/graduation/professional-registration
+    English language levels so entry/admission requirements are extracted."""
+    if not text or not _EXIT_ENGLISH_SENTENCE_RE.search(text):
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    kept = [s for s in sentences if not _EXIT_ENGLISH_SENTENCE_RE.search(s)]
+    return " ".join(kept)
+
+
 # --- IELTS (overall + subscores 4.0-9.0) -------------------------------------
 def _ielts(text: str) -> dict[str, float] | None:
+    text = _strip_exit_english_requirements(text)
     four_skills = re.search(
         r"\bIELTS\s*(?:\(\s*Academic\s*\)\s*)?(?:Academic\s+)?"
         r"Overall\s+([4-9](?:\.[05])?)\s+with\s+([4-9](?:\.[05])?)\s+"
@@ -1543,6 +1573,9 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
         text = compact(" ".join(sections))
     else:
         text = compact(html_to_text(html))
+    if not text:
+        return []
+    text = _strip_exit_english_requirements(text)
     if not text:
         return []
     snippet = text[:500]

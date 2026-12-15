@@ -667,6 +667,43 @@ def test_catalogue_inventory_js_pagination_joint_honours_and_gap_warning():
     assert capped["catalogue_gap_warning"] is True
 
 
+def test_ielts_ignores_exit_graduation_requirement_and_keeps_entry():
+    import asyncio
+    from app.services.scraper.extractors import english_test as eng_ext
+
+    html = (
+        "<html><body><main><h1>Criminology and Sociology BA (Hons)</h1>"
+        "<p>If English is not your first language you will need to show that you have "
+        "language skills at IELTS level 6.0 (with no skill below 5.5) or equivalent.</p>"
+        "<p>When you graduate, you will then need to show that you have language skills at "
+        "IELTS level 7.0 with no element below 6.5.</p>"
+        "</main></body></html>"
+    )
+    res = asyncio.run(eng_ext.extract(html, "https://www.example.ac.uk/courses/criminology-and-sociology"))
+    ielts = next(r for r in res if r.field_key == "ielts_overall")
+    assert ielts.value == 6.0
+    assert ielts.normalized["ielts_listening"] == 5.5
+    assert ielts.normalized["ielts_writing"] == 5.5
+
+
+def test_duration_keeps_hero_full_time_years_despite_placement_available_badge():
+    import asyncio
+    from app.services.scraper.extractors import duration as dur_ext
+
+    html = (
+        "<html><body><main><h1>English Literature and Theatre BA (Hons)</h1>"
+        "<div>Key facts: Fees International £17,700 3 years full-time (part-time option available) "
+        "Placement available Study abroad available</div>"
+        "<p>The project is flexible, with around 36 hours completed over 12 weeks alongside your studies.</p>"
+        "</main></body></html>"
+    )
+    res = asyncio.run(dur_ext.extract(html, "https://www.example.ac.uk/courses/english-theatre"))
+    assert res
+    assert res[0].value == 3.0
+    assert res[0].normalized["duration_term"] == "Year"
+
+
+
 
 
 

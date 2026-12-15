@@ -312,10 +312,11 @@ _PLACEMENT_CONTEXT_RE = re.compile(
 # before checking _PLACEMENT_CONTEXT_RE so Pattern-1 is not suppressed
 # for the labeled full-time duration that precedes the clause.
 _PLACEMENT_OPT_YEAR_RE = re.compile(
-    r",?\s*or\s+\d+(?:\.\d+)?\s*(?:years?)?\s*"
+    r"(?:,?\s*or\s+\d+(?:\.\d+)?\s*(?:years?)?\s*"
     r"(?:if\s+(?:a\s+)?|with\s+(?:a(?:n)?\s+)?)"
     r"(?:(?:work|industrial|professional|sandwich|optional|integrated)\s+)?"
-    r"placement\b[^,;\n]*",
+    r"placement\b[^,;\n]*"
+    r"|\b(?:(?:work|industrial|professional|sandwich|optional|integrated)\s+)?placement(?:\s+year)?\s+available\b)",
     re.IGNORECASE,
 )
 
@@ -1576,7 +1577,24 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             # writes "Duration: 4 years (includes 16 weeks full-time placement)"
             # still extracts the labeled value correctly.
             if is_placement_sentence and pat_idx in (1, 2):
-                continue
+                # Allow an explicit "<N> years full-time" hero duration when the
+                # placement mention is elsewhere in the flattened sentence (not
+                # within ±30 chars of the matched duration phrase).
+                local_win = s[max(0, m.start() - 30):min(len(s), m.end() + 30)]
+                is_explicit_ft_years = bool(
+                    re.search(r"\b\d+(?:\.\d+)?\s*years?\s+full[- ]?time\b|\bfull[- ]?time\s*:?\s*\d+(?:\.\d+)?\s*years?\b", m.group(0), re.I)
+                )
+                if not (is_explicit_ft_years and not _PLACEMENT_CONTEXT_RE.search(local_win)):
+                    continue
+            # Never treat side-project / module workload hours ("36 hours completed over 12 weeks alongside your studies") as degree duration.
+            if pat_idx == 2:
+                _workload_win = s[max(0, m.start() - 60):min(len(s), m.end() + 60)]
+                if re.search(
+                    r"\b(?:alongside\s+your\s+studies|completed\s+over\s+\d+\s+weeks?|\d+\s+hours?\s+completed\s+over)\b",
+                    _workload_win,
+                    re.IGNORECASE,
+                ):
+                    continue
             try:
                 amount = float(m.group(1))
             except ValueError:
