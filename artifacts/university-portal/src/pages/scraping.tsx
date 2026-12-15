@@ -4038,80 +4038,6 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       <ApprovedQualificationCohorts universities={uniData?.data || []}
         onApplied={(jobId) => loadStagedCourses(jobId, false)} />
 
-      {universityResults.length > 0 && (
-        <Card className="border border-gray-200" data-testid="card-university-scrape-results">
-          <CardHeader className="pb-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <CardTitle className="text-base">University Scrape Results</CardTitle>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  Latest scrape status and live review counts per university — always available even when no scrape is running.
-                </p>
-              </div>
-              <Button variant="outline" size="sm" onClick={fetchUniversityResults} className="h-7 text-xs">
-                <RefreshCw className="w-3 h-3 mr-1" /> Refresh
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent className="pt-0">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b text-left text-gray-500">
-                    <th className="py-2 pr-3 font-medium">University</th>
-                    <th className="py-2 px-2 font-medium">Latest Run</th>
-                    <th className="py-2 px-2 font-medium text-right">Pending</th>
-                    <th className="py-2 px-2 font-medium text-right">Held</th>
-                    <th className="py-2 px-2 font-medium text-right">Excluded</th>
-                    <th className="py-2 pl-3 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {universityResults.map((row) => (
-                    <tr key={row.universityId} className="hover:bg-gray-50/70">
-                      <td className="py-2 pr-3 font-medium text-gray-900">{row.universityName}</td>
-                      <td className="py-2 px-2">
-                        <Badge variant="outline" className="text-[10px]">
-                          {row.latestStatus ?? "staged"}
-                        </Badge>
-                      </td>
-                      <td className="py-2 px-2 text-right tabular-nums">
-                        <span className="font-semibold text-green-700">{row.pendingCount}</span>
-                        {row.tbcCount > 0 && (
-                          <span className="ml-1 text-[10px] text-amber-700">({row.tbcCount} TBC)</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-2 text-right tabular-nums">
-                        <span className={row.heldCount > 0 ? "font-semibold text-amber-700" : "text-gray-400"}>
-                          {row.heldCount}
-                        </span>
-                      </td>
-                      <td className="py-2 px-2 text-right tabular-nums text-gray-500">{row.excludedCount}</td>
-                      <td className="py-2 pl-3 text-right">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-7 text-xs"
-                          disabled={!row.latestJobId && row.pendingCount === 0}
-                          onClick={() => {
-                            setSelectedUni(String(row.universityId));
-                            if (row.latestJobId) {
-                              void loadStagedCourses(row.latestJobId, false);
-                            }
-                          }}
-                        >
-                          Open Review
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
       {showReview && stagedCourses.length === 0 && lastScrapeInfo?.staged === 0 && selectedUni && selectedUni !== ALL && (
         <Card className="border border-amber-200 bg-amber-50">
           <CardContent className="py-4 flex items-center justify-between gap-4">
@@ -5341,6 +5267,80 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       )}
       {showReview && stagedCourses.length === 0 && assistantPanel && (
         <section className="mt-4" aria-label="Review conversation" data-testid="review-assistant-zero-pending">{assistantPanel}</section>
+      )}
+
+      {universityResults.length > 0 && (
+        <Card className="border border-gray-200" data-testid="card-university-scrape-results">
+          <CardHeader className="pb-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">University Scrape Results</CardTitle>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Latest scrape status and live review counts per university — always available even when no scrape is running.
+                </p>
+              </div>
+              <Button variant="outline" size="sm" onClick={fetchUniversityResults} className="h-7 text-xs">
+                <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b text-left text-gray-500">
+                    <th className="py-2 pr-3 font-medium">University</th>
+                    <th className="py-2 px-2 font-medium">Latest Run</th>
+                    <th className="py-2 px-2 font-medium text-right">Pending</th>
+                    <th className="py-2 px-2 font-medium text-right">Held</th>
+                    <th className="py-2 px-2 font-medium text-right">Excluded</th>
+                    <th className="py-2 pl-3 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {universityResults.map((row) => (
+                    <tr key={row.universityId} className="hover:bg-gray-50/70">
+                      <td className="py-2 pr-3 font-medium text-gray-900">{row.universityName}</td>
+                      <td className="py-2 px-2">
+                        <Badge variant="outline" className="text-[10px]">
+                          {row.latestStatus ?? "staged"}
+                        </Badge>
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums">
+                        <span className="font-semibold text-green-700">{row.pendingCount}</span>
+                        {row.tbcCount > 0 && (
+                          <span className="ml-1 text-[10px] text-amber-700">({row.tbcCount} TBC)</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums">
+                        <span className={row.heldCount > 0 ? "font-semibold text-amber-700" : "text-gray-400"}>
+                          {row.heldCount}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums text-gray-500">{row.excludedCount}</td>
+                      <td className="py-2 pl-3 text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          disabled={!row.latestJobId && row.pendingCount === 0}
+                          onClick={() => {
+                            setSelectedUni(String(row.universityId));
+                            if (row.latestJobId) {
+                              void loadStagedCourses(row.latestJobId, false);
+                            }
+                          }}
+                        >
+                          Open Review
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* Force-cancel confirmation dialog — replaces native browser confirm() */}
