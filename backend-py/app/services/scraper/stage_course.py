@@ -534,13 +534,21 @@ async def stage_course(
             "quarantined": True,
         })
     from app.services.scraper.application_policy import values_of as _app_values_of
+    _cand_vals = _app_values_of(candidate)
     payload = {
         **payload,
-        **{k: v for k, v in _app_values_of(candidate).items() if k != "course_name" and v is not None},
+        **{k: v for k, v in _cand_vals.items() if k != "course_name" and v is not None},
         "extraction_method": {
             **(payload.get("extraction_method") or {}), **candidate.extraction_method,
         },
     }
+    # If verification cleared an unconfirmed/UK-home fee to TBC, NEVER keep the
+    # stale extractor international_fee on payload (which `v is not None` would leave behind).
+    if _cand_vals.get("fee_term") == "TBC by university" and _cand_vals.get("international_fee") is None:
+        payload["international_fee"] = None
+        payload["fee_term"] = "TBC by university"
+    if getattr(candidate, "degree_level", None):
+        payload["degree_level"] = candidate.degree_level
 
     # Diff item G (MIGRATION_AUDIT.md §6): reject staging when course_name
     # is just a catalogue header ("Business", "Master's Degrees", "Single

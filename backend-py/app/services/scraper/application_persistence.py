@@ -125,6 +125,8 @@ async def check_candidate(
                if not k.startswith("application_")}
     candidate = SimpleNamespace(**{
         **values_of({**payload, "course_name": name}),
+        "degree_level": payload.get("degree_level"),
+        "category": payload.get("category"),
         "university_id": university_id, "course_website": source_url,
         "course_id": None, "status": "pending",
         "extraction_method": methods, "scrape_warnings": [],
@@ -239,6 +241,8 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
                     continue
                 if hasattr(row, k):
                     setattr(row, k, v)
+            if getattr(candidate, "degree_level", None) and hasattr(row, "degree_level"):
+                row.degree_level = candidate.degree_level
         row.extraction_method = {
             **(row.extraction_method or {}), **candidate.extraction_method,
             "application_candidate": cand_vals,

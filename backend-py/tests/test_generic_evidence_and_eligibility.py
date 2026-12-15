@@ -477,5 +477,76 @@ def test_typed_boolean_and_numeric_coercion_prevents_insert_typeerror():
     assert vals["on_campus_available"] is True
 
 
+def test_verify_html_derives_degree_level_from_title_awards_and_overrides_pre_masters():
+    from app.services.scraper.extractors.degree_level import classify_degree_level
+
+    for title, expected in (
+        ("Business Management (Top-up)", "Bachelor's"),
+        ("Study a Foundation Year (International Tourism With Hospitality Management)", "Foundation"),
+        ("BSc (Hons) Computer Science with Foundation Year", "Bachelor's"),
+        ("Pre-masters in Business", "Foundation"),
+        ("Data Science MSc", "Master's"),
+        ("Law LLM", "Master's"),
+        ("Engineering PhD", "Doctorate"),
+    ):
+        dl, _, _ = classify_degree_level(title, "")
+        assert dl == expected, f"{title}: expected {expected}, got {dl}"
+
+    # verify_html derives missing degree_level from title (no degree_level_unconfirmed)
+    html = """
+    <html><body><main>
+      <h1>Business Management (Top-up)</h1>
+      <dl>
+        <dt>Location</dt><dd>Luton</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+        <dt>Start date</dt><dd>September</dd>
+      </dl>
+      <p>International tuition fees: £16,500 per year for full-time international students.</p>
+      <p>IELTS 6.0 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    resolved = {}
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/business-management-top-up",
+        "https://www.example.ac.uk",
+        {**_base_payload(course_name="Business Management (Top-up)", course_location="Luton", international_fee=16500.0, duration=1.0), "degree_level": None},
+        university_id=115,
+        central_checked=True,
+        uni_city="Luton",
+        resolved_out=resolved,
+    )
+    assert proof["bucket"] == "staged", f"Unexpected hold: {proof['reason_codes']}"
+    assert "degree_level_unconfirmed" not in proof["reason_codes"]
+    assert resolved["degree_level"] == "Bachelor's"
+
+    # verify_html overrides misclassified Master's on Pre-masters in Business → Foundation
+    pm_html = """
+    <html><body><main>
+      <h1>Pre-masters in Business</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+        <dt>Start date</dt><dd>September</dd>
+      </dl>
+      <p>IELTS 6.0 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    pm_resolved = {}
+    pm_proof = verify_html(
+        pm_html,
+        "https://www.example.ac.uk/courses/pre-masters-in-business",
+        "https://www.example.ac.uk",
+        {**_base_payload(course_name="Pre-masters in Business", international_fee=None, duration=1.0), "degree_level": "Master's"},
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+        resolved_out=pm_resolved,
+    )
+    assert pm_proof["bucket"] == "staged"
+    assert pm_resolved["degree_level"] == "Foundation"
+
+
+
 
 

@@ -1395,10 +1395,41 @@ def verify_html(
         meta.get("fee_variants") or meta.get("campus_fee_scope") or meta.get("intake_fee_schedules")
     ):
         result.update(bucket="held", reason_codes=["offering_scope_unconfirmed"])
-    # Hold rows explicitly missing degree_level or category so they cannot publish empty.
+    # Derive missing degree_level from award in the course title / page / URL
+    # (and override misclassified Pre-masters/Foundation pathway titles) BEFORE
+    # checking degree_level_unconfirmed.
+    resolved_updates = dict(result.pop("resolved_updates", None) or {})
     if isinstance(payload, dict) and result["bucket"] != "excluded":
+        from app.services.scraper.extractors.degree_level import classify_degree_level as _classify_dl
+        _cand_title = str(payload.get("course_name") or name or title_name or "").strip()
+        _cur_dl = (payload.get("degree_level") or "").strip()
+        # Pre-masters / Pre-Bachelor / Foundation pathway titles must always be Foundation.
+        if _cand_title and re.search(
+            r"\b(?:pre[- ]?master'?s?|pre[- ]?bachelor'?s?|pre[- ]?sessional|"
+            r"international\s+foundation(?:\s+(?:year|programme|program|diploma))?|"
+            r"foundation\s+pathway|university\s+pathway)\b",
+            _cand_title, re.I,
+        ):
+            if _cur_dl != "Foundation":
+                _cur_dl = "Foundation"
+                resolved_updates["degree_level"] = "Foundation"
+        if not _cur_dl:
+            for _probe_name in (_cand_title, name, title_name):
+                if not _probe_name:
+                    continue
+                _dl, _, _ = _classify_dl(_probe_name, html)
+                if _dl:
+                    _cur_dl = _dl
+                    resolved_updates["degree_level"] = _dl
+                    break
+            if not _cur_dl:
+                _dl, _, _ = _classify_dl("", html)
+                if _dl:
+                    _cur_dl = _dl
+                    resolved_updates["degree_level"] = _dl
+
         missing_tax = []
-        if "degree_level" in payload and not (payload.get("degree_level") or "").strip():
+        if "degree_level" in payload and not _cur_dl:
             missing_tax.append("degree_level_unconfirmed")
         if "category" in payload and not (payload.get("category") or "").strip():
             missing_tax.append("category_unconfirmed")
@@ -1408,7 +1439,6 @@ def verify_html(
                 "bucket": "held",
                 "reason_codes": list(dict.fromkeys([*(result.get("reason_codes") or []), *missing_tax])),
             }
-    resolved_updates = dict(result.pop("resolved_updates", None) or {})
     if resolved_updates:
         updated_values = values_of({**base["values"], **resolved_updates})
         base = {**base, "values": updated_values}

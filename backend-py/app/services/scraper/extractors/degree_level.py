@@ -169,8 +169,15 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # BDes = Bachelor of Design (Ulster / Wolverhampton / many UK art schools)
     # BMus = Bachelor of Music
     # MBBS = Bachelor of Medicine, Bachelor of Surgery (UK 5-year medical UG degree)
-    (re.compile(r"\b(bachelor('?s)?|b\.?sc|b\.?eng|b\.?ed|b\.?a|b\.?bus|bba|bsw|bsn|b\.?des|b\.?mus|mbbs)\b", re.IGNORECASE), "Bachelor's"),
+    (re.compile(r"\b(bachelor('?s)?|b\.?sc|b\.?eng|b\.?ed|b\.?a|b\.?bus|bba|bsw|bsn|b\.?des|b\.?mus|b\.?fa|b\.?com|b\.?tech|b\.?arch|b\.?psych|mbbs)\b", re.IGNORECASE), "Bachelor's"),
     (re.compile(r"\bb\.?hons?\b", re.IGNORECASE), "Bachelor's"),
+    # Top-up degrees (e.g. "Business Management (Top-up)", "Accounting Top-Up")
+    # are final-year undergraduate Bachelor's completion routes.
+    (re.compile(r"\btop[- ]?up\b", re.IGNORECASE), "Bachelor's"),
+    # Standalone Foundation Year / Foundation Certificate / International Year One
+    # (placed AFTER Bachelor's/Master's so "BSc (Hons) ... with Foundation Year"
+    # remains Bachelor's while standalone "Foundation Year (...)" becomes Foundation).
+    (re.compile(r"\b(?:foundation\s+year|international\s+year\s+(?:one|1))\b", re.IGNORECASE), "Foundation"),
     # ── Sub-degree ───────────────────────────────────────────────────────────
     (re.compile(r"\bassociate\s+degree\b", re.IGNORECASE), "Associate Degree"),
     (re.compile(r"\badvanced\s+diploma\b", re.IGNORECASE), "Advanced Diploma"),
