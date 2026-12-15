@@ -32,6 +32,7 @@ field_key = "degree_level"
 # guard and the classifier drifting out of sync.
 CANONICAL_DEGREE_LEVELS: frozenset[str] = frozenset({
     "Bachelor's",
+    "Bachelor of Medicine",
     "Master's",
     "Doctorate",
     "Graduate Certificate",
@@ -100,7 +101,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     #   PGCert = Postgraduate Certificate
     #   GradCert / GradDip = Ulster-style Graduate Certificate / Diploma
     #   AdvCert / AdvDip   = Ulster Advanced Certificate / Diploma (level 6-7 PG awards)
-    (re.compile(r"\bPGCE\b", re.IGNORECASE), "Graduate Certificate"),
+    (re.compile(r"\bPGCE\b|\bPGCLTHE\b", re.IGNORECASE), "Graduate Certificate"),
     (re.compile(r"\bPG\s*Dip\b|\bPGDip\b", re.IGNORECASE), "Graduate Diploma"),
     (re.compile(r"\bPG\s*Cert\b|\bPGCert\b", re.IGNORECASE), "Graduate Certificate"),
     (re.compile(r"\bGrad\s*Dip\b|\bGradDip\b", re.IGNORECASE), "Graduate Diploma"),
@@ -116,32 +117,28 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"foundation\s+pathway|university\s+pathway)\b",
         re.IGNORECASE,
     ), "Foundation"),
-    # ── Master's ─────────────────────────────────────────────────────────────
-    # MA (Master of Arts), MPH (Master of Public Health), LLM (Master of Laws)
-    # added. MPharm MUST come before MPH/MA to avoid partial match on "MPh".
-    # Integrated masters (e.g. "Integrated Master of Engineering") also mapped.
-    # MFA  = Master of Fine Arts
-    # MAcc = Master of Accountancy
-    # MPA  = Master of Public Administration
-    # MDes = Master of Design
-    # MSci = Master in Science (UK 4-year integrated, treated as Master's)
+    # ── Master's (including UK integrated master's awards) ───────────────────
+    # Integrated master's: MNurse, MNursing, MEng, MPharm, MSci, MChem, MPhys,
+    # MMath, MBiol, MDes, MArts, MArch, MComp, MLaw, MOst, MChiro, MOptom.
     (re.compile(
         r"\b(master('?s)?|mba|m\.?sc|m\.?eng|m\.?ed|m\.?phil|m\.?res|m\.?arch"
+        r"|m\.?pharm|m\.?nurs(?:e|ing)|m\.?chem|m\.?phys|m\.?math|m\.?biol"
+        r"|m\.?arts|m\.?comp|m\.?ost|m\.?chiro|m\.?optom"
         r"|m\.?ph|ll\.?m|m\.?law|m\.?a|mfa|macc|mpa|mdes|msci)\b",
         re.IGNORECASE,
     ), "Master's"),
     (re.compile(r"\bintegrated\s+masters?\b", re.IGNORECASE), "Master's"),
+    # ── Bachelor of Medicine (MBChB / MBBS / BMBS) ───────────────────────────
+    (re.compile(r"\b(?:mbchb|mb\s*chb|mbbs|mb\s*bs|bmbs|bm\s*bs|mb\s*bch|bm\s*bch)\b", re.IGNORECASE), "Bachelor of Medicine"),
     # ── Bachelor's ───────────────────────────────────────────────────────────
-    # UK nursing/midwifery/law/pharmacy abbreviations added:
+    # UK nursing/midwifery/law abbreviations added:
     #   BNurs = Bachelor of Nursing
     #   BMid  = Bachelor of Midwifery
     #   LLB   = Bachelor of Laws
-    #   MPharm = Master of Pharmacy (UK 4-year integrated undergraduate degree)
     # Foundation Degrees (FdA / FdSc) and Higher Nationals (HNC / HND) also
     # mapped to Bachelor's level per institution convention.
     (re.compile(r"\b(b\.?nurs|b\.?mid)\b", re.IGNORECASE), "Bachelor's"),
     (re.compile(r"\bll\.?b\b", re.IGNORECASE), "Bachelor's"),
-    (re.compile(r"\bm\.?pharm\b", re.IGNORECASE), "Bachelor's"),
     # Foundation Degrees — long forms used by Wolverhampton and other UK universities:
     #   "Fd (Arts) Early Years Services"  → Bachelor's
     #   "Fd (Science) Sports Coaching"    → Bachelor's
@@ -187,6 +184,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # "Astronomy, Cert").  Must come AFTER \bPGCert\b (line ~70) so that
     # Postgraduate Certificates are classified correctly first.
     (re.compile(r"\bCert\b"), "Certificate"),
+    (re.compile(r"\b(?:celta|delta)\b", re.IGNORECASE), "Certificate"),
     (re.compile(r"\bcertificate\b", re.IGNORECASE), "Certificate"),
 )
 

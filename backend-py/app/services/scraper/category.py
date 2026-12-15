@@ -132,12 +132,13 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Media & Communications",
         (
-            "media", "communication", "journalism", "public relations",
-            "advertising", "film", "screen", "television", "tv production", "radio",
-            "digital media", "broadcasting", "music production", "sound engineering",
-            "audio production", "visual effects", "vfx", "motion graphics",
-            "publishing", "animation", "game design", "game art", "games art",
-            "video game",
+            "media", "communication", "communications", "journalism", "public relations",
+            "advertising", "film", "filmmaking", "film making", "screen", "screenwriting",
+            "screen writing", "scriptwriting", "cinema", "documentary", "creative media",
+            "television", "tv production", "radio", "digital media", "broadcasting",
+            "music production", "sound engineering", "audio production", "visual effects",
+            "vfx", "motion graphics", "publishing", "animation", "game design",
+            "game art", "games art", "video game", "content creation",
         ),
     ),
     (

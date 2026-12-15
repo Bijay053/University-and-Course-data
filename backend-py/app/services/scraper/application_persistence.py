@@ -322,13 +322,45 @@ async def verify_row(db, row, home, *, actor):
     and runs ``apply_policy(row)``.
     """
     from sqlalchemy import update
-    from app.models import CourseAuditLog, ScrapedFieldEvidence, University
-    from .application_source import verify_current_source
+    from app.models import CourseAuditLog, ScrapedCourse, ScrapedFieldEvidence, University
+    from .application_policy import dated_source
+    from .application_source import resolve_dated_source_url, verify_current_source
     old_status = row.status
     # Hard safety guard: never resurrect a retired/rejected row during recheck.
     if old_status == "rejected":
         return {"bucket": "rejected", "reason_codes": [row.rejection_reason or "rejected"], "skipped": True}
     methods = dict(row.extraction_method or {})
+    # Resolve old year-suffixed URLs (e.g. -2024 / -2021) to their current
+    # canonical course page; retire the old-year duplicate if the canonical
+    # page is already pending/approved for this university.
+    if dated_source(getattr(row, "course_website", None) or "") and row.status not in {"approved", "published"}:
+        resolved_url = await resolve_dated_source_url(row.course_website, home)
+        if resolved_url:
+            existing_canon = (await db.execute(
+                select(ScrapedCourse.id).where(
+                    ScrapedCourse.university_id == row.university_id,
+                    ScrapedCourse.id != row.id,
+                    ScrapedCourse.status.in_(("pending", "review", "review_ready", "approved")),
+                    ScrapedCourse.course_website.in_((resolved_url, resolved_url + "/")),
+                ).limit(1)
+            )).scalar_one_or_none()
+            if existing_canon is not None:
+                row.status = "rejected"
+                row.rejection_reason = "superseded_year_suffixed_duplicate"
+                row.eligibility_status = "ineligible"
+                row.eligibility_reason = "superseded_year_suffixed_duplicate"
+                db.add(CourseAuditLog(
+                    scraped_course_id=row.id,
+                    field_key="status",
+                    action="year_suffixed_duplicate_retired",
+                    old_value=old_status,
+                    new_value="rejected",
+                    reason=f"Resolved {row.course_website} -> {resolved_url} (already present as row {existing_canon})",
+                    actor=actor,
+                ))
+                await db.commit()
+                return {"bucket": "rejected", "reason_codes": ["superseded_year_suffixed_duplicate"], "retired_duplicate_of": existing_canon}
+            row.course_website = resolved_url
     uni = await db.get(University, row.university_id) if getattr(row, "university_id", None) else None
     uni_cfg = _load_live_uni_config(uni, home=home)
     resolved_central = await _resolve_central_sources(uni, uni_cfg)

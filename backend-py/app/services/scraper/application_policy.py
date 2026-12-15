@@ -256,6 +256,4 @@ def publication_block(row, *, staff_explicit_approval: bool = False):
     missing = []
     if hasattr(row, "degree_level") and not (getattr(row, "degree_level", None) or "").strip():
         missing.append("degree_level_unconfirmed")
-    if hasattr(row, "category") and not (getattr(row, "category", None) or "").strip():
-        missing.append("category_unconfirmed")
     return ", ".join(missing) if missing else None

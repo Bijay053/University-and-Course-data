@@ -703,6 +703,30 @@ def test_duration_keeps_hero_full_time_years_despite_placement_available_badge()
     assert res[0].normalized["duration_term"] == "Year"
 
 
+def test_category_and_degree_level_integrated_masters_medicine_and_celta():
+    from app.services.scraper.category import classify_category
+    from app.services.scraper.extractors.degree_level import classify_degree_level
+
+    assert classify_category("Filmmaking and Screenwriting BA (Hons)") == "Media & Communications"
+    assert classify_category("Screenwriting BA (Hons)") == "Media & Communications"
+
+    for title, expected in [
+        ("Adult and Mental Health Nursing MNurse", "Master's"),
+        ("Pharmacy MPharm (Hons)", "Master's"),
+        ("Physics MPhys (Hons)", "Master's"),
+        ("Chemistry MChem (Hons)", "Master's"),
+        ("Mathematics MMath (Hons)", "Master's"),
+        ("Biology MBiol (Hons)", "Master's"),
+        ("Medicine MBChB", "Bachelor of Medicine"),
+        ("Medicine MBBS", "Bachelor of Medicine"),
+        ("CELTA", "Certificate"),
+        ("Learning and Teaching in Higher Education (PGCLTHE)", "Graduate Certificate"),
+    ]:
+        dl, _, _ = classify_degree_level(title, "")
+        assert dl == expected, f"{title} -> got {dl!r}, expected {expected!r}"
+
+
+
 
 
 

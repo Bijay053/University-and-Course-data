@@ -1330,6 +1330,32 @@ def _evaluate(
     }
 
 
+async def resolve_dated_source_url(url: str, home: str) -> str | None:
+    """Resolve a year-suffixed course URL (e.g. -2024 / -2021) to its current
+    canonical non-dated same-host URL by following HTTP redirects."""
+    if not url or not dated_source(url):
+        return None
+    try:
+        import httpx
+        from urllib.parse import urlsplit as _us
+        base_host = (_us(home or url).hostname or "").removeprefix("www.").lower()
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            final_url = str(resp.url).split("#", 1)[0].split("?", 1)[0].rstrip("/")
+            final_host = (_us(final_url).hostname or "").removeprefix("www.").lower()
+            if (
+                resp.status_code < 400
+                and final_host == base_host
+                and final_url.rstrip("/") != url.rstrip("/")
+                and not dated_source(final_url)
+                and not archived_url(final_url)
+            ):
+                return final_url
+    except Exception:
+        return None
+    return None
+
+
 def verify_html(
     html,
     url,
@@ -1428,7 +1454,9 @@ def verify_html(
                 _cur_dl = "Foundation"
                 resolved_updates["degree_level"] = "Foundation"
         if not _cur_dl:
-            for _probe_name in (_cand_title, name, title_name):
+            from urllib.parse import urlsplit as _urlsplit
+            _url_slug_words = _urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
+            for _probe_name in (_cand_title, name, title_name, _url_slug_words):
                 if not _probe_name:
                     continue
                 _dl, _, _ = _classify_dl(_probe_name, html)
@@ -1442,11 +1470,19 @@ def verify_html(
                     _cur_dl = _dl
                     resolved_updates["degree_level"] = _dl
 
+        # Derive missing category from title/subject keywords (including joint
+        # honours components) so an eligible course is never held solely for
+        # category_unconfirmed.
+        _cur_cat = (payload.get("category") or "").strip()
+        if not _cur_cat and _cand_title:
+            from app.services.scraper.category import classify_category as _classify_cat
+            _derived_cat = _classify_cat(_cand_title) or "Other"
+            _cur_cat = _derived_cat
+            resolved_updates["category"] = _derived_cat
+
         missing_tax = []
         if "degree_level" in payload and not _cur_dl:
             missing_tax.append("degree_level_unconfirmed")
-        if "category" in payload and not (payload.get("category") or "").strip():
-            missing_tax.append("category_unconfirmed")
         if missing_tax:
             result = {
                 **result,
