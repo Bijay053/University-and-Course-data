@@ -1416,7 +1416,7 @@ async def list_persistent_slots(
         # Ignore internal safe-restart smoke jobs or explicitly dismissed slots
         if str(r.runtime_job_id or "").startswith("safe_restart_smoke_"):
             continue
-        rj = r.result_json if isinstance(r.result_json, dict) else {}
+        rj = r.request_payload if isinstance(r.request_payload, dict) else {}
         if rj.get("slot_dismissed") is True:
             seen_unis.add(r.university_id)
             continue
@@ -1508,11 +1508,11 @@ async def dismiss_slot(
                 seen.add(r.runtime_job_id)
 
     for r in targets:
-        rj = dict(r.result_json) if isinstance(r.result_json, dict) else {}
+        rj = dict(r.request_payload) if isinstance(r.request_payload, dict) else {}
         if rj.get("slot_dismissed") is not True:
             rj["slot_dismissed"] = True
-            r.result_json = rj
-            flag_modified(r, "result_json")
+            r.request_payload = rj
+            flag_modified(r, "request_payload")
     await db.commit()
     return {"ok": True, "dismissed": job_id, "universityId": job.university_id}
 
