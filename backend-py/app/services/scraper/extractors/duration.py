@@ -265,6 +265,8 @@ _DURATION_ANTI_CONTEXT = re.compile(
     r"starting|graduation|admission|candidature|award)|"
     # UK Graduate Outcomes Survey boilerplate ("15 months after graduating")
     r"\b\d+\s+(?:months?|years?)\s+(?:after|following|post)[- ]+(?:graduat(?:ing|ion)|completing|finish(?:ing)?)\b|"
+    # DBS / overseas police-check clauses ("lived or worked abroad for a minimum of 3 months")
+    r"\b(?:lived\s+or\s+worked\s+abroad|worked\s+abroad|lived\s+abroad|police\s+check|dbs\s+check|criminal\s+record)\b|"
     r"complet(?:e|ed|ing|ion)(?:\s+\w+){0,4}\s+within\s+\d+\s+years?|"
     # Admission-requirements boilerplate.  These sentences contain "completed"
     # which triggers _DURATION_CONTEXT, so Pattern-2 would otherwise fire on
@@ -1409,8 +1411,6 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
     parsed: list[tuple[float, float, str, str]] = list(parsed_sub_year)
     for s in sentences:
         s = _normalise_duration_prose(s)
-        if _CAREER_TOPUP_DURATION_RE.search(s) and not re.search(rf"\b(?:{_LABELS})\b", s, re.I):
-            continue
         if _ACCELERATED.search(s):
             cleaned = compact(_ACCELERATED_DURATION_CLAUSE_RE.sub(" ", s))
             if cleaned == compact(s) or not _DURATION_VALUE_RE.search(cleaned):
@@ -1614,8 +1614,19 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
                 re.IGNORECASE,
             ):
                 continue
-            if pat_idx == 2 and (is_cap_sentence or not duration_context or anti_duration_context):
+            if pat_idx == 2 and (is_cap_sentence or not duration_context):
                 continue
+            if pat_idx == 2 and anti_duration_context:
+                _is_ft_years_direct = bool(re.search(
+                    r"\b\d+(?:\.\d+)?\s*years?\s+full[- ]?time\b", m.group(0), re.I
+                ))
+                _anti_win = s[max(0, m.start() - 50):min(len(s), m.end() + 30)]
+                if not _is_ft_years_direct and _DURATION_ANTI_CONTEXT.search(_anti_win):
+                    continue
+            if pat_idx in (1, 2):
+                _career_win = s[max(0, m.start() - 100):min(len(s), m.end() + 60)]
+                if _CAREER_TOPUP_DURATION_RE.search(_career_win):
+                    continue
             # Block Pattern-1 (full-time anchor) and Pattern-2 (loose fallback)
             # for sentences about field placement / practicum.  Pattern-0
             # (explicit duration label) is still allowed so that a page which
@@ -1629,7 +1640,12 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
                 is_explicit_ft_years = bool(
                     re.search(r"\b\d+(?:\.\d+)?\s*years?\s+full[- ]?time\b|\bfull[- ]?time\s*:?\s*\d+(?:\.\d+)?\s*years?\b", m.group(0), re.I)
                 )
-                if not (is_explicit_ft_years and not _PLACEMENT_CONTEXT_RE.search(local_win)):
+                _attached_placement = bool(re.search(
+                    r"\b(?:of\s+(?:[\w-]+\s+){0,2}placement|placement\s+(?:hours?|days?|weeks?|months?|years?|duration)|on\s+placement)\b",
+                    local_win,
+                    re.IGNORECASE,
+                ))
+                if not (is_explicit_ft_years and not _attached_placement):
                     continue
             # Never treat side-project / module workload hours ("36 hours completed over 12 weeks alongside your studies") as degree duration.
             if pat_idx == 2:

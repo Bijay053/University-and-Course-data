@@ -846,7 +846,8 @@ def test_duration_word_numbers_ignore_weeks_per_year_and_career_topup():
     na_html = """
     <html><body><main>
       <h1>Nursing Associate FdSc</h1>
-      <p>Study this course over two years full-time on campus.</p>
+      <p>International £17,700 2 years full-time Placement Apply now</p>
+      <p>Anyone who has lived or worked abroad for a minimum of three months at any point before starting their programme of study will be asked to provide a police check.</p>
       <p>Students can go into careers as clinical associates and top-up to full BSc Nursing in 18 months.</p>
     </main></body></html>
     """
