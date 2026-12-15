@@ -1340,7 +1340,7 @@ def verify_html(
     official_url(url, home)
     from .application_terms import TermConflict, validate_term
     try:
-        validate_term(html, url, values, candidate_evidence)
+        term_ctx = validate_term(html, url, values, candidate_evidence)
     except TermConflict as exc:
         return sign_proof({**base, "bucket": "held",
                            "reason_codes": [str(exc)], "evidence": {}})
@@ -1439,6 +1439,11 @@ def verify_html(
                 "bucket": "held",
                 "reason_codes": list(dict.fromkeys([*(result.get("reason_codes") or []), *missing_tax])),
             }
+    if term_ctx.get("intake_tbc") and result["bucket"] != "excluded":
+        _tbc = list(result.get("tbc_fields") or [])
+        if "intake" not in _tbc:
+            _tbc.append("intake")
+        result = {**result, "tbc_fields": _tbc}
     if resolved_updates:
         updated_values = values_of({**base["values"], **resolved_updates})
         base = {**base, "values": updated_values}
@@ -1502,6 +1507,7 @@ async def _verify_current_source(
         if updated_fields:
             if term["has_terms"]:
                 if ("intake_months" in decl_payload
+                        and payload.get("intake_months")
                         and set(decl_payload["intake_months"]) != set(payload["intake_months"] or [])):
                     raise TermConflict("fee_intake_term_conflict")
                 if "international_fee" in decl_payload:

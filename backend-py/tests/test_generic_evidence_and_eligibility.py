@@ -547,6 +547,46 @@ def test_verify_html_derives_degree_level_from_title_awards_and_overrides_pre_ma
     assert pm_resolved["degree_level"] == "Foundation"
 
 
+def test_missing_or_undated_intake_on_multi_term_page_becomes_non_blocking_tbc():
+    html = """
+    <html><body><main>
+      <h1>Public Health MSc</h1>
+      <select name="entry_year">
+        <option value="?term=2026-27" selected>2026-27</option>
+        <option value="?term=2027-28">2027-28</option>
+      </select>
+      <dl>
+        <dt>Location</dt><dd>Coventry</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+      </dl>
+      <p>International tuition fees: £18,600 per year for full-time international students.</p>
+      <p>IELTS 6.5 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/public-health-msc?term=2026-27",
+        "https://www.example.ac.uk",
+        _base_payload(
+            course_name="Public Health MSc",
+            degree_level="Master's",
+            course_location="Coventry",
+            international_fee=18600.0,
+            fee_year=2026,
+            duration=1.0,
+            intake_months=[],
+            ielts_overall=6.5,
+        ),
+        university_id=77,
+        central_checked=True,
+        uni_city="Coventry",
+    )
+    assert proof["bucket"] == "staged", f"Expected staged with Intake TBC, got {proof['bucket']} {proof['reason_codes']}"
+    assert "dated_intake_unconfirmed" not in proof["reason_codes"]
+    assert "intake" in proof["tbc_fields"]
+
+
+
 
 
 

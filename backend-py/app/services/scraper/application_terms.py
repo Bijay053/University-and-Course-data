@@ -262,17 +262,30 @@ def validate_term(html, url, values, evidence=(), *, today=None):
             context["selected"] = term
         else:
             return context
-    target = next_intake(values, evidence, today=today)
-    explicit = _has_explicit_intake_dates(values, evidence)
-    if context["starts"] and not _term_covers_intakes(context, target, values, has_explicit_date=explicit):
-        raise TermConflict("fee_intake_term_conflict")
+    try:
+        target = next_intake(values, evidence, today=today)
+    except TermConflict as exc:
+        if str(exc) == "dated_intake_unconfirmed":
+            # Missing or undated intake is non-blocking TBC under the TBC policy.
+            context["intake_tbc"] = True
+            target = None
+        else:
+            raise
+    if target is not None:
+        explicit = _has_explicit_intake_dates(values, evidence)
+        if context["starts"] and not _term_covers_intakes(context, target, values, has_explicit_date=explicit):
+            if not values.get("intake_months"):
+                context["intake_tbc"] = True
+            else:
+                raise TermConflict("fee_intake_term_conflict")
     fee_year = values.get("fee_year")
     if fee_year is not None:
         if str(fee_year).removesuffix(".0") != term[:4]:
             raise TermConflict("fee_year_term_conflict")
     elif explicit_selected and values.get("international_fee") is not None:
         raise TermConflict("fee_year_term_conflict")
-    context["target"] = target
+    if target is not None:
+        context["target"] = target
     return context
 
 
@@ -281,7 +294,15 @@ async def select_term_source(html, url, values, evidence, read, *, today=None):
     context = term_context(html, url)
     if not context["has_terms"]:
         return html, url, context
-    target = next_intake(values, evidence, today=today)
+    try:
+        target = next_intake(values, evidence, today=today)
+    except TermConflict as exc:
+        if str(exc) == "dated_intake_unconfirmed":
+            # Missing or undated intake is non-blocking TBC: select the latest offered term.
+            latest_html, latest_url, latest_ctx = await select_latest_term_source(html, url, read)
+            latest_ctx["intake_tbc"] = True
+            return latest_html, latest_url, latest_ctx
+        raise
     explicit = _has_explicit_intake_dates(values, evidence)
     if context["selected"] and _term_covers_intakes(context, target, values, has_explicit_date=explicit):
         # When staged intakes are month-only (not pinned to an older year) and a newer
