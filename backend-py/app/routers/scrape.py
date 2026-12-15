@@ -1371,6 +1371,256 @@ async def list_active(db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
     }
 
 
+@router.get("/slots")
+async def list_persistent_slots(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: int = Query(default=8, ge=1, le=16),
+) -> dict:
+    """Return active scrape jobs plus the latest undismissed finished job per university.
+
+    Persisted server-side via `scrape_runtime_jobs.result_json['slot_dismissed']` so
+    finished university slots survive page refreshes, browser changes, and deploys
+    until the user explicitly dismisses them. Never deletes or modifies course data.
+    """
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from app.models import ScrapedCourse
+
+    active_payload = await list_active(db)
+    active_jobs = list(active_payload.get("activeJobs") or [])
+    seen_unis = {j.get("universityId") for j in active_jobs if j.get("universityId")}
+    seen_jobs = {j.get("jobId") for j in active_jobs if j.get("jobId")}
+
+    cutoff = _dt.now(_tz.utc) - _td(days=14)
+    recent_finished = (await db.execute(
+        select(ScrapeRuntimeJob)
+        .where(
+            ScrapeRuntimeJob.status.in_([
+                "completed", "completed_with_warnings", "failed", "failed_degraded",
+                "stopped", "cancelled",
+            ]),
+            ScrapeRuntimeJob.started_at >= cutoff,
+            ScrapeRuntimeJob.university_id.isnot(None),
+        )
+        .order_by(desc(ScrapeRuntimeJob.completed_at), desc(ScrapeRuntimeJob.started_at))
+        .limit(120)
+    )).scalars().all()
+
+    selected: list[dict] = list(active_jobs)
+    for r in recent_finished:
+        if len(selected) >= limit:
+            break
+        if r.runtime_job_id in seen_jobs:
+            continue
+        if r.university_id in seen_unis:
+            continue
+        # Ignore internal safe-restart smoke jobs or explicitly dismissed slots
+        if str(r.runtime_job_id or "").startswith("safe_restart_smoke_"):
+            continue
+        rj = r.result_json if isinstance(r.result_json, dict) else {}
+        if rj.get("slot_dismissed") is True:
+            seen_unis.add(r.university_id)
+            continue
+        seen_unis.add(r.university_id)
+        seen_jobs.add(r.runtime_job_id)
+        selected.append({
+            "id": r.runtime_job_id,
+            "jobId": r.runtime_job_id,
+            "runtimeJobId": r.runtime_job_id,
+            "universityId": r.university_id,
+            "universityName": r.university_name,
+            "status": r.status,
+            "startedAt": r.started_at.isoformat() if r.started_at else None,
+            "completedAt": r.completed_at.isoformat() if r.completed_at else None,
+            "current": r.current or 0,
+            "total": r.total_found or 0,
+            "imported": r.imported or 0,
+            "skipped": r.skipped or 0,
+            "errors": r.errors or 0,
+        })
+
+    # Attach live pending/held/excluded counts per university in one fast query
+    uni_ids = [s["universityId"] for s in selected if s.get("universityId")]
+    counts_by_uni: dict[int, dict[str, int]] = {}
+    if uni_ids:
+        agg = (await db.execute(
+            select(
+                ScrapedCourse.university_id,
+                ScrapedCourse.status,
+                func.count().label("cnt"),
+            )
+            .where(
+                ScrapedCourse.university_id.in_(uni_ids),
+                ScrapedCourse.status.in_(("pending", "review", "review_ready", "needs_confirmation", "held", "excluded")),
+            )
+            .group_by(ScrapedCourse.university_id, ScrapedCourse.status)
+        )).all()
+        for uid, st, cnt in agg:
+            bucket = counts_by_uni.setdefault(uid, {"pending": 0, "held": 0, "excluded": 0})
+            if st in ("pending", "review", "review_ready"):
+                bucket["pending"] += int(cnt)
+            elif st in ("needs_confirmation", "held"):
+                bucket["held"] += int(cnt)
+            elif st == "excluded":
+                bucket["excluded"] += int(cnt)
+    for s in selected:
+        c = counts_by_uni.get(s.get("universityId") or -1, {"pending": 0, "held": 0, "excluded": 0})
+        s["pendingCount"] = c["pending"]
+        s["heldCount"] = c["held"]
+        s["excludedCount"] = c["excluded"]
+
+    return {"slots": selected, "activeJobs": active_jobs}
+
+
+@router.post("/slots/{job_id}/dismiss")
+async def dismiss_slot(
+    job_id: str,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    _: Annotated[dict, Depends(require_permission("scraping.view"))],
+) -> dict:
+    """Explicitly dismiss a finished university slot from the Scraping page.
+
+    Marks `slot_dismissed: true` on the job (and any older finished jobs for the
+    same university) without modifying or deleting any course data.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    job = (await db.execute(
+        select(ScrapeRuntimeJob).where(ScrapeRuntimeJob.runtime_job_id == job_id)
+    )).scalar_one_or_none()
+    if not job:
+        return {"ok": True, "dismissed": job_id}
+
+    targets = [job]
+    if job.university_id is not None:
+        older = (await db.execute(
+            select(ScrapeRuntimeJob).where(
+                ScrapeRuntimeJob.university_id == job.university_id,
+                ScrapeRuntimeJob.status.in_([
+                    "completed", "completed_with_warnings", "failed", "failed_degraded",
+                    "stopped", "cancelled",
+                ]),
+            ).order_by(desc(ScrapeRuntimeJob.started_at)).limit(25)
+        )).scalars().all()
+        seen = {job.runtime_job_id}
+        for r in older:
+            if r.runtime_job_id not in seen:
+                targets.append(r)
+                seen.add(r.runtime_job_id)
+
+    for r in targets:
+        rj = dict(r.result_json) if isinstance(r.result_json, dict) else {}
+        if rj.get("slot_dismissed") is not True:
+            rj["slot_dismissed"] = True
+            r.result_json = rj
+            flag_modified(r, "result_json")
+    await db.commit()
+    return {"ok": True, "dismissed": job_id, "universityId": job.university_id}
+
+
+@router.get("/university-results")
+async def list_university_scrape_results(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    _: Annotated[dict, Depends(require_permission("scraping.view"))],
+) -> dict:
+    """Always-available per-university summary of latest scrape run + pending/held/excluded/TBC counts."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from app.models import ScrapedCourse
+
+    # 1. Aggregate pending / held / excluded + TBC counts across all universities with staged rows
+    agg_rows = (await db.execute(
+        select(
+            ScrapedCourse.university_id,
+            ScrapedCourse.status,
+            func.count().label("cnt"),
+            func.sum(
+                case(
+                    (
+                        (ScrapedCourse.status.in_(("pending", "review", "review_ready")))
+                        & (
+                            (ScrapedCourse.fee_term.ilike("tbc by university"))
+                            | (ScrapedCourse.extraction_method["application_verification"]["tbc_fields"].astext != "[]")
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("tbc_cnt"),
+        )
+        .where(
+            ScrapedCourse.status.in_(("pending", "review", "review_ready", "needs_confirmation", "held", "excluded"))
+        )
+        .group_by(ScrapedCourse.university_id, ScrapedCourse.status)
+    )).all()
+
+    by_uni: dict[int, dict] = {}
+    for uid, st, cnt, tbc_cnt in agg_rows:
+        if uid is None:
+            continue
+        entry = by_uni.setdefault(uid, {"pending": 0, "held": 0, "excluded": 0, "tbc": 0})
+        if st in ("pending", "review", "review_ready"):
+            entry["pending"] += int(cnt or 0)
+            entry["tbc"] += int(tbc_cnt or 0)
+        elif st in ("needs_confirmation", "held"):
+            entry["held"] += int(cnt or 0)
+        elif st == "excluded":
+            entry["excluded"] += int(cnt or 0)
+
+    # 2. Latest non-smoke scrape job per university (last 30 days or any uni with staged rows)
+    cutoff = _dt.now(_tz.utc) - _td(days=30)
+    jobs = (await db.execute(
+        select(ScrapeRuntimeJob)
+        .where(
+            ScrapeRuntimeJob.university_id.isnot(None),
+            (ScrapeRuntimeJob.started_at >= cutoff)
+            | (ScrapeRuntimeJob.university_id.in_(list(by_uni.keys()) or [-1])),
+        )
+        .order_by(desc(ScrapeRuntimeJob.started_at))
+        .limit(400)
+    )).scalars().all()
+
+    latest_job_by_uni: dict[int, ScrapeRuntimeJob] = {}
+    for j in jobs:
+        if str(j.runtime_job_id or "").startswith("safe_restart_smoke_"):
+            continue
+        if j.university_id not in latest_job_by_uni:
+            latest_job_by_uni[j.university_id] = j
+
+    all_uids = sorted(set(by_uni.keys()) | set(latest_job_by_uni.keys()))
+    uni_names: dict[int, str] = {}
+    if all_uids:
+        urows = (await db.execute(
+            select(University.id, University.name).where(University.id.in_(all_uids))
+        )).all()
+        uni_names = {uid: name for uid, name in urows}
+
+    results = []
+    for uid in all_uids:
+        c = by_uni.get(uid, {"pending": 0, "held": 0, "excluded": 0, "tbc": 0})
+        j = latest_job_by_uni.get(uid)
+        if c["pending"] == 0 and c["held"] == 0 and c["excluded"] == 0 and j is None:
+            continue
+        results.append({
+            "universityId": uid,
+            "universityName": uni_names.get(uid) or (j.university_name if j else f"University #{uid}"),
+            "latestJobId": j.runtime_job_id if j else None,
+            "latestStatus": j.status if j else None,
+            "latestStartedAt": j.started_at.isoformat() if (j and j.started_at) else None,
+            "latestCompletedAt": j.completed_at.isoformat() if (j and j.completed_at) else None,
+            "pendingCount": c["pending"],
+            "heldCount": c["held"],
+            "excludedCount": c["excluded"],
+            "tbcCount": c["tbc"],
+        })
+
+    results.sort(
+        key=lambda x: (
+            -(x["pendingCount"] + x["heldCount"]),
+            x["latestCompletedAt"] or x["latestStartedAt"] or "",
+        ),
+    )
+    return {"results": results}
+
+
 @router.get("/history")
 async def history_list(
     db: Annotated[AsyncSession, Depends(get_db)],

@@ -124,6 +124,82 @@ _WORKPLACE_APPRENTICESHIP_TITLE_RE = re.compile(
     r"assistant\s+practitioner)\b",
     re.I,
 )
+_UK_PROF_REG_TITLE_OR_URL_RE = re.compile(
+    r"(?:\b(?:scphn|specialist\s+community\s+public\s+health\s+nurs\w*)\b"
+    r"|\b(?:district\s+nurs\w*|health\s+visit(?:ing|or)|school\s+nurs\w*|community\s+children'?s\s+nurs\w*)\b"
+    r"|\b(?:post[- ]?registration|return[- ]+to[- ]+practice)\b"
+    r"|\b(?:midwifery|nursing)\b[^/\n]{0,40}\bshortened\b"
+    r"|\bshortened\b[^/\n]{0,40}\b(?:midwifery|nursing)\b)",
+    re.I,
+)
+_UK_EXISTING_REGISTRANT_ENTRY_RE = re.compile(
+    r"(?:\bmust\s+(?:be|hold|have)\s+(?:a\s+)?(?:current\s+|live\s+|active\s+|valid\s+)?"
+    r"(?:registered\s+(?:nurse|midwife|adult\s+nurse|practitioner)|"
+    r"(?:nmc|hcpc|gphc|gdc|gmc)\s+regist)"
+    r"|\b(?:current|live|active|existing|valid)\s+(?:registration\s+with\s+the\s+)?"
+    r"(?:nmc|nursing\s+and\s+midwifery\s+council|hcpc|health\s+and\s+care\s+professions\s+council)\b"
+    r"|\bregistered\s+on\s+part\s+[12]\s+of\s+the\s+(?:nmc|nursing\s+and\s+midwifery\s+council)\b"
+    r"|\b(?:nmc|hcpc)\s+registrant(?:s)?\b)",
+    re.I,
+)
+_PRE_REG_GRAD_OUTCOME_RE = re.compile(
+    r"\b(?:eligible\s+to\s+(?:apply\s+to\s+)?register|apply\s+to\s+register|"
+    r"leads?\s+to\s+registration|upon\s+(?:successful\s+)?(?:completion|graduation))\b",
+    re.I,
+)
+
+
+def _is_explicit_international_fee_text(snippet: str, amount: float) -> bool:
+    """Return True only when the clause/sentence containing `amount` is explicitly
+    labelled international/overseas (and NOT governed by UK/home/EU/domestic)."""
+    if not snippet or amount is None:
+        return False
+    amt_int = f"{int(float(amount)):,}" if float(amount).is_integer() else f"{float(amount):,.2f}"
+    amt_raw = f"{float(amount):g}"
+    amt_re = re.compile(rf"(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*(?:{re.escape(amt_int)}|{re.escape(amt_raw)})(?![\d.])", re.I)
+    # Split into sentences/lines so an adjacent UK/Home sentence cannot borrow an
+    # "International" heading from a different sentence or vice versa.
+    segments = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", snippet) if s.strip()]
+    matched_any = False
+    for seg in segments:
+        m = amt_re.search(seg)
+        if not m:
+            continue
+        matched_any = True
+        before = seg[:m.start()]
+        after = seg[m.end():m.end() + 60]
+        # Check the closest audience label before the amount (or immediately after it).
+        intl_matches = list(re.finditer(r"\b(?:international|overseas)\b", before, re.I))
+        home_matches = list(re.finditer(r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu)?|home(?:\s*/\s*eu)?|domestic)\s+(?:students?|applicants?|tuition|fees?|rate)\b|\buk\s*/\s*channel\s+islands\b", before, re.I))
+        if intl_matches:
+            last_intl = intl_matches[-1].end()
+            last_home = home_matches[-1].end() if home_matches else -1
+            if last_intl > last_home:
+                return True
+        elif not home_matches and re.search(r"\b(?:international|overseas)\b", after, re.I):
+            return True
+    if not matched_any:
+        return False
+    return False
+
+
+def _extract_home_fee_amount(page_text: str) -> float | None:
+    """Extract a published full-time UK/Home annual tuition fee from the course page for sanity checking."""
+    if not page_text:
+        return None
+    for m in re.finditer(
+        r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu)?|home(?:\s*/\s*eu)?|domestic)\s+"
+        r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?£\s*([\d,]{4,7})(?![\d.])",
+        page_text,
+        re.I,
+    ):
+        try:
+            val = float(m.group(1).replace(",", ""))
+            if 5000.0 <= val <= 30000.0:
+                return val
+        except ValueError:
+            continue
+    return None
 _NOISE_EVIDENCE_SNIPPET_RE = re.compile(
     r"(?:^\s*[\u201c\u201d\"'\u2018\u2019]"
     r"|\bbest\s+(?:\w+\s+){0,2}(?:years?|months?)\s+of\s+my\s+life\b"
@@ -528,6 +604,14 @@ def _evaluate(
 
     if _UK_REG_REQUIRED_RE.search(page_text) and _WORKPLACE_EMPLOYER_RE.search(page_text):
         excluded.append("requires_uk_registration_workplace")
+    elif _UK_PROF_REG_TITLE_OR_URL_RE.search(_title_and_url):
+        excluded.append("requires_uk_registration_workplace")
+    else:
+        for _m_reg in _UK_EXISTING_REGISTRANT_ENTRY_RE.finditer(page_text):
+            _win = page_text[max(0, _m_reg.start() - 80):min(len(page_text), _m_reg.end() + 80)]
+            if not _PRE_REG_GRAD_OUTCOME_RE.search(_win):
+                excluded.append("requires_uk_registration_workplace")
+                break
 
     if (
         _DOMESTIC_ONLY_RE.search(market)
@@ -946,6 +1030,38 @@ def _evaluate(
         fee_years = set(re.findall(r"\b20\d{2}\b", fee))
         if values.get("fee_year") is not None and fee_years and str(int(values["fee_year"])) not in fee_years:
             reasons.append("fee_unconfirmed")
+
+        # Strict international-label rule: international_fee may ONLY come from text
+        # explicitly labelled international/overseas (never UK/home/EU or unlabeled).
+        # Structured <dt>International tuition fee</dt> pairs ("international_fee" not in promoted)
+        # are already international-labelled by their <dt> key unless the cell says UK/Home.
+        if (
+            amount is not None
+            and "fee_unconfirmed" not in reasons
+            and fee
+            and ("international_fee" in promoted or re.search(r"\b(?:uk|home|domestic)\b", fee, re.I))
+            and not _is_explicit_international_fee_text(fee, float(amount))
+        ):
+            reasons.append("fee_unconfirmed")
+            fee = ""
+            evidence.pop("international_fee", None)
+
+        # Sanity check: flag for review any international fee below the page's published
+        # UK/home fee or below £13,000 GBP for a full degree (Bachelor's/Master's/Doctorate).
+        if amount is not None and "fee_unconfirmed" not in reasons:
+            _home_fee = _extract_home_fee_amount(page_text)
+            _inferred_lvl, _ = infer_course_level_and_awards(values)
+            _cn_lc = str(values.get("course_name") or name or "").lower()
+            _is_short_or_pathway = bool(re.search(
+                r"\b(?:pg\s*(?:cert|dip)|pgcert|pgdip|postgraduate\s+(?:certificate|diploma)|"
+                r"graduate\s+(?:certificate|diploma)|pre[- ]?master|foundation|certhe|diphe|hnc|hnd)\b",
+                _cn_lc, re.I,
+            ))
+            _is_full_degree = bool(_inferred_lvl in {"undergraduate", "postgraduate", "doctorate"} and not _is_short_or_pathway)
+            if (_home_fee is not None and float(amount) < _home_fee) or (
+                currency == "GBP" and _is_full_degree and float(amount) < 13000.0
+            ):
+                reasons.append("fee_sanity_review_required")
 
     # ── 7. Duration ──────────────────────────────────────────────────────────
     _NUM_WORDS = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six"}

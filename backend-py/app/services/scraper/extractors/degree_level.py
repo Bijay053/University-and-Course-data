@@ -107,6 +107,15 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bGrad\s*Cert\b|\bGradCert\b", re.IGNORECASE), "Graduate Certificate"),
     (re.compile(r"\bAdv\s*Dip\b|\bAdvDip\b", re.IGNORECASE), "Graduate Diploma"),
     (re.compile(r"\bAdv\s*Cert\b|\bAdvCert\b", re.IGNORECASE), "Graduate Certificate"),
+    # ── Pathway / Pre-Master's / Pre-Bachelor / Foundation preparation ───────
+    # Must precede Master's / Bachelor's so "Pre-masters in Business" is never
+    # mislabelled as a full Master's degree.
+    (re.compile(
+        r"\b(?:pre[- ]?master'?s?|pre[- ]?bachelor'?s?|pre[- ]?sessional|"
+        r"international\s+foundation(?:\s+(?:year|programme|program|diploma))?|"
+        r"foundation\s+pathway|university\s+pathway)\b",
+        re.IGNORECASE,
+    ), "Foundation"),
     # ── Master's ─────────────────────────────────────────────────────────────
     # MA (Master of Arts), MPH (Master of Public Health), LLM (Master of Laws)
     # added. MPharm MUST come before MPH/MA to avoid partial match on "MPh".

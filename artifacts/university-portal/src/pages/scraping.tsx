@@ -1280,10 +1280,38 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   });
   const [slotServerJobs, setSlotServerJobs] = useState<Record<number, { jobId: string; startedAt?: string | null }>>({});
 
-  // Cross-browser / cross-device hydration: attach any server-side active scrapes
-  // returned by /api/scrape/active to free multi-slot cards on mount, on tab
-  // focus/visibility, and every 8 seconds so scrapes started on another browser
-  // or device appear automatically without requiring a manual page reload.
+  type UniversityScrapeResult = {
+    universityId: number;
+    universityName: string;
+    latestJobId: string | null;
+    latestStatus: string | null;
+    latestStartedAt: string | null;
+    latestCompletedAt: string | null;
+    pendingCount: number;
+    heldCount: number;
+    excludedCount: number;
+    tbcCount: number;
+  };
+  const [universityResults, setUniversityResults] = useState<UniversityScrapeResult[]>([]);
+  const fetchUniversityResults = useCallback(() => {
+    fetch("/api/scrape/university-results", { cache: "no-store", credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { results?: UniversityScrapeResult[] } | null) => {
+        if (data?.results) setUniversityResults(data.results);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    fetchUniversityResults();
+    const timer = window.setInterval(fetchUniversityResults, 15000);
+    return () => window.clearInterval(timer);
+  }, [fetchUniversityResults]);
+
+  // Cross-browser / cross-device / post-deploy hydration: attach active AND
+  // undismissed finished scrapes from /api/scrape/slots so finished university
+  // slots stay visible (counts, logs, Scrape Assistant, Review button) until
+  // the user explicitly dismisses them.
   useEffect(() => {
     let cancelled = false;
     let inFlight = false;
@@ -1292,11 +1320,12 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
       if (cancelled || inFlight) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       inFlight = true;
-      fetch("/api/scrape/active", { cache: "no-store", credentials: "include" })
+      fetch("/api/scrape/slots", { cache: "no-store", credentials: "include" })
         .then((r) => (r.ok ? r.json() : null))
-        .then((data: { activeJobs?: Array<{ id?: string; jobId?: string; runtimeJobId?: string; status?: string; startedAt?: string | null }> } | null) => {
-          if (cancelled || !data?.activeJobs?.length) return;
-          const serverActive = data.activeJobs
+        .then((data: { slots?: Array<{ id?: string; jobId?: string; runtimeJobId?: string; status?: string; startedAt?: string | null }>; activeJobs?: Array<{ id?: string; jobId?: string; runtimeJobId?: string; status?: string; startedAt?: string | null }> } | null) => {
+          const rawList = data?.slots ?? data?.activeJobs ?? [];
+          if (cancelled || !rawList.length) return;
+          const serverActive = rawList
             .map((j) => ({ jobId: j.runtimeJobId ?? j.jobId ?? j.id ?? "", startedAt: j.startedAt ?? null }))
             .filter((j) => Boolean(j.jobId));
           if (!serverActive.length) return;
@@ -1384,12 +1413,28 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   }, []);
 
   const removeSlot = useCallback((id: number) => {
-    // Clear persistence by stable ID. Using the visual array index here caused
-    // newly-added cards to inherit and display another slot's active job.
+    // Persist explicit slot dismissal server-side so it stays dismissed across
+    // refreshes and deploys without deleting or modifying any course data.
+    const dismissedJobId = sessionStorage.getItem(`scrape_slot_${id}_jobId`) || slotServerJobs[id]?.jobId;
+    if (dismissedJobId) {
+      fetch(`/api/scrape/slots/${encodeURIComponent(dismissedJobId)}/dismiss`, {
+        method: "POST",
+        credentials: "include",
+      }).catch(() => {});
+    }
     sessionStorage.removeItem(`scrape_slot_${id}_jobId`);
     sessionStorage.removeItem(`scrape_slot_${id}_startTime`);
-    setSlotIds((prev) => prev.filter((s) => s !== id));
-  }, []);
+    setSlotServerJobs((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setSlotIds((prev) => {
+      const remaining = prev.filter((s) => s !== id);
+      return remaining.length > 0 ? remaining : [0];
+    });
+  }, [slotServerJobs]);
 
   const [stagedCourses, setStagedCourses] = useState<StagedCourse[]>(
     () => (initialReviewState?.courses ?? []).map((course) => normalizeStagedCourse(course)),
@@ -3991,6 +4036,80 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
 
       <ApprovedQualificationCohorts universities={uniData?.data || []}
         onApplied={(jobId) => loadStagedCourses(jobId, false)} />
+
+      {universityResults.length > 0 && (
+        <Card className="border border-gray-200" data-testid="card-university-scrape-results">
+          <CardHeader className="pb-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">University Scrape Results</CardTitle>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Latest scrape status and live review counts per university — always available even when no scrape is running.
+                </p>
+              </div>
+              <Button variant="outline" size="sm" onClick={fetchUniversityResults} className="h-7 text-xs">
+                <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b text-left text-gray-500">
+                    <th className="py-2 pr-3 font-medium">University</th>
+                    <th className="py-2 px-2 font-medium">Latest Run</th>
+                    <th className="py-2 px-2 font-medium text-right">Pending</th>
+                    <th className="py-2 px-2 font-medium text-right">Held</th>
+                    <th className="py-2 px-2 font-medium text-right">Excluded</th>
+                    <th className="py-2 pl-3 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {universityResults.map((row) => (
+                    <tr key={row.universityId} className="hover:bg-gray-50/70">
+                      <td className="py-2 pr-3 font-medium text-gray-900">{row.universityName}</td>
+                      <td className="py-2 px-2">
+                        <Badge variant="outline" className="text-[10px]">
+                          {row.latestStatus ?? "staged"}
+                        </Badge>
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums">
+                        <span className="font-semibold text-green-700">{row.pendingCount}</span>
+                        {row.tbcCount > 0 && (
+                          <span className="ml-1 text-[10px] text-amber-700">({row.tbcCount} TBC)</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums">
+                        <span className={row.heldCount > 0 ? "font-semibold text-amber-700" : "text-gray-400"}>
+                          {row.heldCount}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums text-gray-500">{row.excludedCount}</td>
+                      <td className="py-2 pl-3 text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          disabled={!row.latestJobId && row.pendingCount === 0}
+                          onClick={() => {
+                            setSelectedUni(String(row.universityId));
+                            if (row.latestJobId) {
+                              void loadStagedCourses(row.latestJobId, false);
+                            }
+                          }}
+                        >
+                          Open Review
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {showReview && stagedCourses.length === 0 && lastScrapeInfo?.staged === 0 && selectedUni && selectedUni !== ALL && (
         <Card className="border border-amber-200 bg-amber-50">

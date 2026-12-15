@@ -311,3 +311,146 @@ def test_director_tbc_policy_uses_single_campus_city_and_central_english_bands()
     assert set(proof["tbc_fields"]) == {"fee", "intake", "duration"}
 
 
+def test_home_fee_never_stored_as_international_and_falls_back_to_tbc():
+    html = """
+    <html><body><main>
+      <h1>Physician Associate MSc</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>2 years full-time</dd>
+        <dt>Start date</dt><dd>September</dd>
+      </dl>
+      <p>UK students: The fees for 2027/28 are not yet confirmed. For 2026/27, the standard tuition fee for full-time UK students enrolling on this course is £11,250 per year.</p>
+      <p>International students require IELTS 7.0 overall with no band below 6.5.</p>
+    </main></body></html>
+    """
+    payload = _base_payload(
+        course_name="Physician Associate MSc",
+        degree_level="Master's",
+        international_fee=11250.0,
+        currency="GBP",
+        fee_term="Annual",
+        fee_year=2026,
+        duration=2.0,
+        ielts_overall=7.0,
+        ielts_listening=6.5,
+        ielts_reading=6.5,
+        ielts_writing=6.5,
+        ielts_speaking=6.5,
+    )
+    resolved = {}
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/physician-associate-msc",
+        "https://www.example.ac.uk",
+        payload,
+        university_id=113,
+        candidate_evidence=[{
+            "field_key": "international_fee",
+            "snippet": "For 2026/27, the standard tuition fee for full-time UK students enrolling on this course is £11,250 per year.",
+            "source_url": "https://www.example.ac.uk/courses/physician-associate-msc",
+            "method": "regex",
+            "selected": True,
+        }],
+        central_checked=True,
+        uni_city="Worcester",
+        resolved_out=resolved,
+    )
+    assert proof["bucket"] == "staged", f"Expected staged with Fee TBC, got {proof['bucket']} {proof['reason_codes']}"
+    assert "fee" in proof["tbc_fields"]
+    assert resolved["international_fee"] is None
+    assert resolved["fee_term"] == "TBC by university"
+
+
+def test_fee_sanity_check_flags_below_13000_gbp_full_degree_for_review():
+    html = """
+    <html><body><main>
+      <h1>Management MSc</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>1 year full-time</dd>
+        <dt>Start date</dt><dd>September</dd>
+      </dl>
+      <p>International tuition fees: £10,500 per year for full-time international students.</p>
+      <p>IELTS 6.0 overall with no band below 5.5.</p>
+    </main></body></html>
+    """
+    proof = verify_html(
+        html,
+        "https://www.example.ac.uk/courses/management-msc",
+        "https://www.example.ac.uk",
+        _base_payload(course_name="Management MSc", degree_level="Master's", international_fee=10500.0, duration=1.0),
+        university_id=113,
+        central_checked=True,
+        uni_city="Worcester",
+    )
+    assert proof["bucket"] == "held"
+    assert "fee_sanity_review_required" in proof["reason_codes"]
+
+
+def test_professional_registration_courses_excluded_but_pre_reg_midwifery_kept():
+    for title, slug, extra_html in (
+        (
+            "Midwifery MSc (Shortened) Programme",
+            "midwifery-msc-shortened-programme",
+            "<p>Applicants must hold current NMC registration as an Adult Nurse.</p>",
+        ),
+        (
+            "PGDip Specialist Community Public Health Nursing",
+            "pgdip-specialist-community-public-health-nursing",
+            "<p>Open to registered nurses on Part 1 of the NMC register.</p>",
+        ),
+    ):
+        html = f"""
+        <html><body><main>
+          <h1>{title}</h1>
+          <p>Full-time on-campus programme. {extra_html}</p>
+        </main></body></html>
+        """
+        proof = verify_html(
+            html,
+            f"https://www.example.ac.uk/courses/{slug}",
+            "https://www.example.ac.uk",
+            _base_payload(course_name=title),
+            university_id=113,
+            central_checked=True,
+        )
+        assert proof["bucket"] == "excluded", f"{title}: expected excluded, got {proof['bucket']}"
+        assert "requires_uk_registration_workplace" in proof["reason_codes"]
+
+    # Normal pre-registration BSc Midwifery (eligible to register upon graduation) stays eligible!
+    pre_reg_html = """
+    <html><body><main>
+      <h1>BSc (Hons) Midwifery</h1>
+      <dl>
+        <dt>Location</dt><dd>Worcester</dd>
+        <dt>Duration</dt><dd>3 years full-time</dd>
+        <dt>Start date</dt><dd>September</dd>
+      </dl>
+      <p>Upon successful completion you are eligible to apply to register with the NMC.</p>
+      <p>International students tuition fee £17,700 per year full-time. IELTS 7.0 overall with no band below 6.5.</p>
+    </main></body></html>
+    """
+    pre_proof = verify_html(
+        pre_reg_html,
+        "https://www.example.ac.uk/courses/midwifery-bsc-hons",
+        "https://www.example.ac.uk",
+        _base_payload(
+            course_name="BSc (Hons) Midwifery",
+            ielts_overall=7.0, ielts_listening=6.5, ielts_reading=6.5, ielts_writing=6.5, ielts_speaking=6.5,
+        ),
+        university_id=113,
+        central_checked=True,
+    )
+    assert pre_proof["bucket"] == "staged", f"Pre-reg Midwifery should stay staged, got {pre_proof['bucket']} {pre_proof['reason_codes']}"
+
+
+def test_pre_masters_classified_as_foundation_not_masters():
+    from app.services.scraper.extractors.degree_level import classify_degree_level
+    assert classify_degree_level("Pre-masters in Business")[0] == "Foundation"
+    assert classify_degree_level("Pre-Master's in Engineering")[0] == "Foundation"
+    assert classify_degree_level("International Foundation Year in Computing")[0] == "Foundation"
+    assert classify_degree_level("Business Administration MSc")[0] == "Master's"
+
+
+

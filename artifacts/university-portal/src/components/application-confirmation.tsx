@@ -280,6 +280,36 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
   onChangedRef.current = onChanged;
 
   const { data: uniData } = useListUniversities({ limit: 250 });
+  const [uniCounts, setUniCounts] = useState<Record<number, { pending: number; held: number }>>({});
+  useEffect(() => {
+    let cancelled = false;
+    const base = (import.meta.env.BASE_URL || "/").replace(/\/?$/, "/");
+    fetch(`${base}api/scrape/university-results`, { cache: "no-store", credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { results?: Array<{ universityId: number; pendingCount: number; heldCount: number }> } | null) => {
+        if (cancelled || !payload?.results) return;
+        const map: Record<number, { pending: number; held: number }> = {};
+        for (const r of payload.results) {
+          if (r.pendingCount > 0 || r.heldCount > 0) {
+            map[r.universityId] = { pending: r.pendingCount, held: r.heldCount };
+          }
+        }
+        setUniCounts(map);
+        // Default to the first university with held or pending rows when none is selected yet.
+        if (!touched.current && !uni) {
+          const preferred =
+            payload.results.find((r) => r.heldCount > 0) ??
+            payload.results.find((r) => r.pendingCount > 0);
+          if (preferred) {
+            setUni(String(preferred.universityId));
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const universityId = Number(uni);
   const params = { universityId, offset, limit: PAGE_SIZE };
   const enabled = Number.isFinite(universityId) && universityId > 0;
@@ -295,8 +325,16 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
   const data = q.data;
 
   const unis = useMemo(
-    () => [...(uniData?.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
-    [uniData],
+    () =>
+      [...(uniData?.data ?? [])].sort((a, b) => {
+        const ca = uniCounts[a.id];
+        const cb = uniCounts[b.id];
+        const aScore = (ca?.held ?? 0) * 10 + (ca?.pending ?? 0);
+        const bScore = (cb?.held ?? 0) * 10 + (cb?.pending ?? 0);
+        if (aScore !== bScore) return bScore - aScore;
+        return a.name.localeCompare(b.name);
+      }),
+    [uniData, uniCounts],
   );
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerSearch, setProviderSearch] = useState("");

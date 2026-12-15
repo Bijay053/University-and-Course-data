@@ -904,11 +904,11 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     if (selected) setAiRepairSession(selected);
   }, [aiRepairRuns, selectedAiRepairRunId]);
 
-  // Restore any in-progress job after navigation or from server /api/scrape/active (cross-browser)
+  // Restore any in-progress or undismissed finished job after navigation or from server /api/scrape/slots
   useEffect(() => {
     const savedJobId = sessionStorage.getItem(slotKey) || initialJobId;
     if (!savedJobId) return;
-    if (activeJobId === savedJobId && phase === "running") return;
+    if (activeJobId === savedJobId && (phase === "running" || phase === "done")) return;
     sessionStorage.setItem(slotKey, savedJobId);
     setScraping(true);
     setPhase("running");
