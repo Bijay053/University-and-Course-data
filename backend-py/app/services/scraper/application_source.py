@@ -2382,7 +2382,142 @@ async def _verify_current_source(
             proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
     except Exception:
         pass
+
+    # Official central English requirements fallback: when a course page publishes no IELTS
+    # (or bands are missing), fall back to the university's central English language
+    # requirements page matched to this course's degree level (PG vs UG) and promote all 5
+    # IELTS fields with source URL + verbatim snippet.
+    try:
+        _cur_ielts = (resolved_out or {}).get("ielts_overall", getattr(row, "ielts_overall", None))
+        _cur_bands_missing = any(
+            (resolved_out or {}).get(bk, getattr(row, bk, None)) is None
+            for bk in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+        )
+        if _cur_ielts is None or _cur_bands_missing:
+            _cen_eng = await _lookup_central_english_requirement(
+                home or url,
+                course_name=str(payload.get("course_name") or row.course_name or ""),
+                degree_level=str(payload.get("degree_level") or row.degree_level or ""),
+                central_sources=central_sources,
+                course_html=html,
+                course_url=url,
+            )
+            if _cen_eng is not None and _cen_eng.get("ielts_overall") is not None:
+                _pv = dict(proof.get("values") or {})
+                _ev = dict(proof.get("evidence") or {})
+                for _ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                    if _cen_eng.get(_ik) is not None:
+                        if resolved_out is not None:
+                            resolved_out[_ik] = float(_cen_eng[_ik])
+                        _pv[_ik] = float(_cen_eng[_ik])
+                        _ev[_ik] = [{
+                            "value": str(_cen_eng[_ik]),
+                            "snippet": _cen_eng["snippet"],
+                            "source_url": _cen_eng["source_url"],
+                            "source": "central",
+                            "method": "central_english_page",
+                            "promoted": True,
+                        }]
+                _rc = [c for c in (proof.get("reason_codes") or []) if c != "english_unconfirmed"]
+                _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
+                proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
+    except Exception:
+        pass
     return proof
+
+
+_CENTRAL_ENGLISH_CACHE: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+
+
+async def _lookup_central_english_requirement(
+    home_or_url: str,
+    *,
+    course_name: str,
+    degree_level: str,
+    central_sources=None,
+    course_html: str = "",
+    course_url: str = "",
+) -> dict | None:
+    """Fetch & cache (10 min TTL) the university's official central English language
+    requirements page and extract the degree-level-matched IELTS overall + 4 bands."""
+    import time as _t
+    from urllib.parse import urlsplit as _us
+    import httpx
+    from .full_page_evidence import (
+        discover_central_links_from_html,
+        extract_full_page_text,
+        extract_verified_ielts,
+    )
+
+    parsed = _us(home_or_url or course_url or "")
+    host = (parsed.netloc or "").lower()
+    if not host:
+        return None
+    now = _t.monotonic()
+    cached = _CENTRAL_ENGLISH_CACHE.get(host)
+    if cached and (now - cached[0]) < 600.0:
+        pages = cached[1]
+    else:
+        pages = []
+        base = f"{parsed.scheme or 'https'}://{host}"
+        eng_urls: list[str] = []
+        if isinstance(central_sources, dict):
+            for k in ("english", "ielts", "english_requirements", "language"):
+                v = central_sources.get(k)
+                if isinstance(v, str) and v.startswith("http"):
+                    eng_urls.append(v)
+                elif isinstance(v, list):
+                    for item in v:
+                        u_item = item.get("url") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                        if u_item and str(u_item).startswith("http"):
+                            eng_urls.append(str(u_item))
+        if course_html and course_url:
+            for u_item in discover_central_links_from_html(course_html, course_url).get("english") or []:
+                if u_item not in eng_urls:
+                    eng_urls.append(u_item)
+        for suffix in (
+            "/international/english-language-requirements",
+            "/study/international/english-language-requirements",
+            "/study/english-language-requirements",
+            "/english-language-requirements",
+            "/international/entry-requirements/english-language-requirements",
+        ):
+            cand = base + suffix
+            if cand not in eng_urls:
+                eng_urls.append(cand)
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as cli:
+            for eu in eng_urls[:6]:
+                try:
+                    r = await cli.get(eu)
+                    if r.status_code == 200 and r.text:
+                        txt = extract_full_page_text(r.text)
+                        if "ielts" in txt.casefold():
+                            pages.append((str(r.url), txt))
+                            break
+                except Exception:
+                    continue
+        _CENTRAL_ENGLISH_CACHE[host] = (now, pages)
+
+    if not pages:
+        return None
+
+    dl = f"{degree_level} {course_name}".casefold()
+    is_pg = bool(re.search(r"\b(?:postgraduate|masters?|msc|ma|mba|llm|mres|pgdip|pgcert|pgce|phd|mphil|doctorate)\b", dl))
+    section_re = (
+        re.compile(r"\b(?:postgraduate\s+taught|postgraduate|masters?\s+degrees?|pg\s+taught)\b", re.I)
+        if is_pg
+        else re.compile(r"\b(?:undergraduate|bachelor(?:'s)?\s+degrees?)\b", re.I)
+    )
+    for page_url, txt in pages:
+        for m in section_re.finditer(txt):
+            window = txt[m.start() : min(len(txt), m.start() + 900)]
+            hit = extract_verified_ielts(window, page_url)
+            if hit and hit.get("ielts_overall") is not None:
+                return {**hit, "source_url": page_url, "source": "central"}
+        hit = extract_verified_ielts(txt, page_url)
+        if hit and hit.get("ielts_overall") is not None:
+            return {**hit, "source_url": page_url, "source": "central"}
+    return None
 
 
 _CENTRAL_SPREADSHEET_CACHE: dict[str, tuple[float, list[dict]]] = {}

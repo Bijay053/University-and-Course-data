@@ -477,7 +477,7 @@ async def _upsert_field_evidence(
         ))
 
 
-async def verify_row(db, row, home, *, actor):
+async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = None):
     """Recheck in place; preserve values, conflicts and records without publishing.
 
     Loads the university's current YAML config fresh from disk so newly auto-applied
@@ -549,25 +549,56 @@ async def verify_row(db, row, home, *, actor):
             20,
         )
         # Apply declarative rule values and central/TBC resolved defaults to non-approved rows.
+        # When target_fields is provided (targeted field repair), strictly restrict writes
+        # and evidence updates to the targeted fields (+ their direct companions) so a
+        # study_mode/location/fee repair can NEVER overwrite or wipe English fields.
+        _allowed_fields: set[str] | None = None
+        if target_fields is not None:
+            _allowed_fields = set(target_fields)
+            if "international_fee" in _allowed_fields:
+                _allowed_fields.update({"currency", "fee_term", "fee_year"})
+            if _allowed_fields & {"ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking", "english"}:
+                _allowed_fields.update({"ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"})
+            if "duration" in _allowed_fields:
+                _allowed_fields.add("duration_term")
+            if "course_location" in _allowed_fields:
+                _allowed_fields.add("study_mode")
+
         decl_payload = {**(decl_out.get("payload") or {}), **resolved_out}
         decl_evidence = list(decl_out.get("evidence") or [])
-        if "international_fee" in resolved_out and isinstance(proof, dict):
-            for _fev in ((proof.get("evidence") or {}).get("international_fee") or []):
-                if isinstance(_fev, dict) and _fev.get("promoted") and _fev.get("snippet"):
-                    decl_evidence.append({
-                        "field_key": "international_fee",
-                        "snippet": _fev.get("snippet"),
-                        "source_url": _fev.get("source_url") or row.course_website,
-                        "method": _fev.get("method") or (
-                            "central_fee_document" if _fev.get("source") == "central" else "full_page_evidence:course_fee"
-                        ),
-                    })
+        if isinstance(proof, dict):
+            for _pk in ("international_fee", "ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                if _pk in resolved_out:
+                    for _fev in ((proof.get("evidence") or {}).get(_pk) or []):
+                        if isinstance(_fev, dict) and _fev.get("promoted") and _fev.get("snippet"):
+                            decl_evidence.append({
+                                "field_key": _pk,
+                                "snippet": _fev.get("snippet"),
+                                "source_url": _fev.get("source_url") or row.course_website,
+                                "method": _fev.get("method") or (
+                                    "central_english_page" if _pk.startswith("ielts_") and _fev.get("source") == "central"
+                                    else "central_fee_document" if _fev.get("source") == "central"
+                                    else "full_page_evidence"
+                                ),
+                            })
+        if _allowed_fields is not None:
+            decl_payload = {k: v for k, v in decl_payload.items() if k in _allowed_fields}
+            decl_evidence = [e for e in decl_evidence if str(e.get("field_key") or "") in _allowed_fields]
+
         if decl_payload and row.status not in {"approved", "published"}:
             for k, v in decl_payload.items():
                 if k == "course_name" and not v:
                     continue
                 if hasattr(row, k):
                     setattr(row, k, v)
+            if "ielts_overall" in decl_payload and decl_payload.get("ielts_overall") is not None:
+                _rs = dict(methods.get("requirement_status") or {})
+                _rs["englishComponents"] = {"state": "verified", "source": "central_english_page"}
+                methods["requirement_status"] = _rs
+                row.scrape_warnings = [
+                    w for w in (row.scrape_warnings or [])
+                    if str(w) not in {"english_section_detected_scores_blank", "english_tbc"}
+                ]
         methods["application_verification"] = proof
         if decl_evidence:
             methods["application_candidate_evidence"] = decl_evidence + stored_candidate_ev

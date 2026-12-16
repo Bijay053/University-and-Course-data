@@ -3853,8 +3853,21 @@ async def re_extract_staged(
             from app.services.scraper.application_persistence import verify_row
             from app.services.assistant_named_delivery_actions import _resign_application_proof
             _pre_repair_status = row.status
+            _pre_ielts_vals = {
+                ik: getattr(row, ik, None)
+                for ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+            }
             provider = await db.get(University, body.university_id)
-            await verify_row(db, row, provider.scrape_url, actor="system:reextract")
+            await verify_row(
+                db,
+                row,
+                provider.scrape_url,
+                actor="system:reextract",
+                target_fields=targeted_fields,
+            )
+            for ik, old_iv in _pre_ielts_vals.items():
+                if getattr(row, ik, None) != old_iv and ik not in changed_fields:
+                    changed_fields.append(ik)
             # A targeted field repair must never silently move a pending row to
             # needs_confirmation (held) without a stated reason for the repaired field.
             if (
