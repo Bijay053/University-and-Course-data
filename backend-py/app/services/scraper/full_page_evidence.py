@@ -41,8 +41,8 @@ _DISALLOWED_FEE_RE = re.compile(
     r"\b(?:scholarship|discount|bursary|reduction|waiver|award\s+of|up\s+to\s+[£€$]|"
     r"deposit|application\s+fee|registration\s+fee|bench\s+fee|materials?\s+fee|"
     r"equipment|accommodation|halls?\s+of\s+residence|living\s+costs?|"
-    r"per\s+credit|per\s+module|per\s+20\s+credits|per\s+15\s+credits|"
-    r"part[- ]?time\s+(?:fee|tuition|students?)|eu\s+transition)\b",
+    r"per\s+(?:\d+[- ]?)?(?:credits?|modules?|unit|course\s+unit|subject|paper)(?:[- ]?module)?|"
+    r"part[- ]?time(?:\s+\w+){0,3}\s+(?:fees?|tuition|students?|rate|study)|eu\s+transition)\b",
     re.I,
 )
 _HOME_FEE_ONLY_RE = re.compile(
@@ -53,12 +53,12 @@ _HOME_FEE_ONLY_RE = re.compile(
 _INTL_FEE_RE = re.compile(r"\b(?:international|overseas)\b", re.I)
 _YEAR_RE = re.compile(r"\b(202[5-9])(?:\s*/\s*(?:20)?(\d{2}))?\b")
 _AMOUNT_RE = re.compile(
-    r"(GBP|AUD|USD|NZD|CAD|EUR|MYR|A\$|US\$|NZ\$|C\$|RM|£|€)\s*(\d[\d,]{2,7}(?:\.\d{1,2})?)(?![\d.])",
+    r"(GBP|AUD|USD|NZD|CAD|EUR|MYR|A\$|US\$|NZ\$|C\$|RM|£|€)\s*(\d[\d,]{2,7}(?:\.\d{1,2})?)(?!\d|\.\d)",
     re.I,
 )
 _HOME_AMOUNT_RE = re.compile(
     r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu)?|home(?:\s*/\s*eu)?|domestic)\s+"
-    r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?![\d.])",
+    r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?!\d|\.\d)",
     re.I,
 )
 
@@ -594,6 +594,8 @@ def extract_latest_international_fee(
     for idx, sent in enumerate(sentences):
         if _DISALLOWED_FEE_RE.search(sent):
             continue
+        if re.search(r"\bpart[- ]?time\b", sent, re.I) and not re.search(r"\bfull[- ]?time\b", sent, re.I):
+            continue
         if not _AMOUNT_RE.search(sent):
             continue
         # Context window includes immediately preceding heading line (e.g. "International students 2027/28")
@@ -613,9 +615,10 @@ def extract_latest_international_fee(
                 amount = float(am.group(2).replace(",", ""))
             except ValueError:
                 continue
-            if not (500.0 <= amount <= 300000.0):
+            min_annual = 3000.0 if currency in {"GBP", "AUD", "USD", "EUR", "NZD", "CAD"} else 500.0
+            if not (min_annual <= amount <= 300000.0):
                 continue
-            if home_fee is not None and currency == "GBP" and amount < home_fee:
+            if home_fee is not None and currency == "GBP" and amount <= home_fee:
                 continue
             # Ensure the closest audience label before this amount is international, not home/UK
             before = context[: context.find(am.group(0))] if am.group(0) in context else sent[: am.start()]

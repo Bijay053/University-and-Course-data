@@ -625,12 +625,45 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
               </li>)}
             </ul>
           </details>}
-          {a.progress && (a.state === "starting" || a.state === "running") && (
-            <div className="mt-2">
-              <div className="h-1.5 overflow-hidden rounded-full bg-amber-100" role="progressbar" aria-valuemin={0} aria-valuemax={a.progress.total} aria-valuenow={a.progress.current}>
-                <div className="h-full origin-left bg-amber-500 motion-safe:transition-transform" style={{ transform: `scaleX(${a.progress.total ? a.progress.current / a.progress.total : 0})` }} />
-              </div>
-              <p className="mt-1 font-mono text-[11px] text-amber-800">{a.progress.current}/{a.progress.total} · {a.progress.status}</p>
+          {(a.state === "starting" || a.state === "running") && (
+            <div className="mt-2 flex items-center gap-2">
+              {a.progress && (
+                <div className="flex-1 min-w-0">
+                  <div className="h-1.5 overflow-hidden rounded-full bg-amber-100" role="progressbar" aria-valuemin={0} aria-valuemax={a.progress.total} aria-valuenow={a.progress.current}>
+                    <div className="h-full origin-left bg-amber-500 motion-safe:transition-transform" style={{ transform: `scaleX(${a.progress.total ? a.progress.current / a.progress.total : 0})` }} />
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] text-amber-800">{a.progress.current}/{a.progress.total} · {a.progress.status}</p>
+                </div>
+              )}
+              <Button
+                size="sm"
+                variant="destructive"
+                className="h-7 shrink-0 px-2.5 text-[11.5px]"
+                disabled={actionBusy}
+                data-testid={`button-stop-action-${a.id}`}
+                onClick={async () => {
+                  if (!viewKey) return;
+                  const forKey = viewKey;
+                  setActionBusy(true);
+                  setSubmitError(null);
+                  try {
+                    const res = await fetch(`${base}/actions/${encodeURIComponent(a.id)}/stop`, {
+                      method: "POST",
+                      credentials: "include",
+                    });
+                    if (!res.ok) throw new Error(await errorFor(res));
+                    const next = await readResponseJson<AssistantThread>(res);
+                    if (next) accept(forKey, next);
+                    onChanged?.();
+                  } catch (err) {
+                    setSubmitError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setActionBusy(false);
+                  }
+                }}
+              >
+                Stop
+              </Button>
             </div>
           )}
           {a.state === "error" && (

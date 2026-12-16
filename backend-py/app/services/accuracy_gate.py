@@ -74,7 +74,7 @@ _REGISTRATION_ONLY_RE = re.compile(
 )
 _HOME_FEE_RE = re.compile(
     r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu)?|home(?:\s*/\s*eu)?|domestic)\s+"
-    r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?![\d.])",
+    r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?!\d|\.\d)",
     re.I,
 )
 _BANNER_IMAGE_URL_RE = re.compile(
@@ -383,6 +383,21 @@ async def run_university_accuracy_gate(
 
     newest_central_year = max((int(fr["fee_year"]) for fr in central_doc_fee_rows if fr.get("fee_year")), default=0)
 
+    # Precompute same-level median international fee (>=3 peers per degree_level + currency)
+    from statistics import median as _median
+    _level_buckets: dict[tuple[str, str], list[float]] = {}
+    for _row in (*pending_rows, *approved_rows):
+        if _row.international_fee is not None:
+            _amt = float(_row.international_fee)
+            if _amt >= 3000.0:
+                _k = ((_row.degree_level or "").strip().lower(), (_row.currency or "GBP").upper())
+                _level_buckets.setdefault(_k, []).append(_amt)
+    level_fee_medians: dict[tuple[str, str], float] = {
+        _k: float(_median(_vals))
+        for _k, _vals in _level_buckets.items()
+        if len(_vals) >= 3
+    }
+
     for r in pending_rows:
         u = r.course_website or ""
         cname = r.course_name or ""
@@ -576,25 +591,108 @@ async def run_university_accuracy_gate(
         # (e) Sanity checks (always run even without live fetch)
         if r.international_fee is not None:
             fee_f = float(r.international_fee)
-            if fee_f < 500.0:
+            cur_code = (r.currency or "GBP").upper()
+            ev_fee = c_evs.get("international_fee")
+            ev_snip = (ev_fee.snippet or "") if ev_fee else ""
+
+            # (e1) Wire the portal's own data_quality "Fee Too Low" check directly into the gate
+            from app.services.scraper.data_quality import evaluate_course_quality
+            dq_flags = evaluate_course_quality({
+                "course_name": cname,
+                "degree_level": dlevel,
+                "international_fee": fee_f,
+                "currency": cur_code,
+                "fee_term": r.fee_term,
+                "duration": float(r.duration) if r.duration is not None else None,
+                "duration_term": r.duration_term,
+                "study_mode": r.study_mode,
+                "course_website": u,
+            })
+            dq_low = [
+                f for f in dq_flags
+                if f.code in {"fee_too_low", "annual_fee_too_low_critical", "annual_fee_too_low_warning"}
+            ]
+            if fee_f < 500.0 or dq_low:
                 exceptions.append(_make_exc(
                     check="sanity", course_id=r.id, course_name=cname, course_status="pending",
-                    field="international_fee", portal_value=fee_f, page_value=">= 500",
-                    reason="International fee below minimum sanity threshold (500)",
+                    field="international_fee", portal_value=f"{cur_code} {fee_f:g}",
+                    page_value=dq_low[0].message if dq_low else ">= 500",
+                    reason=dq_low[0].message if dq_low else "International fee below minimum sanity threshold (500)",
                     source_url=u, accepted_keys=accepted_keys,
                 ))
-            elif ptxt:
-                hm = _HOME_FEE_RE.search(ptxt)
-                if hm and (r.currency or "GBP").upper() == "GBP":
+
+            # (e2) Reject per-module / per-credit / part-time-only fee evidence
+            if ev_snip and (
+                re.search(r"\bper\s+(?:\d+[- ]?)?(?:credits?|modules?|unit|course\s+unit|subject|paper)(?:[- ]?module)?\b", ev_snip, re.I)
+                or (re.search(r"\bpart[- ]?time\b", ev_snip, re.I) and not re.search(r"\bfull[- ]?time\b", ev_snip, re.I))
+            ):
+                exceptions.append(_make_exc(
+                    check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                    field="international_fee", portal_value=f"{cur_code} {fee_f:g}",
+                    page_value=ev_snip[:140],
+                    reason="International fee was extracted from a per-module, per-credit, or part-time fee statement",
+                    source_url=ev_fee.source_url or u, accepted_keys=accepted_keys,
+                ))
+
+            # (e3) International fee must strictly exceed published UK/home fee (page or evidence snippet)
+            home_src = ptxt or ev_snip
+            if home_src and cur_code == "GBP":
+                hm = _HOME_FEE_RE.search(home_src)
+                if hm:
                     home_f = float(hm.group(1).replace(",", ""))
-                    if 5000.0 <= home_f <= 30000.0 and fee_f < home_f:
+                    if 5000.0 <= home_f <= 30000.0 and fee_f <= home_f:
                         exceptions.append(_make_exc(
                             check="sanity", course_id=r.id, course_name=cname, course_status="pending",
                             field="international_fee", portal_value=f"£{fee_f:g}",
                             page_value=f"Home fee £{home_f:g}",
-                            reason="International fee is below the page's published UK/home fee",
+                            reason="International fee is at or below the published UK/home fee",
                             source_url=u, accepted_keys=accepted_keys,
                         ))
+
+            # (e4) Compare against the university's own central fee table for this course/level
+            central_match = None
+            if central_doc_fee_rows:
+                central_match = match_course_in_fee_rows(central_doc_fee_rows, course_name=cname, degree_level=dlevel)
+            if central_match is None and central_pages.get("fees"):
+                for cu, ctxt in central_pages["fees"]:
+                    central_match = extract_latest_international_fee(ctxt, cu, course_name=cname, degree_level=dlevel, is_central=True)
+                    if central_match is not None:
+                        break
+            if central_match is not None and (central_match.get("currency") or "").upper() == cur_code:
+                c_amt = float(central_match["international_fee"])
+                c_yr = central_match.get("fee_year")
+                if fee_f < c_amt - 1.0 and (r.fee_term or "Annual").lower() == (central_match.get("fee_term") or "Annual").lower():
+                    exceptions.append(_make_exc(
+                        check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                        field="international_fee", portal_value=f"{cur_code} {fee_f:g} ({r.fee_year or 'no year'})",
+                        page_value=f"{cur_code} {c_amt:g} ({c_yr or 'current'})",
+                        reason="International fee is below the university's central fee table for this course/level",
+                        source_url=central_match.get("source_url") or u, accepted_keys=accepted_keys,
+                    ))
+
+            # (e5) Same-level peer outlier check (<50% of same-level median when >=3 peers exist)
+            lvl_key = ((dlevel or "").strip().lower(), cur_code)
+            peers = level_fee_medians.get(lvl_key)
+            if peers is not None and fee_f < peers * 0.50:
+                exceptions.append(_make_exc(
+                    check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                    field="international_fee", portal_value=f"{cur_code} {fee_f:g}",
+                    page_value=f"Same-level median {cur_code} {peers:g}",
+                    reason=f"International fee ({cur_code} {fee_f:g}) is an outlier (<50% of same-level median {cur_code} {peers:g})",
+                    source_url=u, accepted_keys=accepted_keys,
+                ))
+
+            # (e6) Fee-year mismatch: stored fee_year disagrees with explicit academic year in selected evidence
+            if ev_snip and r.fee_year is not None:
+                yr_hits = [int(ym.group(1)) for ym in re.finditer(r"\b(202[5-9])(?:\s*/\s*(?:20)?\d{2})\b", ev_snip)]
+                if yr_hits and int(r.fee_year) not in yr_hits:
+                    exceptions.append(_make_exc(
+                        check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                        field="fee_year", portal_value=f"{r.fee_year} ({cur_code} {fee_f:g})",
+                        page_value=f"{max(yr_hits)}/{str(max(yr_hits) + 1)[-2:]}",
+                        reason=f"Stored fee_year ({r.fee_year}) does not match the academic year in its fee evidence ({max(yr_hits)})",
+                        source_url=ev_fee.source_url or u, accepted_keys=accepted_keys,
+                    ))
 
         dur_ok, dur_msg = _sane_duration_months(r.duration, r.duration_term, cname, dlevel, u)
         if not dur_ok:

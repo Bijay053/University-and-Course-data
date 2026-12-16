@@ -600,6 +600,36 @@ async def prompt_assistant(job_id: str, body: PromptBody, db: Database, actor: A
     return await response(thread, db)
 
 
+@router.post("/jobs/{job_id}/assistant/actions/{action_id}/stop")
+async def stop_action(job_id: str, action_id: str, db: Database, actor: Actor):
+    """Stop a currently running Scrape Assistant repair job immediately."""
+    _, thread = await owned_thread(job_id, actor, db, lock=True)
+    if thread is None:
+        raise HTTPException(404, "Assistant conversation not found.")
+    messages = deepcopy(thread.messages)
+    action = next((a for m in messages for a in m.get("actions", []) if a["id"] == action_id), None)
+    if action is None:
+        raise HTTPException(404, "Action not found.")
+    child_job_id = action.get("jobId")
+    if child_job_id:
+        child_job = await db.get(ScrapeRuntimeJob, child_job_id)
+        if child_job is not None and child_job.status in {"running", "queued", "paused"}:
+            from app.routers.scrape import _hard_stop_job
+            await _hard_stop_job(db, child_job)
+    if action.get("state") in {"starting", "running", "proposed"}:
+        action["state"] = "error"
+        action["error"] = "Stopped by staff."
+        action["stoppedByStaff"] = True
+        if isinstance(action.get("progress"), dict):
+            action["progress"]["status"] = "stopped"
+    thread.messages = messages
+    thread.status = "ready"
+    thread.phase = "Repair stopped by staff."
+    thread.updated_at = service.now()
+    await db.commit()
+    return await response(thread, db)
+
+
 @router.post("/jobs/{job_id}/assistant/actions/{action_id}")
 async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Database, actor: Actor):
     if body.confirm is not True:
@@ -881,7 +911,7 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         if not rows:
             raise HTTPException(409, "No matching review records remain. Investigate again before applying this plan.")
         has_literal_targets = any(
-            k in action for k in ("_savedIntakeTargets", "_savedLocationTargets", "_savedEnglishTargets")
+            k in action for k in ("_savedIntakeTargets", "_savedLocationTargets", "_savedEnglishTargets", "_independentTargets")
         )
         if has_literal_targets:
             # Keep only rows whose version still matches for literal value writes.
@@ -899,7 +929,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
     await db.flush()
     _recheck_bg_args = None
     try:
-        if action["kind"] == "fix_fields" and "_savedIntakeTargets" in action:
+        if action["kind"] == "fix_fields" and "_independentTargets" in action:
+            from app.services.assistant_independent_repair import apply as apply_independent
+            undo_action = await apply_independent(
+                service, db, thread, action, rows, job.university_id, actor)
+            if undo_action:
+                next(m for m in messages if any(a["id"] == action_id for a in m.get("actions", [])))["actions"].append(undo_action)
+        elif action["kind"] == "fix_fields" and "_savedIntakeTargets" in action:
             from app.services.assistant_saved_intake_apply import apply_saved_intakes
             try:
                 await apply_saved_intakes(

@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 
 from .application_central import (
     extract_central_english_for_level,
+    extract_central_intakes_for_level,
     extract_ielts_subbands_from_text,
     extract_table_fee_evidence,
     has_international_fee_table,
@@ -438,6 +439,53 @@ _MONTH_NUM_TO_NAME = {
 }
 
 
+_CANONICAL_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_INTAKE_TAB_SELECTOR = (
+    "[role=tab], [role=tablist] button, [role=tablist] a, "
+    ".nav-tabs a, .nav-tabs button, .tabs a, .tabs button, "
+    "[data-tab], [data-bs-toggle=tab], [data-toggle=tab]"
+)
+_INTAKE_LABEL_HEADING_RE = re.compile(
+    r"^(?:(?:course\s+|next\s+)?start\s+dates?(?:\s+and\s+location)?|"
+    r"(?:available\s+)?intakes?|starts|entry\s+(?:dates?|points?)|"
+    r"commencement(?:\s+dates?)?|start\s+months?|when\s+you(?:'|\u2019)?ll\s+start)\s*:?\s*$",
+    re.I,
+)
+_INTAKE_CONTROL_ATTR_RE = re.compile(
+    r"(?<![a-z])(?:start[-_\s]?(?:date|month|year[-_\s]?month)|intake|entry[-_\s]?date|commencement)(?![a-z])",
+    re.I,
+)
+_INTAKE_CLOSED_RE = re.compile(r"\b(?:closed|cancelled|canceled|unavailable|full)\b", re.I)
+_INTAKE_DATED_MONTH_RE = re.compile(
+    r"\b(january|jan\.?|february|feb\.?|march|mar\.?|april|apr\.?|may|june|jun\.?|"
+    r"july|jul\.?|august|aug\.?|september|sept?\.?|october|oct\.?|november|nov\.?|december|dec\.?)"
+    r"\s+(20\d{2})\b",
+    re.I,
+)
+_INTAKE_PURE_LABEL_RE = re.compile(
+    r"^(?:(?:january|jan\.?|february|feb\.?|march|mar\.?|april|apr\.?|may|june|jun\.?|"
+    r"july|jul\.?|august|aug\.?|september|sept?\.?|october|oct\.?|november|nov\.?|december|dec\.?)"
+    r"(?:\s+20\d{2})?(?:\s*(?:intake|entry|start))?(?:\s*[,/&\-–]\s*|\s+and\s+|\s+or\s+)?)+$",
+    re.I,
+)
+_INTAKE_MAY_MODAL_RE = re.compile(
+    r"\bMay\b(?!\s+(?:be|have|vary|apply|change|differ|require|also|not|need|include|offer|still|take|result|lead|depend)\b)"
+)
+_INTAKE_JSON_KEYS = frozenset({
+    "possible_start_year_months",
+    "start_year_month",
+    "field_p_cv_start_year_month",
+    "startdates",
+    "start_dates",
+    "intakemonths",
+    "intake_months",
+    "intakes",
+})
+
+
 def _extract_intake_months_from_text(text: str, *, today: date | None = None) -> set[str]:
     """Return confirmed lowercase month names from *text*.
 
@@ -457,6 +505,225 @@ def _extract_intake_months_from_text(text: str, *, today: date | None = None) ->
         if d >= ref:
             months.add(_MONTH_NUM_TO_NAME[d.month])
     return months
+
+
+def _months_from_intake_fragment(
+    text: str,
+    *,
+    today: date | None = None,
+    allow_undated: bool = True,
+) -> set[str]:
+    """Extract lowercase intake month names from a short tab/option/labelled fragment.
+
+    When explicit ``Month YYYY`` dates appear in *text*, only years ``>= today.year``
+    (or future ISO dates ``>= today``) are accepted so historical offerings never
+    contaminate current intakes.
+    """
+    if not text or "{{" in text:
+        return set()
+    ref = today or datetime.now(timezone.utc).date()
+    months: set[str] = set()
+    dated_hits = list(_INTAKE_DATED_MONTH_RE.finditer(text))
+    if dated_hits:
+        for m in dated_hits:
+            yr = int(m.group(2))
+            if yr < ref.year:
+                continue
+            tok = m.group(1).lower().rstrip(".")
+            for full_m, pat in _MONTH_ABBR.items():
+                if re.fullmatch(pat, tok, re.I):
+                    months.add(full_m)
+                    break
+        return months
+    iso_hits = list(_ISO_DATE_RE.finditer(text))
+    if iso_hits:
+        for match in iso_hits:
+            try:
+                d = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            except ValueError:
+                continue
+            if d >= ref:
+                months.add(_MONTH_NUM_TO_NAME[d.month])
+        return months
+    if not allow_undated:
+        return set()
+    for full_m, pat in _MONTH_ABBR.items():
+        if full_m == "may":
+            if _INTAKE_MAY_MODAL_RE.search(text):
+                months.add("may")
+        elif re.search(r"\b" + pat + r"\b", text, re.I):
+            months.add(full_m)
+    return months
+
+
+def _extract_embedded_json_intakes(raw_html: str, *, today: date | None = None) -> tuple[list[str], str]:
+    """Extract future course-owned intake months from JSON-LD ``startDate`` or hydration JSON."""
+    if not raw_html:
+        return [], ""
+    import json as _json
+    ref = today or datetime.now(timezone.utc).date()
+    found_months: set[str] = set()
+    snippet_parts: list[str] = []
+
+    def _walk_json(obj: object, parent_key: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl == "startdate" and isinstance(v, str):
+                    ms = _months_from_intake_fragment(v, today=ref, allow_undated=False)
+                    if ms:
+                        found_months.update(ms)
+                        if v not in snippet_parts and len(snippet_parts) < 8:
+                            snippet_parts.append(v)
+                elif kl in _INTAKE_JSON_KEYS:
+                    if isinstance(v, str):
+                        ms = _months_from_intake_fragment(v, today=ref, allow_undated=True)
+                        if ms:
+                            found_months.update(ms)
+                            if v not in snippet_parts and len(snippet_parts) < 8:
+                                snippet_parts.append(v)
+                    elif isinstance(v, dict):
+                        val_str = str(v.get("name") or v.get("value") or v.get("label") or "").strip()
+                        ms = _months_from_intake_fragment(val_str, today=ref, allow_undated=True)
+                        if ms:
+                            found_months.update(ms)
+                            if val_str not in snippet_parts and len(snippet_parts) < 8:
+                                snippet_parts.append(val_str)
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str):
+                                ms = _months_from_intake_fragment(item, today=ref, allow_undated=True)
+                                if ms:
+                                    found_months.update(ms)
+                                    if item not in snippet_parts and len(snippet_parts) < 8:
+                                        snippet_parts.append(item)
+                            elif isinstance(item, dict):
+                                val_str = str(item.get("name") or item.get("value") or item.get("label") or "").strip()
+                                ms = _months_from_intake_fragment(val_str, today=ref, allow_undated=True)
+                                if ms:
+                                    found_months.update(ms)
+                                    if val_str not in snippet_parts and len(snippet_parts) < 8:
+                                        snippet_parts.append(val_str)
+                else:
+                    _walk_json(v, kl)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk_json(item, parent_key)
+
+    soup_json = BeautifulSoup(raw_html, "html.parser")
+    # Prefer structured hydration JSON (e.g. drupal-settings-json / __NEXT_DATA__) first, then JSON-LD.
+    json_scripts = soup_json.find_all("script", attrs={"type": re.compile(r"^application/(?:json|ld\+json)", re.I)})
+    for sc in json_scripts:
+        txt = sc.string or sc.get_text()
+        if not txt or len(txt) > 500_000:
+            continue
+        if not re.search(r"start_?date|start_?year|intake", txt, re.I):
+            continue
+        try:
+            parsed = _json.loads(txt)
+        except Exception:
+            continue
+        _walk_json(parsed)
+
+    ordered = [m for m in _CANONICAL_MONTHS if m.lower() in found_months]
+    snippet = ("Embedded start dates: " + ", ".join(snippet_parts))[:300] if snippet_parts else ""
+    return ordered, snippet
+
+
+def _extract_course_page_intake_evidence(
+    root: BeautifulSoup,
+    raw_html: str = "",
+    *,
+    today: date | None = None,
+) -> tuple[list[str], str]:
+    """Extract course-owned intake months + grounded snippet from tabs, selectors,
+    labelled start-date headings, or embedded hydration JSON / JSON-LD."""
+    ref = today or datetime.now(timezone.utc).date()
+    found_months: set[str] = set()
+    snippets: list[str] = []
+
+    def _record(ms: set[str], snip: str) -> None:
+        if not ms:
+            return
+        found_months.update(ms)
+        s = _norm_ws(snip)
+        if s and s not in snippets and len(snippets) < 6:
+            snippets.append(s)
+
+    # 1. Course-page intake tabs
+    for tab in root.select(_INTAKE_TAB_SELECTOR):
+        if tab.has_attr("disabled") or str(tab.get("aria-disabled") or "").lower() == "true":
+            continue
+        tt = _norm_ws(tab.get_text(" ", strip=True))
+        if not tt or len(tt) > 64 or _INTAKE_CLOSED_RE.search(tt):
+            continue
+        if _INTAKE_DATED_MONTH_RE.search(tt):
+            _record(_months_from_intake_fragment(tt, today=ref, allow_undated=False), tt)
+        elif _INTAKE_PURE_LABEL_RE.fullmatch(tt):
+            _record(_months_from_intake_fragment(tt, today=ref, allow_undated=True), tt)
+
+    # 2. Course-page intake / start-date <select> and <label for=...> selectors
+    inspected_selects: set[int] = set()
+
+    def _read_select(sel, label_prefix: str = "") -> None:
+        if sel is None or id(sel) in inspected_selects:
+            return
+        inspected_selects.add(id(sel))
+        opt_texts: list[str] = []
+        opt_months: set[str] = set()
+        for opt in sel.find_all("option"):
+            if opt.has_attr("disabled"):
+                continue
+            ot = _norm_ws(opt.get_text(" ", strip=True))
+            if not ot or "{{" in ot or _INTAKE_CLOSED_RE.search(ot):
+                continue
+            if re.search(r"\b(?:please\s+select|choose|select\s+a)\b", ot, re.I):
+                continue
+            ms = _months_from_intake_fragment(ot, today=ref, allow_undated=True)
+            if ms:
+                opt_months.update(ms)
+                opt_texts.append(ot)
+        if opt_months:
+            prefix = f"{label_prefix}: " if label_prefix else "Start date selector: "
+            _record(opt_months, prefix + ", ".join(opt_texts[:8]))
+
+    for sel in root.find_all("select"):
+        attrs_txt = " ".join(str(sel.get(k) or "") for k in ("id", "name", "aria-label", "class"))
+        if _INTAKE_CONTROL_ATTR_RE.search(attrs_txt):
+            _read_select(sel)
+
+    # 3. Labelled Start-date / Intake headings, <dt>, <th>, <label> (including radio groups)
+    for lbl in root.find_all(["dt", "th", "h2", "h3", "h4", "label"]):
+        lt = _norm_ws(lbl.get_text(" ", strip=True))
+        if not lt or len(lt) > 60 or not _INTAKE_LABEL_HEADING_RE.fullmatch(lt):
+            continue
+        for_id = lbl.get("for")
+        if for_id:
+            ctrl = root.find(id=for_id)
+            if ctrl is not None and ctrl.name == "select":
+                _read_select(ctrl, lt.rstrip(":"))
+            elif ctrl is not None:
+                ct = _norm_ws(ctrl.get_text(" ", strip=True))
+                if ct and not _INTAKE_CLOSED_RE.search(ct):
+                    _record(_months_from_intake_fragment(ct, today=ref, allow_undated=True), f"{lt}: {ct[:140]}")
+        sib = lbl.find_next_sibling()
+        if sib is not None:
+            if sib.name == "select":
+                _read_select(sib, lt.rstrip(":"))
+            else:
+                st = _norm_ws(sib.get_text(" ", strip=True))
+                if st and len(st) <= 260 and not _INTAKE_CLOSED_RE.search(st):
+                    _record(_months_from_intake_fragment(st, today=ref, allow_undated=True), f"{lt}: {st[:160]}")
+
+    # 4. Embedded hydration JSON & JSON-LD fallback ONLY when visible DOM tabs/selectors/headings
+    #    did not expose intake months (e.g. unrendered Vue/JS templates like {{ startYearMonth.name }}).
+    if not found_months and raw_html:
+        json_months, json_snip = _extract_embedded_json_intakes(raw_html, today=ref)
+        if json_months:
+            return json_months, json_snip
+
+    ordered = [m for m in _CANONICAL_MONTHS if m.lower() in found_months]
+    return ordered, " | ".join(snippets)[:300]
 
 
 def _promote_candidate_evidence(
@@ -643,6 +910,7 @@ def _evaluate(
     candidate_evidence=None,
     title_name: str = "",
     raw_text: str = "",
+    raw_html: str = "",
     central_sources=None,
     home: str = "",
     staff_verified_fee: bool = False,
@@ -945,26 +1213,73 @@ def _evaluate(
     # ── 5. Intakes ───────────────────────────────────────────────────────────
     expected_months = values.get("intake_months") or []
     intake_text = text("intake_months")
+    source_months = _extract_intake_months_from_text(intake_text) if intake_text else set()
+    page_intake_months, page_intake_snippet = _extract_course_page_intake_evidence(root, raw_html)
+    page_intake_lc = {m.lower() for m in page_intake_months}
+
     if not expected_months:
-        reasons.append("intake_unconfirmed")
-    elif intake_text and "intake_months" not in promoted:
-        source_months = _extract_intake_months_from_text(intake_text)
-        if source_months != {_key(m) for m in expected_months}:
+        if page_intake_months:
+            resolved_updates["intake_months"] = page_intake_months
+            evidence["intake_months"] = [{
+                "value": ", ".join(page_intake_months),
+                "snippet": page_intake_snippet or ", ".join(page_intake_months),
+                "source_url": url,
+                "promoted": True,
+            }]
+            promoted.add("intake_months")
+        elif central_sources:
+            c_int_default = extract_central_intakes_for_level(central_sources, home or url, values, page_text)
+            if c_int_default is not None:
+                resolved_updates["intake_months"] = c_int_default["intake_months"]
+                evidence["intake_months"] = [c_int_default["evidence"]]
+                promoted.add("intake_months")
+            else:
+                reasons.append("intake_unconfirmed")
+        else:
+            reasons.append("intake_unconfirmed")
+    elif intake_text and "intake_months" not in promoted and source_months:
+        expected_lc = _extract_intake_months_from_text(" ".join(str(m) for m in expected_months)) or {
+            _key(m) for m in expected_months
+        }
+        # Allow multi-intake tabs/selectors on the same page to corroborate additional
+        # months alongside a single-tab <dt>, while preserving strict mismatch holds
+        # when <dt> is the sole structured intake source.
+        combined_structured = source_months | page_intake_lc
+        if source_months != expected_lc and combined_structured != expected_lc:
             reasons.append("intake_unconfirmed")
     else:
-        search_intake = " ".join(s for s in (intake_text, page_text, raw_text) if s)
-        found_months = _extract_intake_months_from_text(search_intake)
-        all_found = all(_key(m) in found_months for m in expected_months)
-        if not all_found and central_sources:
-            c_int_ev = verify_central_intakes(central_sources, home or url, expected_months)
-            if c_int_ev is not None:
-                evidence["intake_months"] = [c_int_ev]
+        expected_lc = _extract_intake_months_from_text(" ".join(str(m) for m in expected_months)) or {
+            _key(m) for m in expected_months
+        }
+        if page_intake_lc and expected_lc <= page_intake_lc:
+            all_found = True
+            if not evidence.get("intake_months"):
+                evidence["intake_months"] = [{
+                    "value": ", ".join(expected_months),
+                    "snippet": page_intake_snippet or ", ".join(expected_months),
+                    "source_url": url,
+                    "promoted": True,
+                }]
                 promoted.add("intake_months")
-                all_found = True
+        else:
+            search_intake = " ".join(s for s in (intake_text, page_text, raw_text) if s)
+            found_months = _extract_intake_months_from_text(search_intake) | page_intake_lc
+            all_found = bool(expected_lc) and all(m in found_months for m in expected_lc)
+            if not all_found and central_sources:
+                c_int_ev = verify_central_intakes(central_sources, home or url, expected_months, values=values)
+                if c_int_ev is not None:
+                    evidence["intake_months"] = [c_int_ev]
+                    promoted.add("intake_months")
+                    all_found = True
         if not all_found:
             reasons.append("intake_unconfirmed")
         elif not evidence.get("intake_months"):
-            evidence["intake_months"] = [{"value": ", ".join(expected_months), "snippet": ", ".join(expected_months), "source_url": url, "promoted": True}]
+            evidence["intake_months"] = [{
+                "value": ", ".join(expected_months),
+                "snippet": page_intake_snippet or ", ".join(expected_months),
+                "source_url": url,
+                "promoted": True,
+            }]
 
     # ── 6. International tuition fee ─────────────────────────────────────────
     from app.services.scraper.extractors.declarative_yaml import is_tbc_fee_text
@@ -1293,6 +1608,7 @@ def _evaluate(
                 promoted.add("ielts_overall")
                 if "eligibility_unconfirmed" in reasons and not excluded:
                     reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
+    _course_subband_mismatch = False
     if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
     elif _central_subbands_verified:
@@ -1316,6 +1632,7 @@ def _evaluate(
                 for part, b in zip(_part_names, bands)
             )
             if not _bands_ok:
+                _course_subband_mismatch = True
                 reasons.append("english_unconfirmed")
         elif published_scores - {float(ov_val)}:
             if "ielts_overall" not in promoted:
@@ -1451,10 +1768,48 @@ def _evaluate(
                         "source_url": url,
                         "promoted": True,
                     }]
+        else:
+            # Even when an initial fee was extracted, upgrade it if the decoded full page
+            # publishes a newer academic-year full-time international fee or if the initial
+            # value is suspiciously low (<3000 per-module/part-time) or <= UK/home fee.
+            from .full_page_evidence import extract_latest_international_fee, _HOME_AMOUNT_RE
+            _fp_fee = extract_latest_international_fee(
+                page_text, url,
+                course_name=str(values.get("course_name") or name or ""),
+                degree_level=str(values.get("degree_level") or ""),
+            )
+            if _fp_fee is not None:
+                _cur_amt = values.get("international_fee")
+                _cur_yr = int(values["fee_year"]) if values.get("fee_year") else 0
+                _new_yr = int(_fp_fee["fee_year"]) if _fp_fee.get("fee_year") else 0
+                _home_m = _HOME_AMOUNT_RE.search(page_text)
+                _home_amt = float(_home_m.group(1).replace(",", "")) if _home_m else None
+                _cur_f = float(_cur_amt) if _cur_amt is not None else None
+                _needs_upgrade = (
+                    _cur_f is None
+                    or _cur_f < 3000.0
+                    or (_home_amt is not None and _fp_fee["currency"] == "GBP" and _cur_f <= _home_amt)
+                    or (_new_yr > _cur_yr and _new_yr >= 2026)
+                )
+                if _needs_upgrade:
+                    resolved_updates["international_fee"] = _fp_fee["international_fee"]
+                    resolved_updates["currency"] = _fp_fee["currency"]
+                    resolved_updates["fee_term"] = _fp_fee["fee_term"]
+                    if _fp_fee.get("fee_year"):
+                        resolved_updates["fee_year"] = _fp_fee["fee_year"]
+                    evidence["international_fee"] = [{
+                        "value": str(_fp_fee["international_fee"]),
+                        "snippet": _fp_fee["snippet"],
+                        "source_url": _fp_fee["source_url"],
+                        "source": _fp_fee["source"],
+                        "promoted": True,
+                    }]
 
         # Intake: mark TBC when unpublished on course & central pages (never override explicit structured conflict).
         if "intake_unconfirmed" in reasons:
-            _has_structured_intake_conflict = bool(intake_text and "intake_months" not in promoted and expected_months)
+            _has_structured_intake_conflict = bool(
+                intake_text and source_months and "intake_months" not in promoted and expected_months
+            )
             if not _has_structured_intake_conflict:
                 reasons = [r for r in reasons if r != "intake_unconfirmed"]
                 tbc_fields.append("intake")
@@ -1479,7 +1834,7 @@ def _evaluate(
         # English: use university's central English requirement for level (UG/PG + bands) first
         # when the course page has no course-owned IELTS overall; never overwrite a course-owned
         # exception with a different central default.
-        if "english_unconfirmed" in reasons:
+        if "english_unconfirmed" in reasons and not _course_has_overall and not _course_subband_mismatch:
             from .full_page_evidence import extract_verified_ielts
             _fp_ielts = extract_verified_ielts(
                 page_text, url,
@@ -1656,7 +2011,7 @@ def verify_html(
         _evaluate(
             option, name, url, values,
             candidate_evidence=candidate_evidence, title_name=title_name,
-            raw_text=raw_text, central_sources=central_sources, home=home,
+            raw_text=raw_text, raw_html=html, central_sources=central_sources, home=home,
             staff_verified_fee=staff_verified_fee,
             central_checked=central_checked,
             uni_city=uni_city,
@@ -1734,7 +2089,7 @@ def verify_html(
                 "bucket": "held",
                 "reason_codes": list(dict.fromkeys([*(result.get("reason_codes") or []), *missing_tax])),
             }
-    if term_ctx.get("intake_tbc") and result["bucket"] != "excluded":
+    if term_ctx.get("intake_tbc") and result["bucket"] != "excluded" and "intake_months" not in resolved_updates:
         _tbc = list(result.get("tbc_fields") or [])
         if "intake" not in _tbc:
             _tbc.append("intake")

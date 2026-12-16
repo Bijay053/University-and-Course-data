@@ -24,6 +24,11 @@ def evidence_edit_fields(prompt):
     if short is not None:
         return short["fields"]
     text = re.sub(r"https?://\S+", " ", prompt).replace("’", "'")
+    # Strip quoted page excerpts so words inside quotes (e.g. "enrolling on...",
+    # "starting in...") do not inject unrelated target fields.
+    text = re.sub(r'"[^"\n]{8,}"', " ", text)
+    # Strip retrospective parentheticals like "(overwritten during intake repair)"
+    text = re.sub(r"\([^)\n]{0,120}(?:overwritten|regression|earlier|before|morning)[^)\n]*\)", " ", text, flags=re.I)
     positive = " ".join(
         re.split(r"\b(?:do not|don't|dont|never)\b", clause, maxsplit=1, flags=re.I)[0]
         for clause in re.split(r"[.;!?\n]|\b(?:but|then|however)\b", text, flags=re.I)
@@ -220,6 +225,32 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         requested_fields = {"course_location"}
     if short is None and placeholder_rows is None and not rows and requested_fields and _current_review_request(prompt):
         rows = scope("Fix all courses. " + prompt, ctx["samples"])
+    # Independent evidence reading runs when explicitly requested or when a
+    # sanity-flagged field is targeted on a live DB-backed assistant service.
+    # Existing anomaly-cleanup and bulk fix_fields contracts stay intact.
+    from app.services import assistant_independent_reader as independent
+    from app.services.scrape_assistant_autorun import execution_requested as independent_execution
+    _independent_explicit = bool(re.search(
+        r"\b(?:independent(?:ly)?|re-?read|central\s+page|sanity|with\s+evidence)\b",
+        prompt or "", re.I,
+    ))
+    _has_db_service = hasattr(service, "AsyncSessionLocal") and bool(ctx.get("university_id"))
+    if (_has_db_service and requested_fields and requested_fields <= independent.FIELDS
+            and independent_execution(prompt)):
+        independent_rows = rows if _independent_explicit else [
+            r for r in rows if (independent.flagged_fields(r) & requested_fields)
+        ]
+        if not independent_rows and short is None and placeholder_rows is None and _independent_explicit:
+            from app.services.assistant_field_anomalies import bug_report_requested, find
+            malformed = {i["id"] for i in find(ctx["samples"], requested_fields)}
+            if named is None and bug_report_requested(prompt):
+                independent_rows = [r for r in ctx["samples"] if r["id"] in malformed]
+        if independent_rows:
+            from app.services.assistant_independent_repair import prepare
+            if await prepare(service, thread_id, turn_id, run_id, ctx, independent_rows,
+                             requested_fields, missing_only=bool(
+                                 (short and short["missing_only"]) or missing_value_request(prompt))):
+                return True
     anomaly_note = ""
     code_ref = None
     if (short is None and placeholder_rows is None and not rows and requested_fields

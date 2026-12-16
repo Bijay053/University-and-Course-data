@@ -3722,12 +3722,24 @@ async def re_extract_staged(
         for field_key, val in payload.items():
             if field_key in _SKIP:
                 continue
+            if targeted_fields is not None and field_key not in targeted_fields and field_key != "extraction_method":
+                continue
             if not hasattr(ScrapedCourse, field_key):
                 continue
             cleaned = _clean(val)
             if getattr(row, field_key) != cleaned:
                 setattr(row, field_key, cleaned)
                 changed_fields.append(field_key)
+        # Never leave a stale fee_year attached to a newly updated international_fee
+        if "international_fee" in changed_fields and "fee_year" not in changed_fields:
+            _fee_ev = selected_evidence_by_field.get("international_fee") or {}
+            _fee_snip = str(_fee_ev.get("snippet") or "")
+            _yr_m = re.findall(r"\b(202[5-9])(?:\s*/\s*(?:20)?\d{2})\b", _fee_snip)
+            if _yr_m:
+                _synced_yr = max(int(y) for y in _yr_m)
+                if getattr(row, "fee_year", None) != _synced_yr:
+                    row.fee_year = _synced_yr
+                    changed_fields.append("fee_year")
 
         current_payload = {
             column.name: getattr(row, column.name)

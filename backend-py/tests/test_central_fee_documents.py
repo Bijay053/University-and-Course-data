@@ -205,3 +205,52 @@ def test_inspect_source_preserves_aspnet_page_wrapper_form():
     assert ielts.get("ielts_reading") == 5.5
     assert ielts.get("ielts_writing") == 5.5
     assert ielts.get("ielts_speaking") == 5.5
+
+
+def test_named_row_scoping_relative_paths_and_fee_extractor_rejects_per_module_and_home():
+    from app.services.assistant_eligibility import scope
+    from app.services.assistant_field_edits import evidence_edit_fields
+    from app.services.scraper.full_page_evidence import extract_latest_international_fee
+
+    samples = [
+        {"id": 65423, "name": "Film MRes", "url": "https://www.worcester.ac.uk/courses/film-mres", "status": "pending"},
+        {"id": 65434, "name": "Sociology MRes", "url": "https://www.worcester.ac.uk/courses/sociology-mres", "status": "pending"},
+        {"id": 65424, "name": "History MRes", "url": "https://www.worcester.ac.uk/courses/history-mres", "status": "pending"},
+        {"id": 65429, "name": "Media and Culture MRes", "url": "https://www.worcester.ac.uk/courses/media-and-culture-mres", "status": "pending"},
+        {"id": 65437, "name": "International Business and Management Studies MRes", "url": "https://www.worcester.ac.uk/courses/international-business-and-management-studies-msc-by-research-202527", "status": "pending"},
+        {"id": 61511, "name": "Human Resource Management MSc", "url": "https://www.worcester.ac.uk/courses/msc-human-resource-management", "status": "pending"},
+        {"id": 61375, "name": "Cyber Security MSc", "url": "https://www.worcester.ac.uk/courses/cyber-security-msc", "status": "pending"},
+        {"id": 61394, "name": "Filmmaking BA (Hons)", "url": "https://www.worcester.ac.uk/courses/filmmaking-ba-hons", "status": "pending"},
+    ]
+    prompt = (
+        'Field repair: international fee is wrong on 6 named pending Worcester rows. Act only on these rows. '
+        'Each official course page says: "The standard fee for full-time international students enrolling on '
+        'MA/MSc/MBA and MRes degrees in the academic year 2027/28 is £18,900". '
+        '1) Film MRes (courses/film-mres): 1575 -> 18900. '
+        '2) Sociology MRes (courses/sociology-mres): 1575 -> 18900. '
+        '3) History MRes (courses/history-mres): 1575 -> 18900. '
+        '4) Media and Culture MRes (courses/media-and-culture-mres): 1575 -> 18900. '
+        '5) International Business and Management Studies MRes: 18400 -> 18900. '
+        '6) Human Resource Management MSc (#61511) (overwritten during intake repair): 9730 -> 18900.'
+    )
+    matched = scope(prompt, samples)
+    assert {r["id"] for r in matched} == {65423, 65434, 65424, 65429, 65437, 61511}
+    assert evidence_edit_fields(prompt) == {"international_fee"}
+
+    # Fee extractor must reject £1,575 per 15-credit module (part-time) and £9,730 UK/home,
+    # and pick £18,900 (2027/28) over £18,400 (2026/27) and yearless International £18,400.
+    page_text = (
+        "UK and EU £9,730. International £18,400.\n"
+        "The standard tuition fees for part-time international students enrolling on MA/MSc/MBA/MRes/PG Cert/PG Dip "
+        "degrees in the academic year 2027/28 are £1,575 per 15-credit module, £3,150 per 30-credit module.\n"
+        "In 2026/27 the standard fee for full-time international students enrolling on MA/MSc/MBA and MRes degrees is £18,400 per year.\n"
+        "The standard fee for full-time international students enrolling on MA/MSc/MBA and MRes degrees in the academic year 2027/28 is £18,900."
+    )
+    fee = extract_latest_international_fee(
+        page_text, "https://www.worcester.ac.uk/courses/film-mres",
+        course_name="Film MRes", degree_level="Postgraduate",
+    )
+    assert fee is not None
+    assert fee["international_fee"] == 18900.0
+    assert fee["fee_year"] == 2027
+    assert fee["currency"] == "GBP"

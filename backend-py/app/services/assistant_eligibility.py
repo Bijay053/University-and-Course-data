@@ -46,12 +46,46 @@ def scope(prompt, samples):
     positive, protected_text = split_preservation(prompt)
 
     def references(text):
+        from urllib.parse import urlsplit as _urlsplit
         ids = {int(v) for v in re.findall(r"\b(?:row|record)\s*#?\s*(\d+)\b", text, re.I)}
+        ids |= {int(v) for v in re.findall(r"(?<!\w)#(\d{4,})\b", text)}
         urls = {urldefrag(u.rstrip(".,;"))[0].rstrip("/")
                 for u in re.findall(r"https://[^\s)]+", text)}
-        return [r for r in samples if r["id"] in ids
-                or urldefrag(r.get("url") or "")[0].rstrip("/") in urls
-                or (normal(r["name"]) and normal(r["name"]) in normal(text))]
+        rel_paths = {
+            "/" + m.strip("/").rstrip(".,;").lower()
+            for m in re.findall(r"(?:(?<=[\s(\"'`])|^)/?(courses?/[a-z0-9][a-z0-9_/-]{1,})", text, re.I)
+        }
+        norm_text = normal(text)
+        matched = []
+        for r in samples:
+            r_url = urldefrag(r.get("url") or "")[0].rstrip("/")
+            r_path = (_urlsplit(r_url).path or "").rstrip("/").lower() if r_url else ""
+            if (r["id"] in ids
+                    or (r_url and r_url in urls)
+                    or (r_path and r_path in rel_paths)
+                    or (normal(r["name"]) and normal(r["name"]) in norm_text)):
+                matched.append(r)
+        return matched
+
+    explicit_refs = references(positive)
+    protected = {r["id"] for r in references(protected_text)}
+    explicit_all_scope = bool(re.search(
+        r"\b(?:all|every)\s+(?:(?:the|existing|remaining|pending|current)\s+)*"
+        r"(?:courses?|records?|rows?|programmes?|programs?|degrees?)\b"
+        r"|\b(?:entire|whole)\s+(?:university|review|catalogue|catalog)\b",
+        positive, re.I,
+    ))
+    narrow_only = bool(re.search(
+        r"\b(?:only\s+on\s+(?:these|those)|act\s+only\s+on|named\s+(?:pending\s+)?(?:rows?|courses?)|\d+\s+named)\b",
+        positive, re.I,
+    ))
+    # When the user names specific courses, URLs, relative paths, or row IDs
+    # (or explicitly restricts scope to named rows), NEVER expand to all rows
+    # because of phrasing like "these rows" or "Each official course page".
+    if explicit_refs and (narrow_only or not explicit_all_scope):
+        return [r for r in explicit_refs if r["id"] not in protected]
+    if narrow_only and not explicit_refs:
+        return []
 
     wide = re.search(
         r"\b(?:all|every|each|other|others|rest|these|those)\s+(?:\d+\s+)?"
@@ -64,8 +98,7 @@ def scope(prompt, samples):
         r"(?:IELTS|bands?|scores?|components?|fields?|skills?)\b)",
         positive, re.I,
     )
-    protected = {r["id"] for r in references(protected_text)}
-    return [r for r in (samples if wide else references(positive))
+    return [r for r in (samples if wide else explicit_refs)
             if r["id"] not in protected]
 
 
