@@ -1,6 +1,8 @@
 """Unit tests for generic entity-decoded full-page fee and IELTS evidence extraction."""
 from app.services.scraper.full_page_evidence import (
     extract_full_page_text,
+    extract_full_time_duration,
+    extract_international_study_mode,
     extract_latest_international_fee,
     extract_verified_ielts,
 )
@@ -90,3 +92,50 @@ def test_extracts_no_less_than_in_any_component_and_minimum_score_in_every_compo
     )
     r2 = extract_verified_ielts(t2, "https://example.edu/phd", course_name="Biology PhD", degree_level="Doctorate")
     assert r2 is not None and r2["ielts_overall"] == 6.5 and r2["ielts_writing"] == 6.0 and r2["overall_only"] is False
+
+
+def test_education_ma_acceptance_json_escaped_accordion_fee_duration_and_visa_mode():
+    """Required acceptance test: courses/education-ma JSON-escaped IELTS accordion,
+    2026/27 £18,400 fee, Full-time: 18 months duration, and student-visa On Campus mode."""
+    html = r'''
+    <html><body>
+      <main>
+        <h1>Education MA</h1>
+        <div class="key-facts">International &pound;18,400</div>
+        <div class="tab-fees">
+          <p>In 2026/27 standard fee for full-time international students enrolling on MA/MSc/MBA and MRes degrees is &pound;18,400 per year.</p>
+        </div>
+        <div class="duration">
+          <h3>Duration</h3>
+          <p>Full-time: 18 months</p>
+          <p>Part-time: 3 years</p>
+        </div>
+        <p>Please note that, if you are an international student on a student visa you will not be permitted to study any modules online as part of this course. All modules must be attended in person to meet the Student Route visa requirements.</p>
+      </main>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"accordion":"\u003Cp\u003EIf English is not your first language you will need to show that you have language skills at IELTS level 6.5 or equivalent.\u003C\u002Fp\u003E"}
+      </script>
+    </body></html>
+    '''
+    text = extract_full_page_text(html)
+    url = "https://www.worcester.ac.uk/courses/education-ma"
+    ielts = extract_verified_ielts(text, url, course_name="Education MA", degree_level="Master's")
+    assert ielts is not None
+    assert ielts["ielts_overall"] == 6.5
+    assert ielts["source"] == "course"
+    assert "IELTS level 6.5" in ielts["snippet"]
+
+    fee = extract_latest_international_fee(text, url, course_name="Education MA", degree_level="Master's")
+    assert fee is not None
+    assert fee["international_fee"] == 18400.0
+    assert fee["fee_year"] == 2026
+    assert fee["source"] == "course"
+
+    dur = extract_full_time_duration(text, url)
+    assert dur is not None
+    assert dur["duration"] == 18.0
+    assert dur["duration_term"] == "Month"
+
+    mode = extract_international_study_mode(text, url)
+    assert mode is not None
+    assert mode["study_mode"] == "On Campus"

@@ -140,18 +140,113 @@ def _valid_ielts(val: float) -> bool:
     return 4.0 <= val <= 9.0 and abs(val * 2 - round(val * 2)) < 1e-6
 
 
+_JSON_HTML_ESCAPE_RE = re.compile(r"\\u003[cCeE]|\\u002[fF6]|\\u00[aA]3")
+_EMBEDDED_CUE_RE = re.compile(
+    r"IELTS|international|tuition|£|\u00a3|full[- ]?time|student\s+visa|in\s+person|duration",
+    re.I,
+)
+
+
+def _extract_embedded_json_html_lines(soup: BeautifulSoup) -> list[str]:
+    """Recover course accordion/tab HTML embedded inside JSON hydration <script> tags
+    (e.g. ``\\u003Cp\\u003EIf English is not your first language...\\u003C\\u002Fp\\u003E``)."""
+    recovered: list[str] = []
+    seen: set[str] = set()
+    for sc in soup.find_all("script"):
+        raw = sc.string or sc.get_text() or ""
+        if not raw or not _JSON_HTML_ESCAPE_RE.search(raw) or not _EMBEDDED_CUE_RE.search(raw):
+            continue
+        # Decode common JSON unicode HTML escapes + escaped newlines/quotes
+        unesc = (
+            raw.replace("\\u003c", "<").replace("\\u003C", "<")
+            .replace("\\u003e", ">").replace("\\u003E", ">")
+            .replace("\\u002f", "/").replace("\\u002F", "/")
+            .replace("\\u0026", "&").replace("\\u00a3", "£").replace("\\u00A3", "£")
+            .replace("\\n", "\n").replace('\\"', '"')
+        )
+        # Extract text from decoded HTML paragraphs/list items/table cells
+        for m in re.finditer(r"<(?:p|li|td|th|dd|dt|h[1-6]|div|span)[^>]*>(.*?)</(?:p|li|td|th|dd|dt|h[1-6]|div|span)>", unesc, re.I | re.S):
+            frag = html_lib.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+            frag = re.sub(r"[ \t\r\f\v]+", " ", frag.replace("\xa0", " ")).strip()
+            if 12 <= len(frag) <= 1200 and _EMBEDDED_CUE_RE.search(frag) and frag not in seen:
+                seen.add(frag)
+                recovered.append(frag)
+    return recovered
+
+
 def extract_full_page_text(raw_html: str) -> str:
-    """Decode HTML entities and collect all course-body text including accordions/tabs."""
+    """Decode HTML entities and collect all course-body text including accordions/tabs
+    and JSON-escaped HTML hydration payloads inside <script> tags."""
     if not raw_html:
         return ""
     decoded = html_lib.unescape(raw_html)
     soup = BeautifulSoup(decoded, "html.parser")
+    embedded_lines = _extract_embedded_json_html_lines(soup)
     for node in soup.select("script, style, noscript, nav, footer, blockquote, [class*=related]"):
         node.decompose()
     raw_text = soup.get_text("\n", strip=True)
     # Normalise non-breaking spaces and internal runs of spaces while keeping newlines
     lines = [re.sub(r"[ \t\r\f\v]+", " ", ln.replace("\xa0", " ")).strip() for ln in raw_text.splitlines()]
-    return "\n".join(ln for ln in lines if ln)
+    base_lines = [ln for ln in lines if ln]
+    existing = set(base_lines)
+    for ln in embedded_lines:
+        if ln not in existing:
+            base_lines.append(ln)
+            existing.add(ln)
+    return "\n".join(base_lines)
+
+
+def extract_full_time_duration(page_text: str, url: str) -> dict[str, Any] | None:
+    """Extract explicit full-time duration (e.g. ``Full-time: 18 months`` or
+    ``1 year full-time``) without confusing it with part-time alternatives."""
+    if not page_text or not url:
+        return None
+    patterns = (
+        re.compile(r"\bfull[- ]?time\s*[:\-]\s*(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\b", re.I),
+        re.compile(r"\b(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\s+full[- ]?time\b", re.I),
+    )
+    for line in page_text.splitlines():
+        if re.search(r"\bpart[- ]?time\s*[:\-]\s*\d", line, re.I) and not re.search(r"\bfull[- ]?time\b", line, re.I):
+            continue
+        for pat in patterns:
+            m = pat.search(line)
+            if not m:
+                continue
+            val = float(m.group(1))
+            unit = m.group(2).rstrip("s").title()
+            months = val * (12.0 if unit == "Year" else 1.0 if unit == "Month" else 12.0 / 52.0)
+            if 3.0 <= months <= 96.0:
+                return {
+                    "duration": val,
+                    "duration_term": unit,
+                    "source_url": url,
+                    "snippet": line.strip()[:500],
+                    "source": "course",
+                    "method": "full_page_evidence:course_duration",
+                }
+    return None
+
+
+def extract_international_study_mode(page_text: str, url: str) -> dict[str, Any] | None:
+    """Detect explicit student-visa in-person attendance requirements (``On Campus``)."""
+    if not page_text or not url:
+        return None
+    in_person_re = re.compile(
+        r"(?:student\s+visa[^.\n]{0,160}(?:not\s+(?:be\s+)?permitted\s+to\s+study\s+any\s+modules?\s+online|"
+        r"must\s+(?:be\s+attended|attend)[^.\n]{0,60}in\s+person))"
+        r"|(?:all\s+modules?\s+must\s+be\s+attended\s+in\s+person)",
+        re.I,
+    )
+    for sent in _split_sentences(page_text):
+        if in_person_re.search(sent):
+            return {
+                "study_mode": "On Campus",
+                "source_url": url,
+                "snippet": sent[:500],
+                "source": "course",
+                "method": "full_page_evidence:course_study_mode",
+            }
+    return None
 
 
 def _split_sentences(page_text: str) -> list[str]:
