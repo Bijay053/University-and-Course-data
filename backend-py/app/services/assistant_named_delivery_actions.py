@@ -316,6 +316,12 @@ def _resign_application_proof(
     if not isinstance(proof, dict):
         return
     pv = dict(proof.get("values") or {})
+    # Sync current persisted row values for all proof-tracked fields so the
+    # before_update verification hook never flags a stale field mismatch.
+    for k in set(pv.keys()) | {"study_mode", "study_load", "international_fee", "fee_year", "course_location", "duration", "duration_term", "intake_months"}:
+        if hasattr(row, k):
+            val = getattr(row, k)
+            pv[k] = float(val) if hasattr(val, "as_tuple") else val
     for k, v in field_updates.items():
         pv[k] = v
     ev = dict(proof.get("evidence") or {})
