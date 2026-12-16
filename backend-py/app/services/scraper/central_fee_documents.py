@@ -28,6 +28,8 @@ _STOPWORDS = frozenset({
 _AWARD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("mbchb", re.compile(r"\b(?:mbchb|medicine\s*\(graduate\s+entry\)|bachelor\s+of\s+medicine)\b", re.I)),
     ("pre_masters", re.compile(r"\bpre[- ]?masters?\b", re.I)),
+    ("eyitt", re.compile(r"\b(?:eyitt|early\s+years\s+initial\s+teacher\s+training|pgce\s+early\s+years)\b", re.I)),
+    ("prereg_health", re.compile(r"\bpre[- ]?registration\b.*\b(?:nursing|midwifery|physiotherapy|occupational\s+therapy|healthcare)\b|\b(?:nursing|midwifery|physiotherapy|occupational\s+therapy)\b.*\bpre[- ]?registration\b", re.I)),
     ("mphil_phd", re.compile(r"\b(?:mphil|phd|dphil|doctor\s+of\s+philosophy)\b", re.I)),
     ("pgce", re.compile(r"\b(?:pgce|initial\s+teacher\s+training)\b", re.I)),
     ("pgdip_pgcert", re.compile(r"\b(?:pgdip|pgcert|postgraduate\s+(?:diploma|certificate))\b", re.I)),
@@ -219,14 +221,18 @@ def match_course_in_fee_rows(
     if best_specific is not None:
         return _to_result(best_specific[1])
 
-    # 3. Award-family match (most specific award first: mbchb -> pre_masters -> mphil_phd -> pgce -> masters -> foundation -> honours)
+    # 3. Award-family match (most specific award first)
     for fam_key, _ in _AWARD_PATTERNS:
         if fam_key not in c_awards:
             continue
+        # EYITT explicitly TBC in central sheet must never borrow generic PGCE fee
+        if fam_key == "eyitt":
+            ey_rows = [r for r in fee_rows if "eyitt" in _award_families(f"{r.get('award', '')} {r.get('description', '')}")]
+            if not ey_rows:
+                return None
         fam_matches = [
             row for row in fee_rows
             if fam_key in _award_families(f"{row.get('award', '')} {row.get('description', '')}")
-            # Avoid matching a specific course row (e.g. MSc Physician Associate) onto an unrelated MSc
             and not (
                 fam_key == "masters"
                 and len(_norm_tokens(row.get("description", "")) - {"ma", "msc", "mba", "mres", "llm", "standard", "taught", "masters", "master"}) >= 2
@@ -253,8 +259,16 @@ def _to_result(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def pick_newest_fee_document_urls(urls: list[str]) -> list[str]:
+    """Sort discovered fee document URLs so the newest academic year comes first
+    (e.g. ``27-28-International.xlsx`` before ``26-27-International.xlsx``)."""
+    unique = list(dict.fromkeys(u for u in urls if u))
+    return sorted(unique, key=lambda u: (_detect_year("", u) or 0), reverse=True)
+
+
 def discover_fee_document_links(raw_html: str, page_url: str) -> list[str]:
-    """Find official same-domain .xlsx / .csv international fee document links on a page."""
+    """Find official same-domain .xlsx / .csv international fee document links on a page,
+    ordered newest academic year first."""
     if not raw_html or not page_url:
         return []
     base_host = (urlsplit(page_url).hostname or "").lower().removeprefix("www.")
@@ -274,4 +288,4 @@ def discover_fee_document_links(raw_html: str, page_url: str) -> list[str]:
         if any(k in label for k in ("international", "overseas", "tuition", "fee")) and "home" not in path_l:
             if abs_url not in found:
                 found.append(abs_url)
-    return found
+    return pick_newest_fee_document_urls(found)

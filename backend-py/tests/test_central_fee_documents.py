@@ -6,6 +6,7 @@ from app.services.accuracy_gate import _sane_duration_months
 from app.services.scraper.central_fee_documents import (
     match_course_in_fee_rows,
     parse_fee_spreadsheet_bytes,
+    pick_newest_fee_document_urls,
 )
 from app.services.scraper.full_page_evidence import (
     extract_full_time_duration,
@@ -73,3 +74,11 @@ def test_topup_url_recognised_by_accuracy_gate():
         "https://www.worcester.ac.uk/courses/integrated-working-with-children-families-ba-hons-top-up-degree",
     )
     assert ok is True
+
+
+def test_newest_fee_document_url_wins():
+    urls = [
+        "https://www.worcester.ac.uk/documents/26-27-International.xlsx",
+        "https://www.worcester.ac.uk/documents/27-28-International.xlsx",
+    ]
+    assert pick_newest_fee_document_urls(urls)[0].endswith("27-28-International.xlsx")

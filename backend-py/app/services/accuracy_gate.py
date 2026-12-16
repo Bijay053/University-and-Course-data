@@ -316,6 +316,7 @@ async def run_university_accuracy_gate(
             discover_fee_document_links,
             match_course_in_fee_rows,
             parse_fee_spreadsheet_bytes,
+            pick_newest_fee_document_urls,
         )
         urls = list(dict.fromkeys(
             r.course_website for r in (*pending_rows, *approved_rows) if r.course_website
@@ -360,7 +361,7 @@ async def run_university_accuracy_gate(
                             for du in discover_fee_document_links(ch, cu):
                                 if du not in doc_urls:
                                     doc_urls.append(du)
-            for du in doc_urls[:3]:
+            for du in pick_newest_fee_document_urls(doc_urls)[:1]:
                 try:
                     dr = await cli.get(du, timeout=25)
                     if dr.status_code != 200 and tok:
