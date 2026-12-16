@@ -6683,14 +6683,14 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         _skip_degree_qualifier_warning = bool(
             getattr(_staging_cfg, "skip_degree_qualifier_check", False)
         )
+        _req_pl = job.request_payload if isinstance(job.request_payload, dict) else {}
         _is_targeted_recovery_run = bool(
-            selected_urls
-            or retry_source_job_id
-            or (isinstance(job.request_payload, dict) and (
-                job.request_payload.get("selectedUrls")
-                or job.request_payload.get("retrySourceJobId")
-                or job.request_payload.get("sourceCourseUrls")
-            ))
+            _req_pl.get("selectedUrls")
+            or _req_pl.get("selected_urls")
+            or _req_pl.get("retrySourceJobId")
+            or _req_pl.get("retry_source_job_id")
+            or _req_pl.get("sourceCourseUrls")
+            or _req_pl.get("source_course_urls")
         )
         if links and not _is_targeted_recovery_run:
             from app.services.scraper.guards import _name_has_degree_qualifier  # noqa: PLC0415
