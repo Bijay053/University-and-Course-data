@@ -901,10 +901,10 @@ def is_confirmed_host_online_only_page(
     except Exception:
         return False
 
-    # Generic primary online / distance-learning programme exclusion:
-    # Courses explicitly described as an online programme or delivered primarily
-    # through distance learning are ineligible for international on-campus study
-    # even when a short residential / single face-to-face block is mentioned.
+    # Generic primary online / distance-learning / international-student-ineligible exclusion:
+    # Courses explicitly described as an online programme, delivered primarily through
+    # distance learning, delivered entirely online, or stating international students are
+    # not eligible to apply are excluded even when a short residential block is mentioned.
     if re.search(
         r"\b(?:"
         r"(?:is\s+)?delivered\s+(?:primarily|mainly|predominantly|entirely|wholly|fully|100%)\s+"
@@ -912,6 +912,10 @@ def is_confirmed_host_online_only_page(
         r"|primarily\s+(?:through|via|by)\s+distance\s+learning"
         r"|flexible\s+online\s+(?:program(?:me)?|course|degree|masters?)"
         r"|online\s+distance\s+learning\s+(?:program(?:me)?|course|degree)"
+        r"|international\s+students?\s+(?:are\s+)?(?:not|no\s+longer)\s+eligible"
+        r"|(?:applying\s+as\s+an?\s+)?international\s+student\b[^.\n]{0,90}\bnot\s+eligible\s+to\s+apply"
+        r"|not\s+(?:open|available|eligible)\s+(?:to|for)\s+(?:international|overseas)\s+students?"
+        r"|(?:international|overseas)\s+applicants?\s+(?:are\s+)?not\s+eligible"
         r")\b",
         page_text,
     ):

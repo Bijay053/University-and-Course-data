@@ -70,3 +70,35 @@ def test_guards_exclude_flexible_online_and_primarily_distance_learning():
         "<p>The programme is delivered primarily through distance learning.</p></main></body></html>",
         "https://www.worcester.ac.uk/courses/sport-performance-analysis-msc",
     ) is True
+    assert is_confirmed_host_online_only_page(
+        "<html><body><main><h1>Understanding Domestic Abuse and Sexual Violence MA/PGCert/PGDip</h1>"
+        "<p>If you are applying as an International Student, then unfortunately you are not eligible to apply "
+        "for the blended learning delivery of the MA; the PGCert is delivered entirely online.</p></main></body></html>",
+        "https://www.worcester.ac.uk/courses/understanding-domestic-and-sexual-violence-mapg-certpg-dip",
+    ) is True
+
+
+def test_study_mode_on_campus_expectation_and_numbered_assistant_plan():
+    m_phd, _, _ = classify_study_mode(
+        "<main><h1>Nursing and Midwifery MPhil and PhD</h1>"
+        "<p>We expect full time students to be on campus as much as possible and to attend induction, "
+        "teaching, events and supervision in person. Blended workshops may be offered for part-time.</p></main>"
+    )
+    assert m_phd == "On Campus"
+
+    samples4 = [
+        {"id": 65389, "name": "Nursing and Midwifery MPhil and PhD", "url": "https://www.worcester.ac.uk/courses/nursing-and-midwifery-mphilphd"},
+        {"id": 61429, "name": "Occupational Psychology MSc", "url": "https://www.worcester.ac.uk/courses/occupational-psychology-msc"},
+        {"id": 65434, "name": "Sociology MRes", "url": "https://www.worcester.ac.uk/courses/sociology-mres"},
+        {"id": 66095, "name": "Understanding Domestic Abuse and Sexual Violence MA/PGCert/PGDip", "url": "https://www.worcester.ac.uk/courses/understanding-domestic-and-sexual-violence-mapg-certpg-dip"},
+    ]
+    prompt = (
+        "(1) Nursing and Midwifery MPhil and PhD #65389 must be On Campus. "
+        "(2) Occupational Psychology MSc #61429 and Sociology MRes #65434 return them to pending. "
+        "(3) Understanding Domestic Abuse and Sexual Violence MA #66095 must be EXCLUDED."
+    )
+    plan = parse_named_delivery_plan(prompt, samples4)
+    assert plan is not None
+    assert [r["id"] for r in plan["exclude_rows"]] == [66095]
+    assert [r["id"] for r in plan["return_pending_rows"]] == [61429, 65434]
+    assert plan["study_mode_ops"] == [("On Campus", [samples4[0]])]

@@ -40,9 +40,22 @@ _PRIMARY_ONLINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INTL_NOT_ELIGIBLE_RE = re.compile(
+    r"\b(?:"
+    r"international\s+students?\s+(?:are\s+)?(?:not|no\s+longer)\s+eligible"
+    r"|(?:applying\s+as\s+an?\s+)?international\s+student\b[^.\n]{0,90}\bnot\s+eligible\s+to\s+apply"
+    r"|not\s+(?:open|available|eligible)\s+(?:to|for)\s+(?:international|overseas)\s+students?"
+    r"|(?:international|overseas)\s+applicants?\s+(?:are\s+)?not\s+eligible"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _ON_CAMPUS_EVIDENCE_RE = re.compile(
     r"\b(?:"
-    r"supervise\s+you\s+on\s+campus"
+    r"expect\s+full[\s\-]?time\s+students?\s+to\s+be\s+on[\s\-]?campus"
+    r"|attend\s+(?:induction|teaching|lectures|seminars|events|supervision)[^.\n]{0,60}\bin[\s\-]?person"
+    r"|supervision\s+in[\s\-]?person"
+    r"|supervise\s+you\s+on\s+campus"
     r"|on[\s\-]?campus\s+(?:and\s+online\s+)?(?:lectures?|seminars?|workshops?|labs?|teaching|study|classes|delivery)"
     r"|start\s+date\s+and\s+location\s*[:\-]?\s*[^\n.]{3,60}"
     r"|taught\s+(?:on[\s\-]?campus|at\s+our\s+[^\n.]{3,40}\s+campus)"
@@ -180,22 +193,25 @@ def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dic
     ):
         return None
     if not re.search(
-        r"\b(?:exclude|set\s+study_?mode|study_?mode\s+(?:to\s+)?(?:on\s+campus|blended|online)|"
+        r"\b(?:exclude|excluded|set\s+study_?mode|study_?mode\s+(?:to\s+)?(?:on\s+campus|blended|online)|"
+        r"must\s+be\s+(?:on\s+campus|blended|online|excluded)|"
+        r"return\s+.{0,40}\bto\s+pending|unhold|"
         r"set\s+study_?load|study_?load\s+(?:to\s+)?full[\s\-]?time|"
         r"study_?load\s+(?:is\s+)?null|fill\s+(?:missing\s+)?study_?load)\b",
         prompt, re.I,
     ):
         return None
 
-    # Split into directive clauses on ';' or sentence boundaries before action verbs.
+    # Split into directive clauses on ';' or numbered items '(1)' / '(2)' / '(3)' or sentence boundaries before action verbs.
     clauses = re.split(
-        r"\s*;\s*|\.\s+(?=(?:also\b|then\b|set\b|exclude\b|mark\b|change\b|update\b|\d+\s+pending\b))",
+        r"\s*;\s*|\s*(?=\(\d+\)\s)|\.\s+(?=(?:also\b|then\b|set\b|exclude\b|mark\b|change\b|update\b|return\b|unhold\b|\d+\s+pending\b))",
         prompt,
         flags=re.I,
     )
 
     exclude_rows: list[dict[str, Any]] = []
     study_mode_ops: list[tuple[str, list[dict[str, Any]]]] = []
+    return_pending_rows: list[dict[str, Any]] = []
     fill_study_load_null = False
     study_load_named: list[dict[str, Any]] = []
 
@@ -203,14 +219,14 @@ def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dic
         cl_s = cl.strip()
         if not cl_s:
             continue
-        # Clause (a): Exclude named rows
-        if re.search(r"\b(?:exclude|mark\s+.{0,40}\bexcluded)\b", cl_s, re.I) and not re.search(
-            r"\b(?:extractor\s+must\s+exclude|must\s+exclude\s+courses)\b", cl_s, re.I
+        # Clause (a): Exclude named rows ("EXCLUDE <rows>" or "<rows> ... must be EXCLUDED")
+        if re.search(r"\b(?:exclude|must\s+be\s+excluded|mark\s+.{0,40}\bexcluded)\b", cl_s, re.I) and not re.search(
+            r"\b(?:extractor\s+must\s+exclude|must\s+exclude\s+courses|needs\s+an\s+[\"']?exclude)\b", cl_s, re.I
         ):
-            # Take the sub-part starting at EXCLUDE if preceded by intro text
             m_ex = re.search(r"\bexclude\b(.*)$", cl_s, re.I | re.S)
-            sub = m_ex.group(1) if m_ex else cl_s
-            rows = _match_rows_in_clause(sub, samples)
+            rows = _match_rows_in_clause(m_ex.group(1) if m_ex else cl_s, samples)
+            if not rows:
+                rows = _match_rows_in_clause(cl_s, samples)
             for r in rows:
                 if all(x["id"] != r["id"] for x in exclude_rows):
                     exclude_rows.append(r)
@@ -221,12 +237,26 @@ def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dic
             r"(On\s+Campus|Blended|Online)\b(.*)$",
             cl_s, re.I | re.S,
         )
+        m_sm_tail = re.search(r"\bmust\s+be\s+(On\s+Campus|Blended|Online)\b", cl_s, re.I) if not m_sm else None
         if m_sm:
             raw_mode = re.sub(r"\s+", " ", m_sm.group(1)).strip().casefold()
             target_mode = {"on campus": "On Campus", "blended": "Blended", "online": "Online"}[raw_mode]
             rows = _match_rows_in_clause(m_sm.group(2), samples)
             if rows:
                 study_mode_ops.append((target_mode, rows))
+        elif m_sm_tail:
+            raw_mode = re.sub(r"\s+", " ", m_sm_tail.group(1)).strip().casefold()
+            target_mode = {"on campus": "On Campus", "blended": "Blended", "online": "Online"}[raw_mode]
+            rows = _match_rows_in_clause(cl_s, samples)
+            if rows:
+                study_mode_ops.append((target_mode, rows))
+
+        # Clause (b2): Return held named rows to pending ("return them to pending" / "unhold ...")
+        if re.search(r"\b(?:return\s+.{0,40}\bto\s+pending|unhold)\b", cl_s, re.I):
+            rows = _match_rows_in_clause(cl_s, samples)
+            for r in rows:
+                if all(x["id"] != r["id"] for x in return_pending_rows):
+                    return_pending_rows.append(r)
 
         # Clause (c): Set study_load Full Time (either blank-study-load pending rows or named rows)
         if re.search(
@@ -242,11 +272,12 @@ def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dic
             else:
                 fill_study_load_null = True
 
-    if not exclude_rows and not study_mode_ops and not fill_study_load_null and not study_load_named:
+    if not exclude_rows and not study_mode_ops and not return_pending_rows and not fill_study_load_null and not study_load_named:
         return None
     return {
         "exclude_rows": exclude_rows,
         "study_mode_ops": study_mode_ops,
+        "return_pending_rows": return_pending_rows,
         "fill_study_load_null": fill_study_load_null,
         "study_load_named": study_load_named,
     }
@@ -354,6 +385,7 @@ async def execute_named_delivery_plan(
     """Execute the parsed exclude / study_mode / study_load plan with live evidence."""
     excluded_results: list[dict[str, Any]] = []
     study_mode_results: list[dict[str, Any]] = []
+    return_pending_results: list[dict[str, Any]] = []
     study_load_results: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
@@ -428,34 +460,38 @@ async def execute_named_delivery_plan(
 
     now_utc = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
-        # (a) Exclude named rows with online/distance evidence
+        # (a) Exclude named rows with online/distance or international-ineligible evidence
         for item in plan.get("exclude_rows") or []:
             row = await db.get(ScrapedCourse, int(item["id"]))
             if not row or row.university_id != university_id or row.status in {"approved", "published"}:
                 continue
             txt = urls_needed.get(row.course_website or "", "")
-            m = _PRIMARY_ONLINE_RE.search(txt) if txt else None
+            m_intl = _INTL_NOT_ELIGIBLE_RE.search(txt) if txt else None
+            m_onl = _PRIMARY_ONLINE_RE.search(txt) if txt else None
+            m = m_intl or m_onl
             if not m:
-                skipped.append({"id": row.id, "name": row.course_name, "action": "exclude", "reason": "No online/distance delivery evidence found on official course page"})
+                skipped.append({"id": row.id, "name": row.course_name, "action": "exclude", "reason": "No online/distance or international-ineligibility evidence found on official course page"})
                 continue
-            snip = _snippet_around(txt, m)
+            snip = _snippet_around(txt, m, before=100, after=180)
+            reason_code = "not_eligible_international" if m_intl else "online_only"
             old_status, old_mode = row.status, row.study_mode
             row.status = "excluded"
-            row.rejection_reason = "online_only"
-            row.study_mode = "Online"
+            row.rejection_reason = reason_code
+            if m_onl and not m_intl:
+                row.study_mode = "Online"
             row.reviewed_at = now_utc
             _resign_application_proof(
                 row,
-                field_updates={"study_mode": "Online"},
-                evidence_updates={"study_mode": [{"value": "Online", "snippet": snip, "source_url": row.course_website or "", "source": "course", "promoted": True}]},
+                field_updates={"study_mode": row.study_mode},
+                evidence_updates={"study_mode": [{"value": row.study_mode or "Online", "snippet": snip, "source_url": row.course_website or "", "source": "course", "promoted": True}]},
                 bucket="excluded",
-                reason_codes=["online_only"],
+                reason_codes=[reason_code],
             )
             await _upsert_selected_evidence(
                 db,
                 scraped_course_id=row.id,
                 field_key="study_mode",
-                value="Online",
+                value=row.study_mode or "Online",
                 source_url=row.course_website or "",
                 method="assistant:evidence_exclusion",
                 snippet=snip,
@@ -463,17 +499,49 @@ async def execute_named_delivery_plan(
             db.add(CourseAuditLog(
                 scraped_course_id=row.id,
                 field_key="status",
-                action="assistant_exclude_online",
+                action="assistant_exclude_with_evidence",
                 old_value=f"{old_status}/{old_mode}",
-                new_value="excluded/Online",
+                new_value=f"excluded/{reason_code}",
                 reason=snip[:500],
                 actor=actor_email,
             ))
             excluded_results.append({
                 "id": row.id, "name": row.course_name,
                 "old": f"status={old_status}, study_mode={old_mode}",
-                "new": "status=excluded, study_mode=Online, reason=online_only",
+                "new": f"status=excluded, reason={reason_code}",
                 "source_url": row.course_website, "evidence": snip,
+            })
+
+        # (b2) Return held rows to pending with synced & re-signed proof
+        for item in plan.get("return_pending_rows") or []:
+            row = await db.get(ScrapedCourse, int(item["id"]))
+            if not row or row.university_id != university_id or row.status in {"approved", "published", "excluded"}:
+                continue
+            old_status, old_reason = row.status, row.rejection_reason
+            row.status = "pending"
+            row.rejection_reason = None
+            _em = dict(row.extraction_method or {})
+            _pv = dict((_em.get("application_verification") or {}).get("values") or {})
+            _sync_vals = {
+                k: (float(getattr(row, k)) if hasattr(getattr(row, k), "as_tuple") else getattr(row, k))
+                for k in (set(_pv.keys()) | {"study_mode", "study_load", "international_fee", "fee_year"})
+                if hasattr(row, k)
+            }
+            _resign_application_proof(row, field_updates=_sync_vals, bucket="staged", reason_codes=[])
+            db.add(CourseAuditLog(
+                scraped_course_id=row.id,
+                field_key="status",
+                action="assistant_return_to_pending",
+                old_value=f"{old_status} ({old_reason})",
+                new_value="pending",
+                reason="Returned held row to pending after verifying stored values",
+                actor=actor_email,
+            ))
+            return_pending_results.append({
+                "id": row.id, "name": row.course_name,
+                "old": f"status={old_status}, reason={old_reason}",
+                "new": "status=pending",
+                "source_url": row.course_website,
             })
 
         # (b) Set study_mode on named rows with live evidence
@@ -580,6 +648,7 @@ async def execute_named_delivery_plan(
     return {
         "excluded": excluded_results,
         "study_mode": study_mode_results,
+        "returned_pending": return_pending_results,
         "study_load": study_load_results,
         "skipped": skipped,
     }
@@ -589,21 +658,26 @@ def format_named_delivery_reply(res: dict[str, Any]) -> str:
     lines: list[str] = []
     ex = res.get("excluded") or []
     sm = res.get("study_mode") or []
+    rp = res.get("returned_pending") or []
     sl = res.get("study_load") or []
     sk = res.get("skipped") or []
     lines.append(
         f"Completed evidence-backed updates (approved rows untouched): "
-        f"excluded {len(ex)}, updated study_mode on {len(sm)}, updated study_load on {len(sl)}"
+        f"excluded {len(ex)}, updated study_mode on {len(sm)}, returned {len(rp)} to pending, updated study_load on {len(sl)}"
         + (f", skipped {len(sk)} without matching official evidence." if sk else ".")
     )
     if ex:
-        lines.append("\nExcluded (not eligible — online/distance delivery):")
+        lines.append("\nExcluded (with official evidence):")
         for r in ex:
             lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']} | {r['source_url']} | \"{r['evidence'][:180]}\"")
     if sm:
         lines.append("\nUpdated study_mode:")
         for r in sm:
             lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']} | {r['source_url']} | \"{r['evidence'][:180]}\"")
+    if rp:
+        lines.append("\nReturned to pending:")
+        for r in rp:
+            lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']}")
     if sl:
         lines.append(f"\nUpdated study_load ({len(sl)} rows -> Full Time from official course-page evidence):")
         for r in sl[:10]:

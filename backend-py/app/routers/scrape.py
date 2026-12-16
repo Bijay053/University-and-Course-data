@@ -3851,8 +3851,37 @@ async def re_extract_staged(
             # Commit each course independently. A slow later course cannot keep
             # earlier successful repairs in one long-lived transaction.
             from app.services.scraper.application_persistence import verify_row
+            from app.services.assistant_named_delivery_actions import _resign_application_proof
+            _pre_repair_status = row.status
             provider = await db.get(University, body.university_id)
             await verify_row(db, row, provider.scrape_url, actor="system:reextract")
+            # A targeted field repair must never silently move a pending row to
+            # needs_confirmation (held) without a stated reason for the repaired field.
+            if (
+                body.target_fields
+                and _pre_repair_status == "pending"
+                and row.status == "needs_confirmation"
+            ):
+                _tset = set(body.target_fields)
+                _rr = str(row.rejection_reason or "").strip()
+                _reason_tokens = {tok.strip() for tok in _rr.split(",") if tok.strip()}
+                _unrelated_reason = (
+                    not _reason_tokens
+                    or _reason_tokens <= {"offering_changed_since_verification"}
+                    or ("fee_unconfirmed" in _reason_tokens and "international_fee" not in _tset and len(_reason_tokens) == 1)
+                    or ("english_unconfirmed" in _reason_tokens and not (_tset & {"ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"}) and len(_reason_tokens) == 1)
+                )
+                if _unrelated_reason:
+                    row.status = "pending"
+                    row.rejection_reason = None
+                    _em = dict(row.extraction_method or {})
+                    _pv = dict((_em.get("application_verification") or {}).get("values") or {})
+                    _sync_vals = {
+                        k: (float(getattr(row, k)) if hasattr(getattr(row, k), "as_tuple") else getattr(row, k))
+                        for k in (set(_pv.keys()) | _tset | {"study_mode", "study_load"})
+                        if hasattr(row, k)
+                    }
+                    _resign_application_proof(row, field_updates=_sync_vals, bucket="staged", reason_codes=[])
             await db.commit()
         except Exception as exc:  # noqa: BLE001
             await db.rollback()

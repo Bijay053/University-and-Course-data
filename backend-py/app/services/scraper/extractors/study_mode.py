@@ -43,6 +43,20 @@ _PRIMARY_ONLINE_DISTANCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit full-time on-campus / in-person attendance expectations.
+# Checked BEFORE Blended heuristics so campus degrees that explicitly expect
+# full-time students to attend on campus / in person are never downgraded to
+# Blended because of part-time or VLE mentions elsewhere on the page.
+_ON_CAMPUS_EXPLICIT_EXPECTATION_RE = re.compile(
+    r"\b(?:"
+    r"expect\s+full[\s\-]?time\s+students?\s+to\s+be\s+on[\s\-]?campus"
+    r"|attend\s+(?:induction|teaching|lectures|seminars|events|supervision)[^.\n]{0,60}\bin[\s\-]?person"
+    r"|supervision\s+in[\s\-]?person"
+    r"|supervise\s+you\s+on[\s\-]?campus"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Teaching-method / VLE context where "blended" or "online lectures/sessions"
 # describes classroom pedagogy on an on-campus course rather than Blended delivery.
 _TEACHING_BLENDED_CONTEXT_RE = re.compile(
@@ -672,6 +686,12 @@ def classify_study_mode(
         start = max(0, prim_online.start() - 60)
         end = min(len(plain), prim_online.end() + 80)
         return "Online", plain[start:end].strip(), 0.95
+
+    explicit_campus = _ON_CAMPUS_EXPLICIT_EXPECTATION_RE.search(plain)
+    if explicit_campus:
+        start = max(0, explicit_campus.start() - 40)
+        end = min(len(plain), explicit_campus.end() + 80)
+        return "On Campus", plain[start:end].strip(), 0.9
 
     pct = _PERCENT_ONLINE_RE.search(plain)
     if pct and _ON_CAMPUS_RE.search(plain):
