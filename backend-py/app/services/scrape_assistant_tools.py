@@ -332,8 +332,16 @@ async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) 
         for node in soup.select("script,style,noscript"):
             node.decompose()
         evidence_soup = BeautifulSoup(str(soup), "html.parser")
-        for node in evidence_soup.select("nav,footer,header,aside,form,select,[class*='related'],[role='navigation'],.elementor-location-header,.elementor-location-footer,.mobile-menu-bar-div,.elementor-nav-menu"):
+        for node in evidence_soup.select("nav,footer,header,aside,select,[class*='related'],[role='navigation'],.elementor-location-header,.elementor-location-footer,.mobile-menu-bar-div,.elementor-nav-menu"):
             node.decompose()
+        # Only strip small interactive forms (search/enquiry/newsletter).
+        # Never strip page-wrapper <form> tags (e.g. ASP.NET WebForms <form id="form1">)
+        # that contain <main>, <article>, <h1>, or the course body itself.
+        for form_node in evidence_soup.select("form"):
+            if (form_node.find(["main", "article", "h1"]) is not None
+                    or len(form_node.get_text(" ", strip=True)) >= 1200):
+                continue
+            form_node.decompose()
         # An article can be just an image or a short course hero. Without a
         # substantive main, retain sanitized sibling sections as well.
         evidence_root = evidence_soup.find("main") or evidence_soup

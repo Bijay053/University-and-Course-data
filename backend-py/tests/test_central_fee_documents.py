@@ -169,3 +169,25 @@ def test_named_course_scope_lock_and_course_options_and_ielts_no_less_than_in_co
     from app.services.assistant_independent_reader import regex_values
     assert {"ielts_listening": 5.5} in regex_values("ielts_listening", dom_txt, {})
     assert {"intake_months": ["January", "September"]} in regex_values("intake_months", opt_text, {})
+
+
+def test_inspect_source_preserves_aspnet_page_wrapper_form():
+    import asyncio
+    from app.services.scrape_assistant_tools import inspect_source
+
+    html = (
+        '<!DOCTYPE html><html><head><title>Understanding Domestic Abuse MA</title></head>'
+        '<body><form id="form1" method="post">'
+        '<main><h1>Understanding Domestic Abuse and Sexual Violence MA/PGCert/PGDip</h1>'
+        '<p>This postgraduate course equips practitioners with specialist skills for working with '
+        'survivors of domestic abuse and sexual violence across health and social care settings.</p>'
+        '<p>The IELTS score for international applicants is 6.5 (with no less than 5.5 in component).</p>'
+        '</main></form></body></html>'
+    ).encode("utf-8")
+    res = asyncio.run(inspect_source(
+        "https://www.worcester.ac.uk/courses/understanding-domestic-and-sexual-violence-mapg-certpg-dip",
+        "https://www.worcester.ac.uk",
+        raw_body=html,
+    ))
+    assert res["verified"] is True
+    assert "6.5" in (res.get("_fullText") or "") and "5.5" in (res.get("_fullText") or "")
