@@ -278,7 +278,7 @@ def _resign_application_proof(
     """Keep extraction_method['application_verification'] signed in lockstep with
     updated row values so the before_flush proof guard never flips the row to
     needs_confirmation ('offering_changed_since_verification')."""
-    from app.services.scraper.application_proof import sign_proof
+    from app.services.scraper.application_policy import sign_proof
 
     em = dict(row.extraction_method or {})
     proof = em.get("application_verification")
