@@ -2346,6 +2346,8 @@ async def _verify_current_source(
                 course_name=str(payload.get("course_name") or row.course_name or ""),
                 degree_level=str(payload.get("degree_level") or row.degree_level or ""),
                 central_sources=central_sources,
+                course_html=html,
+                course_url=url,
             )
             if _cen is not None and int(_cen.get("fee_year") or 0) >= 2027:
                 if resolved_out is not None:
@@ -2378,6 +2380,8 @@ async def _lookup_central_spreadsheet_fee(
     course_name: str,
     degree_level: str,
     central_sources=None,
+    course_html: str = "",
+    course_url: str = "",
 ) -> dict | None:
     """Fetch & cache (10 min TTL) the university's newest official central fee spreadsheet
     and return the matching full-time international fee row for this course."""
@@ -2390,9 +2394,9 @@ async def _lookup_central_spreadsheet_fee(
         parse_fee_spreadsheet_bytes,
         match_course_in_fee_rows,
     )
-    from .full_page_evidence import discover_central_pages
+    from .full_page_evidence import discover_central_links_from_html
 
-    parsed = _us(home_or_url or "")
+    parsed = _us(home_or_url or course_url or "")
     host = (parsed.netloc or "").lower()
     if not host:
         return None
@@ -2403,16 +2407,36 @@ async def _lookup_central_spreadsheet_fee(
     else:
         rows = []
         base = f"{parsed.scheme or 'https'}://{host}"
+        fee_page_urls: list[str] = []
+        if isinstance(central_sources, dict):
+            for k in ("fees", "fee", "tuition", "international_fees"):
+                v = central_sources.get(k)
+                if isinstance(v, str) and v.startswith("http"):
+                    fee_page_urls.append(v)
+                elif isinstance(v, list):
+                    for item in v:
+                        u_item = item.get("url") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                        if u_item and str(u_item).startswith("http"):
+                            fee_page_urls.append(str(u_item))
+        if course_html and course_url:
+            for u_item in discover_central_links_from_html(course_html, course_url).get("fees") or []:
+                if u_item not in fee_page_urls:
+                    fee_page_urls.append(u_item)
+        for suffix in ("/study/fees-and-finance", "/study/fees-and-finance/tuition-fees", "/international/fees-and-finance", "/fees", "/tuition-fees"):
+            cand = base + suffix
+            if cand not in fee_page_urls:
+                fee_page_urls.append(cand)
         doc_urls: list[str] = []
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as cli:
-            fee_pages = await discover_central_pages(base, cli)
-            for cu in (fee_pages.get("fees") or [])[:4]:
+            for cu in fee_page_urls[:6]:
                 try:
                     r = await cli.get(cu)
                     if r.status_code == 200 and r.text:
                         for du in discover_fee_document_links(r.text, str(r.url)):
                             if du not in doc_urls:
                                 doc_urls.append(du)
+                        if doc_urls:
+                            break
                 except Exception:
                     continue
             for du in pick_newest_fee_document_urls(doc_urls)[:1]:

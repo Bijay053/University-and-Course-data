@@ -2,11 +2,32 @@
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
-from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, values_of
+from .application_policy import HOLD, EXCLUDED, PROTECTED, apply_policy, sign_proof, values_of
+
+_BOT_WALL_RE = re.compile(
+    r"(?:\b(?:403|429|503)\b|forbidden|too\s+many\s+requests|rate\s*limit|"
+    r"cloudflare|bot\s*(?:wall|protection|challenge)|challenge\s*(?:page|shell)|"
+    r"access\s+denied|just\s+a\s+moment|attention\s+required)",
+    re.I,
+)
+
+
+def _is_bot_wall_or_rate_limit_error(exc: BaseException) -> bool:
+    """Return True when a live re-check was blocked by 403/429/503, a bot wall, or a transient timeout."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None) if resp is not None else None
+    if status in (403, 429, 503):
+        return True
+    return bool(_BOT_WALL_RE.search(f"{type(exc).__name__}: {exc}"))
 
 
 def _load_live_uni_config(uni, home: str = ""):
@@ -32,6 +53,7 @@ def _load_live_uni_config(uni, home: str = ""):
 
 
 _CENTRAL_SOURCES_CACHE: dict[int, tuple[float, list[dict]]] = {}
+_CENTRAL_ATTEMPTED_CACHE: dict[int, tuple[float, bool, bool, set[str]]] = {}
 _CENTRAL_SOURCES_TTL_S = 900.0
 
 
@@ -47,64 +69,187 @@ def _single_campus_city(uni) -> str | None:
     return city
 
 
-async def _resolve_central_sources(uni, uni_cfg, supplied: list[dict] | None = None) -> list[dict]:
-    """Return official central English/fees/dates HTML sources (cached per university)."""
+async def _resolve_central_sources(
+    uni,
+    uni_cfg,
+    supplied: list[dict] | None = None,
+    *,
+    course_html: str | None = None,
+    home: str = "",
+) -> list[dict]:
+    """Return official central English/fees/dates HTML sources (cached per university).
+
+    Always merges ``supplied`` sources (e.g. a prefetched fees page) with
+    configured/cached central sources (e.g. central English / entry pages),
+    deduplicating by URL, so supplying a fees page never disables central
+    English or intake verification.
+
+    When no configured or supplied English central source yielded usable HTML
+    and ``course_html`` is available, auto-discovers a same-domain central
+    English requirements link directly from ``course_html`` and caches it.
+    """
     out: list[dict] = [s for s in (supplied or []) if isinstance(s, dict) and s.get("url") and s.get("html")]
-    if out or uni is None:
+    if uni is None:
         return out
+    seen_out: set[str] = {str(s["url"]).strip() for s in out}
     import time
     uid = getattr(uni, "id", None)
     now_t = time.monotonic()
+    cfg_already_fetched = False
+    auto_eng_already_attempted = False
+    auto_dates_already_attempted = False
+    attempted_urls: set[str] = set()
     if uid is not None and uid in _CENTRAL_SOURCES_CACHE:
         ts, cached = _CENTRAL_SOURCES_CACHE[uid]
         if now_t - ts < _CENTRAL_SOURCES_TTL_S:
-            return list(cached)
+            cfg_already_fetched = True
+            for item in cached:
+                u = str(item.get("url") or "").strip()
+                if u and u not in seen_out:
+                    seen_out.add(u)
+                    out.append(item)
+            att = _CENTRAL_ATTEMPTED_CACHE.get(uid)
+            if att and now_t - att[0] < _CENTRAL_SOURCES_TTL_S:
+                auto_eng_already_attempted = att[1]
+                auto_dates_already_attempted = att[2]
+                attempted_urls = set(att[3])
+            has_eng_cached = any(str(s.get("kind") or "").lower() == "english" for s in out)
+            has_dates_cached = any(str(s.get("kind") or "").lower() in ("dates", "intakes", "calendar") for s in out)
+            if (
+                not course_html
+                or ((has_eng_cached or auto_eng_already_attempted) and (has_dates_cached or auto_dates_already_attempted))
+            ):
+                return out
 
-    # Collect configured central URLs from uni.scrape_config + uni_cfg
-    urls: list[tuple[str, str]] = []
-    seen_u: set[str] = set()
+    # Collect configured central URLs from uni.scrape_config + uni_cfg (skip on cache hit)
+    urls: list[tuple[str, str, str | None]] = []
+    seen_u: set[str] = set(seen_out) | attempted_urls
 
-    def _add(kind: str, u: object):
+    def _add(kind: str, u: object, level: str | None = None):
         s = str(u or "").strip()
         if s.startswith(("http://", "https://")) and s not in seen_u:
             seen_u.add(s)
-            urls.append((kind, s))
+            urls.append((kind, s, level))
 
-    sc = getattr(uni, "scrape_config", None) or {}
-    if isinstance(sc, dict):
-        up = sc.get("uniPages") or sc.get("uni_pages") or {}
-        if isinstance(up, dict):
-            _add("english", up.get("requirementsPage") or up.get("entryPage"))
-            _add("fees", up.get("feePage") or up.get("feesPage"))
-        rec = sc.get("recipe") or {}
-        if isinstance(rec, dict):
-            ar = rec.get("audience_recipe") or {}
-            if isinstance(ar, dict):
-                _add("english", (ar.get("english") or {}).get("central_page"))
-                _add("fees", (ar.get("fees") or {}).get("central_page"))
-    if uni_cfg is not None:
-        ext = getattr(uni_cfg, "extraction", None)
-        eng = getattr(ext, "english", None) if ext else None
-        fees = getattr(ext, "fees", None) if ext else None
-        if eng:
-            _add("english", getattr(eng, "central_page", None))
-            _add("english", getattr(eng, "ug_central_page", None))
-            _add("english", getattr(eng, "pg_central_page", None))
-        if fees:
-            _add("fees", getattr(fees, "central_page", None))
+    if not cfg_already_fetched:
+        sc = getattr(uni, "scrape_config", None) or {}
+        if isinstance(sc, dict):
+            up = sc.get("uniPages") or sc.get("uni_pages") or {}
+            if isinstance(up, dict):
+                _add("english", up.get("requirementsPage") or up.get("entryPage"))
+                _add("english", up.get("entryPageUG"), "undergraduate")
+                _add("english", up.get("entryPagePG"), "postgraduate")
+                _add("fees", up.get("feePage") or up.get("feesPage"))
+                _add("dates", up.get("datesPage") or up.get("termDatesPage") or up.get("academicCalendarPage") or up.get("intakesPage"))
+            rec = sc.get("recipe") or {}
+            if isinstance(rec, dict):
+                ar = rec.get("audience_recipe") or {}
+                if isinstance(ar, dict):
+                    _add("english", (ar.get("english") or {}).get("central_page"))
+                    _add("fees", (ar.get("fees") or {}).get("central_page"))
+                    _add("dates", (ar.get("dates") or ar.get("intakes") or {}).get("central_page"))
+        if uni_cfg is not None:
+            ext = getattr(uni_cfg, "extraction", None)
+            eng = getattr(ext, "english", None) if ext else None
+            fees = getattr(ext, "fees", None) if ext else None
+            if eng:
+                _add("english", getattr(eng, "central_page", None))
+                _add("english", getattr(eng, "ug_central_page", None), "undergraduate")
+                _add("english", getattr(eng, "pg_central_page", None), "postgraduate")
+            if fees:
+                _add("fees", getattr(fees, "central_page", None))
 
+    fetched_cfg: list[dict] = []
     if urls:
         from .http_fetcher import fetch_html
-        for kind, u in urls[:4]:
+        for kind, u, lvl in urls[:6]:
+            attempted_urls.add(u)
             try:
                 html = await asyncio.wait_for(fetch_html(u), timeout=15)
                 if html and len(html) >= 200:
-                    out.append({"kind": kind, "url": u, "html": html})
+                    entry: dict = {"kind": kind, "url": u, "html": html}
+                    if lvl:
+                        entry["level"] = lvl
+                    fetched_cfg.append(entry)
+                    out.append(entry)
             except Exception:
                 continue
 
+    # Generic fallback: if no central English page is available yet, discover an
+    # official same-domain English requirements link from the current course page.
+    # Memoized per university within _CENTRAL_SOURCES_TTL_S so missing/403 pages
+    # never trigger per-course HTTP fetch storms.
+    has_english = any(str(s.get("kind") or "").lower() == "english" for s in out)
+    if not has_english and course_html and not auto_eng_already_attempted:
+        auto_eng_already_attempted = True
+        base_url = (home or getattr(uni, "scrape_url", None) or getattr(uni, "website", None) or "").strip()
+        if base_url.startswith(("http://", "https://")):
+            try:
+                from .central_pages import _english_url_specificity, _extract_english_link_candidates
+                from .http_fetcher import fetch_html
+                cands = [
+                    u for u in set(_extract_english_link_candidates(course_html, base_url))
+                    if u not in seen_u and _english_url_specificity(u) >= 0
+                ]
+                cands.sort(key=_english_url_specificity, reverse=True)
+                for cand_url in cands[:2]:
+                    attempted_urls.add(cand_url)
+                    try:
+                        html = await asyncio.wait_for(fetch_html(cand_url), timeout=15)
+                        if html and len(html) >= 200 and re.search(r"\bielts\b", html, re.I):
+                            entry = {"kind": "english", "url": cand_url, "html": html}
+                            fetched_cfg.append(entry)
+                            out.append(entry)
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+    # Generic fallback: if no central dates/academic-calendar page is available yet,
+    # discover an official same-domain term-dates / academic-calendar link from course_html.
+    has_dates = any(str(s.get("kind") or "").lower() in ("dates", "intakes", "calendar") for s in out)
+    if not has_dates and course_html and not auto_dates_already_attempted:
+        auto_dates_already_attempted = True
+        base_url = (home or getattr(uni, "scrape_url", None) or getattr(uni, "website", None) or "").strip()
+        if base_url.startswith(("http://", "https://")):
+            try:
+                from .central_pages import _dates_url_specificity, _extract_dates_link_candidates
+                from .http_fetcher import fetch_html
+                d_cands = [
+                    u for u in set(_extract_dates_link_candidates(course_html, base_url))
+                    if u not in seen_u and _dates_url_specificity(u) >= 0
+                ]
+                d_cands.sort(key=_dates_url_specificity, reverse=True)
+                for cand_url in d_cands[:2]:
+                    attempted_urls.add(cand_url)
+                    try:
+                        html = await asyncio.wait_for(fetch_html(cand_url), timeout=15)
+                        if html and len(html) >= 200 and re.search(
+                            r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|semester|term\s+date|academic\s+year)\b",
+                            html,
+                            re.I,
+                        ):
+                            entry = {"kind": "dates", "url": cand_url, "html": html}
+                            fetched_cfg.append(entry)
+                            out.append(entry)
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
     if uid is not None:
-        _CENTRAL_SOURCES_CACHE[uid] = (now_t, list(out))
+        prev = _CENTRAL_SOURCES_CACHE.get(uid)
+        merged_cache = list(prev[1]) if (prev and now_t - prev[0] < _CENTRAL_SOURCES_TTL_S) else []
+        cache_seen = {str(x.get("url") or "").strip() for x in merged_cache}
+        for item in fetched_cfg:
+            u = str(item.get("url") or "").strip()
+            if u and u not in cache_seen:
+                cache_seen.add(u)
+                merged_cache.append(item)
+        _CENTRAL_SOURCES_CACHE[uid] = (now_t, merged_cache)
+        _CENTRAL_ATTEMPTED_CACHE[uid] = (now_t, auto_eng_already_attempted, auto_dates_already_attempted, attempted_urls)
     return out
 
 
@@ -133,7 +278,13 @@ async def check_candidate(
     })
     uni = await db.get(University, university_id)
     uni_cfg = _load_live_uni_config(uni)
-    resolved_central = await _resolve_central_sources(uni, uni_cfg, central_sources)
+    resolved_central = await _resolve_central_sources(
+        uni,
+        uni_cfg,
+        central_sources,
+        course_html=fetched_html,
+        home=(getattr(uni, "scrape_url", None) or getattr(uni, "website", None) or source_url or "") if uni else (source_url or ""),
+    )
     uni_city = _single_campus_city(uni)
     decl_out: dict = {}
     resolved_out: dict = {}
@@ -192,6 +343,19 @@ async def check_candidate(
         for k, v in {**(decl_out.get("payload") or {}), **resolved_out}.items():
             if hasattr(candidate, k):
                 setattr(candidate, k, v)
+        # Normalize verified TBC-fee rows onto candidate + signed proof BEFORE returning
+        # so stage_course and persist_quarantine persist fee_term="TBC by university"
+        # without triggering offering_changed_since_verification on DB write.
+        if (
+            isinstance(proof, dict)
+            and proof.get("bucket") == "staged"
+            and getattr(candidate, "international_fee", None) is None
+            and getattr(candidate, "fee_term", None) != "TBC by university"
+        ):
+            candidate.fee_term = "TBC by university"
+            _pv = dict(proof.get("values") or {})
+            _pv["fee_term"] = "TBC by university"
+            proof = sign_proof({**proof, "values": _pv})
         candidate.extraction_method = {**methods, "application_verification": proof}
     except Exception as exc:
         logging.getLogger(__name__).warning("Application source verification held: %s", type(exc).__name__)
@@ -386,7 +550,18 @@ async def verify_row(db, row, home, *, actor):
         )
         # Apply declarative rule values and central/TBC resolved defaults to non-approved rows.
         decl_payload = {**(decl_out.get("payload") or {}), **resolved_out}
-        decl_evidence = decl_out.get("evidence") or []
+        decl_evidence = list(decl_out.get("evidence") or [])
+        if "international_fee" in resolved_out and isinstance(proof, dict):
+            for _fev in ((proof.get("evidence") or {}).get("international_fee") or []):
+                if isinstance(_fev, dict) and _fev.get("promoted") and _fev.get("snippet"):
+                    decl_evidence.append({
+                        "field_key": "international_fee",
+                        "snippet": _fev.get("snippet"),
+                        "source_url": _fev.get("source_url") or row.course_website,
+                        "method": _fev.get("method") or (
+                            "central_fee_document" if _fev.get("source") == "central" else "full_page_evidence:course_fee"
+                        ),
+                    })
         if decl_payload and row.status not in {"approved", "published"}:
             for k, v in decl_payload.items():
                 if k == "course_name" and not v:
@@ -444,6 +619,22 @@ async def verify_row(db, row, home, *, actor):
                 seen=seen_ev,
             )
     except Exception as exc:
+        if _is_bot_wall_or_rate_limit_error(exc) and isinstance(methods.get("application_verification"), dict):
+            logging.getLogger(__name__).warning(
+                "Application row re-check hit bot wall/rate limit (%s) — treating as non-fatal and preserving existing proof",
+                type(exc).__name__,
+            )
+            methods["application_recheck_deferred"] = {
+                "type": type(exc).__name__,
+                "reason": str(exc)[:600],
+                "non_fatal": True,
+            }
+            row.extraction_method = methods
+            decision = {**apply_policy(row), "recheck_deferred": True}
+            db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
+                action="application_eligibility_recheck_deferred", old_value=old_status, new_value=row.status,
+                reason=json.dumps(decision, default=str), actor=actor))
+            return decision
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
         methods["application_source_failure"] = {"type": type(exc).__name__, "reason": str(exc)[:600]}
