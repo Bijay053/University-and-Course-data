@@ -97,7 +97,7 @@ _IELTS_ALL_BAND_FLOOR_PATTERNS = (
     ),
     re.compile(
         r"\b(?:minimum(?:\s+(?:score\s+)?of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s*" + _IELTS_SCORE_NUM
-        + r"\s+in\s+(?:each|every|all(?:\s+four)?|any)\s+(?:individual\s+)?"
+        + r"\s+in\s+(?:(?:each|every|all(?:\s+four)?|any)\s+)?(?:individual\s+)?"
         r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section|area)s?\b",
         re.I,
     ),
@@ -307,21 +307,109 @@ def _months_in_text(text: str) -> list[str]:
     return found
 
 
+_ABBR_MONTH_MAP: dict[str, str] = {
+    "jan": "January", "january": "January",
+    "feb": "February", "february": "February",
+    "mar": "March", "march": "March",
+    "apr": "April", "april": "April",
+    "may": "May",
+    "jun": "June", "june": "June",
+    "jul": "July", "july": "July",
+    "aug": "August", "august": "August",
+    "sep": "September", "sept": "September", "september": "September",
+    "oct": "October", "october": "October",
+    "nov": "November", "november": "November",
+    "dec": "December", "december": "December",
+}
+_COURSE_OPTION_RE = re.compile(
+    r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(202[5-9])\s*[-–—]\s*[^.\n<\"']{0,100}?\bfull[- ]?time\b",
+    re.I,
+)
+_INTAKE_DATA_BLOCK_RE = re.compile(
+    r'"intakeData"\s*:\s*\{[^{}]{0,400}?"duration"\s*:\s*(\d+(?:\.\d+)?)[^{}]{0,200}?"durationMode"\s*:\s*"(Years?|Months?|Weeks?)"',
+    re.I,
+)
+
+
+def extract_course_options_intakes_and_durations(
+    raw_html: str,
+    page_text: str,
+    url: str,
+) -> dict[str, Any] | None:
+    """Read EVERY full-time option from course-options lists (e.g.
+    ``Jan 2027 - Worcester, Full-time`` / ``Sep 2027 - Worcester, Full-time``)
+    and embedded ``intakeData`` JSON objects so all start months and per-intake
+    durations are preserved without collapsing to a single option."""
+    if (not raw_html and not page_text) or not url:
+        return None
+    months: list[str] = []
+    snippets: list[str] = []
+    per_intake_durations: dict[str, str] = {}
+
+    for blob in (page_text or "", raw_html or ""):
+        for m in _COURSE_OPTION_RE.finditer(blob):
+            mo = _ABBR_MONTH_MAP.get(m.group(1).lower())
+            if mo and mo not in months:
+                months.append(mo)
+            snip = re.sub(r"\s+", " ", m.group(0)).strip()
+            if snip and snip not in snippets and len(snippets) < 6:
+                snippets.append(snip)
+
+    # Also extract per-intake durations from embedded intakeData JSON blocks
+    if raw_html and '"intakeData"' in raw_html:
+        for m in _INTAKE_DATA_BLOCK_RE.finditer(raw_html):
+            val = float(m.group(1))
+            unit = m.group(2).rstrip("s").title()
+            # Pick the closest month label preceding this intakeData block (fallback to following)
+            before_win = raw_html[max(0, m.start() - 400):m.start()]
+            after_win = raw_html[m.end():min(len(raw_html), m.end() + 400)]
+            mo_pat = re.compile(
+                r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+                r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+202[5-9]\b",
+                re.I,
+            )
+            before_matches = list(mo_pat.finditer(before_win))
+            mo_m = before_matches[-1] if before_matches else mo_pat.search(after_win)
+            if mo_m:
+                mo = _ABBR_MONTH_MAP.get(mo_m.group(1).lower())
+                if mo:
+                    if mo not in months:
+                        months.append(mo)
+                    per_intake_durations.setdefault(mo, f"{val:g} {unit}")
+
+    if not months:
+        return None
+    return {
+        "intake_months": months,
+        "per_intake_durations": per_intake_durations,
+        "source_url": url,
+        "snippet": " | ".join(snippets)[:500] if snippets else f"Course options: {', '.join(months)}",
+        "source": "course",
+        "method": "full_page_evidence:course_options_intake",
+    }
+
+
 def extract_full_page_intakes(
     page_text: str,
     url: str,
     *,
     raw_html: str = "",
 ) -> dict[str, Any] | None:
-    """Generic intake extractor reading all three official course-page sources:
-    1. Apply / enrolment CTA button & link labels (e.g. ``Apply for September enrolment``,
-       ``APPLY FOR THIS COURSE - FULL TIME - JANUARY``, ``full time (January)``)
-    2. Duration / start-date lines (e.g. ``Duration Full-time: Around 13 months, from early September``)
-    3. Module-structure / study-timeline prose (e.g. ``full-time student ... starting in September``)
+    """Generic intake extractor reading all official course-page sources:
+    0. Course-options lists & embedded ``intakeData`` JSON (e.g. ``Jan 2027 - Full-time``, ``Sep 2027 - Full-time``)
+    1. Apply / enrolment CTA button & link labels
+    2. Duration / start-date lines
+    3. Module-structure / study-timeline prose
     Skips part-time-only apply buttons and non-intake dates (deadlines, open days, graduation).
     """
     if (not page_text and not raw_html) or not url:
         return None
+
+    # 0. Course-options list / intakeData JSON (captures ALL intakes when Apply button only shows one)
+    opt_hit = extract_course_options_intakes_and_durations(raw_html, page_text, url)
+    if opt_hit is not None:
+        return opt_hit
 
     # 1. Apply / enrolment buttons & links (collect ALL full-time start months)
     cta_months: list[str] = []

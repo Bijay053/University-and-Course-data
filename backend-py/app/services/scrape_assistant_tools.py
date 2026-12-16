@@ -154,6 +154,94 @@ def official_url(url: str, official_home: str) -> str:
     return value._replace(fragment="").geturl()
 
 
+_ROBOTS_CACHE: dict[str, tuple[float, object | None]] = {}
+_ROBOTS_LOCKS: dict[str, asyncio.Lock] = {}
+_HOST_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
+_ROBOTS_TTL_SECONDS = 900.0
+
+
+def _host_lock(host: str) -> asyncio.Lock:
+    lock = _ROBOTS_LOCKS.get(host)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ROBOTS_LOCKS[host] = lock
+    return lock
+
+
+def _host_semaphore(host: str) -> asyncio.Semaphore:
+    sem = _HOST_SEMAPHORES.get(host)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _HOST_SEMAPHORES[host] = sem
+    return sem
+
+
+async def _fetch_robots_with_retry(client: httpx.AsyncClient, robots_url: str, user_agent: str):
+    """Fetch and parse robots.txt once per host with 429 exponential backoff."""
+    import time
+    from urllib.robotparser import RobotFileParser
+
+    host = (urlsplit(robots_url).hostname or "").lower()
+    now = time.monotonic()
+    cached = _ROBOTS_CACHE.get(host)
+    if cached is not None and (now - cached[0]) < _ROBOTS_TTL_SECONDS:
+        return cached[1]
+
+    async with _host_lock(host):
+        now = time.monotonic()
+        cached = _ROBOTS_CACHE.get(host)
+        if cached is not None and (now - cached[0]) < _ROBOTS_TTL_SECONDS:
+            return cached[1]
+
+        last_status = 0
+        last_challenge = False
+        for attempt in range(3):
+            async with client.stream("GET", robots_url) as rules:
+                last_status = rules.status_code
+                last_challenge = rules.headers.get("cf-mitigated", "").lower() == "challenge"
+                if rules.status_code == 429 and attempt < 2:
+                    retry_after = rules.headers.get("retry-after", "")
+                    try:
+                        delay = min(float(retry_after), 6.0)
+                    except (TypeError, ValueError):
+                        delay = float(1.5 * (2 ** attempt))
+                    await asyncio.sleep(max(0.5, delay))
+                    continue
+                if rules.status_code in (404, 410):
+                    _ROBOTS_CACHE[host] = (time.monotonic(), None)
+                    return None
+                if rules.status_code != 200:
+                    raise SourceReadError(
+                        (f"Cloudflare challenged the robots.txt request (HTTP {last_status}); "
+                         "the document was not requested. Use an authorised upload or request crawler authorisation."
+                         if last_challenge else
+                         f"robots.txt could not be verified (HTTP {last_status}); source access stopped without bypassing protection."),
+                        access_issue="robots_unavailable", http_status=last_status,
+                        restriction_kind="cloudflare_challenge" if last_challenge else "robots_http_failure",
+                    )
+                raw_rules = bytearray()
+                async for part in rules.aiter_bytes():
+                    raw_rules.extend(part)
+                    if len(raw_rules) > 256_000:
+                        raise SourceReadError("robots.txt exceeds the safe size limit.")
+                robots_text = raw_rules.decode("utf-8", errors="replace")
+                if "<html" in robots_text.lower():
+                    raise SourceReadError(
+                        "robots.txt returned an HTML page or protection challenge; source access stopped.",
+                        access_issue="robots_unavailable",
+                    )
+                parser = RobotFileParser()
+                parser.parse(robots_text.splitlines())
+                _ROBOTS_CACHE[host] = (time.monotonic(), parser)
+                return parser
+
+        raise SourceReadError(
+            f"robots.txt could not be verified (HTTP {last_status}); source access stopped without bypassing protection.",
+            access_issue="robots_unavailable", http_status=last_status,
+            restriction_kind="robots_http_failure",
+        )
+
+
 async def public_request(url: str, *, method="GET", body=None, params=None, user_agent=None,
                          timeout_seconds=9) -> bytes:
     if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
@@ -164,44 +252,36 @@ async def public_request(url: str, *, method="GET", body=None, params=None, user
     value = urlsplit(url)
     if value.scheme != "https" or value.username or value.password or value.port not in (None, 443):
         raise ValueError("Unsafe source URL.")
+    host = (value.hostname or "").lower()
+    ua = user_agent or "StudyInfoCentre-SourceVerifier/1.0"
     transport = httpx.AsyncHTTPTransport(retries=0)
     transport._pool._network_backend = PublicNetworkBackend()
-    async with httpx.AsyncClient(
-        transport=transport, follow_redirects=False, trust_env=False,
-        timeout=httpx.Timeout(timeout_seconds, connect=min(4, timeout_seconds)),
-        headers={"User-Agent": user_agent or "StudyInfoCentre-SourceVerifier/1.0"},
-    ) as client:
-        if method == "GET" and value.path != "/robots.txt":
-            from urllib.robotparser import RobotFileParser
-            robots_url=value._replace(path="/robots.txt",query="",fragment="").geturl()
-            async with client.stream("GET",robots_url) as rules:
-                if rules.status_code not in (200,404,410):
-                    challenge = rules.headers.get("cf-mitigated", "").lower() == "challenge"
+    async with _host_semaphore(host):
+        async with httpx.AsyncClient(
+            transport=transport, follow_redirects=False, trust_env=False,
+            timeout=httpx.Timeout(timeout_seconds, connect=min(4, timeout_seconds)),
+            headers={"User-Agent": ua},
+        ) as client:
+            if method == "GET" and value.path != "/robots.txt":
+                robots_url = value._replace(path="/robots.txt", query="", fragment="").geturl()
+                parser = await _fetch_robots_with_retry(client, robots_url, ua)
+                if parser is not None and not parser.can_fetch(ua, url):
                     raise SourceReadError(
-                        (f"Cloudflare challenged the robots.txt request (HTTP {rules.status_code}); "
-                         "the document was not requested. Use an authorised upload or request crawler authorisation."
-                         if challenge else
-                         f"robots.txt could not be verified (HTTP {rules.status_code}); source access stopped without bypassing protection."),
-                        access_issue="robots_unavailable", http_status=rules.status_code,
-                        restriction_kind="cloudflare_challenge" if challenge else "robots_http_failure")
-                if rules.status_code==200:
-                    raw_rules=bytearray()
-                    async for part in rules.aiter_bytes():
-                        raw_rules.extend(part)
-                        if len(raw_rules)>256_000:raise SourceReadError("robots.txt exceeds the safe size limit.")
-                    robots_text=raw_rules.decode("utf-8",errors="replace")
-                    if "<html" in robots_text.lower():
-                        raise SourceReadError("robots.txt returned an HTML page or protection challenge; source access stopped.",
-                                              access_issue="robots_unavailable")
-                    parser=RobotFileParser();parser.parse(robots_text.splitlines())
-                    if not parser.can_fetch(user_agent or "StudyInfoCentre-SourceVerifier/1.0",url):
-                        raise SourceReadError("robots.txt disallows this source; no browser or proxy bypass was attempted.",
-                                              access_issue="robots_disallowed")
-        from app.services.source_retrieval import read_permitted_source
-        return await read_permitted_source(
-            client, url, method=method, body=body, params=params,
-            robots_allowed=method == "GET" and value.path != "/robots.txt",
-        )
+                        "robots.txt disallows this source; no browser or proxy bypass was attempted.",
+                        access_issue="robots_disallowed",
+                    )
+            from app.services.source_retrieval import read_permitted_source
+            for attempt in range(3):
+                try:
+                    return await read_permitted_source(
+                        client, url, method=method, body=body, params=params,
+                        robots_allowed=method == "GET" and value.path != "/robots.txt",
+                    )
+                except SourceReadError as exc:
+                    if getattr(exc, "http_status", None) == 429 and attempt < 2:
+                        await asyncio.sleep(float(1.5 * (2 ** attempt)))
+                        continue
+                    raise
 
 
 async def inspect_source(url: str, home: str, *, raw_body: bytes | None = None) -> dict:

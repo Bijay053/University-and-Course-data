@@ -1220,7 +1220,49 @@ async def stage_course(
                         _old_year == _new_year or not _old_year or not _new_year or _same_base or _is_recovery
                     ):
                         _superseded_ids.append(_oid)
+                _preserved_ielts_source = None
+                _preserved_ielts_evidence: list[dict] = []
                 if _superseded_ids:
+                    # Never drop existing verified IELTS bands when recovery finds fewer.
+                    _old_full = (await db.execute(
+                        select(ScrapedCourse).where(ScrapedCourse.id.in_(_superseded_ids))
+                    )).scalars().all()
+                    _ielts_cols = ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+                    _new_ielts_cnt = sum(1 for c in _ielts_cols if payload.get(c) is not None)
+                    for _orow in _old_full:
+                        _old_ielts_cnt = sum(1 for c in _ielts_cols if getattr(_orow, c, None) is not None)
+                        if _old_ielts_cnt > _new_ielts_cnt:
+                            _preserved_ielts_source = {
+                                c: getattr(_orow, c, None) for c in _ielts_cols
+                            }
+                            _preserved_ielts_source["requirement_status"] = dict(_orow.requirement_status or {})
+                            _old_evs = (await db.execute(
+                                select(ScrapedFieldEvidence).where(
+                                    ScrapedFieldEvidence.scraped_course_id == _orow.id,
+                                    ScrapedFieldEvidence.field_key.in_(_ielts_cols),
+                                    ScrapedFieldEvidence.selected.is_(True),
+                                )
+                            )).scalars().all()
+                            _preserved_ielts_evidence = [
+                                {
+                                    "field_key": e.field_key,
+                                    "candidate_value": e.candidate_value,
+                                    "normalized_value": e.normalized_value,
+                                    "source_url": e.source_url,
+                                    "page_type": e.page_type,
+                                    "extraction_method": e.extraction_method,
+                                    "raw_text": e.raw_text,
+                                    "snippet": e.snippet,
+                                    "confidence": e.confidence,
+                                }
+                                for e in _old_evs
+                            ]
+                            for c in _ielts_cols:
+                                if payload.get(c) is None and _preserved_ielts_source.get(c) is not None:
+                                    payload[c] = _preserved_ielts_source[c]
+                            if _preserved_ielts_evidence:
+                                evidence = list(evidence or []) + _preserved_ielts_evidence
+                            break
                     await db.execute(
                         _sqldelete(ScrapedCourse).where(ScrapedCourse.id.in_(_superseded_ids))
                     )

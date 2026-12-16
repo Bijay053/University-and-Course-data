@@ -121,3 +121,46 @@ def test_generic_intake_and_around_duration_extractors():
     html_pm = '<a href="/apply1">Apply now - full time (January)</a><a href="/apply2">Apply now - full time (September)</a><a href="/apply3">Apply part time (May)</a>'
     i_pm = extract_full_page_intakes("", "https://www.worcester.ac.uk/courses/pre-masters-in-business", raw_html=html_pm)
     assert i_pm is not None and i_pm["intake_months"] == ["January", "September"]
+
+
+def test_named_course_scope_lock_and_course_options_and_ielts_no_less_than_in_component():
+    from app.services.assistant_document_review import requested
+    from app.services.scraper.full_page_evidence import (
+        extract_course_options_intakes_and_durations,
+        extract_full_page_intakes,
+        extract_verified_ielts,
+    )
+
+    # A) Named courses must NOT trigger full-university IELTS guidance sweep
+    msg = {
+        "content": (
+            "Repair these 2 named rows: (1) Understanding Domestic Abuse and Sexual Violence MA - set IELTS bands 5.5 each; "
+            "(2) Human Resource Management MSc (https://www.worcester.ac.uk/courses/msc-human-resource-management) - fix intake."
+        )
+    }
+    assert requested(msg) is False
+
+    # C1) Course-options list + intakeData JSON captures ALL start months & per-intake durations
+    opt_text = (
+        "Jan 2027 - Worcester, Full-time (part-time option available)\n"
+        "Sep 2027 - Worcester, Full-time (part-time option available)\n"
+        "Jan 2028 - Worcester, Full-time (part-time option available)\n"
+    )
+    opt_html = (
+        '{"label":"Jan 2027","intakeData":{"duration":18,"durationMode":"Months"}},'
+        '{"label":"Sep 2027","intakeData":{"duration":1,"durationMode":"Year"}}'
+    )
+    url = "https://www.worcester.ac.uk/courses/msc-human-resource-management"
+    opts = extract_course_options_intakes_and_durations(opt_html, opt_text, url)
+    assert opts is not None
+    assert opts["intake_months"] == ["January", "September"]
+    assert opts["per_intake_durations"] == {"January": "18 Month", "September": "1 Year"}
+    ih = extract_full_page_intakes(opt_text, url, raw_html=opt_html)
+    assert ih is not None and ih["intake_months"] == ["January", "September"]
+
+    # C2) "no less than 5.5 in component" (missing "each") still extracts all 4 bands
+    dom_txt = "The IELTS score for international applicants is 6.5 (with no less than 5.5 in component)."
+    eh = extract_verified_ielts(dom_txt, "https://www.worcester.ac.uk/courses/understanding-domestic")
+    assert eh is not None
+    assert eh["ielts_overall"] == 6.5
+    assert eh["ielts_listening"] == 5.5 and eh["ielts_speaking"] == 5.5

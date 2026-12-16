@@ -24,10 +24,29 @@ def contains_ielts_requirements(source):
                          text, re.I) for text in texts)
 
 
+def _names_specific_courses(content: str) -> bool:
+    """Return True when the message targets specific named courses or course URLs
+    rather than requesting a full-university guidance sweep."""
+    if re.search(r"\b(?:all|every|each)\s+(?:pending\s+)?courses?\b|\bfull[- ]?university\b|\bentire\s+(?:university|catalogue|catalog)\b", content, re.I):
+        return False
+    if re.search(r"(?:https?://\S+)?/courses?/[a-z0-9][a-z0-9_-]{2,}", content, re.I):
+        return True
+    if re.search(r"\b(?:these\s+\d+\s+(?:named\s+)?(?:rows?|courses?)|2\s+named\s+rows?|\(\s*1\s*\).*\(\s*2\s*\))", content, re.I | re.S):
+        return True
+    # Named award title (e.g. "Understanding Domestic Abuse ... MA", "Human Resource Management MSc")
+    if re.search(r"\b[A-Z][a-z]+(?:\s+[A-Za-z&]+){1,8}\s+(?:MA|MSc|MBA|MRes|LLM|BA|BSc|BEng|PGCE|PhD|FdSc|FdA)\b", content):
+        return True
+    return False
+
+
 def requested(message):
     if message.get("_attachmentsRead"):
         return False
     content = message["content"]
+    # When the user names specific courses/URLs (without requesting an all-courses
+    # sweep), route to targeted field repair — never a full-university guidance sweep.
+    if not message.get("_documentToken") and _names_specific_courses(content):
+        return False
     # An attachment is context, not an instruction to run the IELTS workflow.
     # Fee/intake/location commands retain their existing-field repair path.
     instruction = re.sub(r"https://\S+", " ", content)
