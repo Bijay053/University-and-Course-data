@@ -331,7 +331,7 @@ const SAVED_FEE_FIELDS = [
   "feeVariants", "fee_variants", "intakeFeeSchedules", "extractionMethod", "extraction_method",
 ] as const satisfies readonly (keyof StagedCourse)[];
 type RequirementState = "numeric" | "qualification_based" | "missing" | "unverified";
-type EnglishRequirementState = "verified" | "overall_only" | "missing" | "not_required" | "unknown";
+type EnglishRequirementState = "verified" | "overall_only" | "missing" | "not_required" | "tbc" | "unknown";
 type CourseRequirementStatus = {
   academic: {
     state: RequirementState;
@@ -342,6 +342,7 @@ type CourseRequirementStatus = {
     state: EnglishRequirementState;
     missingFields?: string[];
     sourceUrl?: string;
+    source?: "course" | "central";
   };
 };
 
@@ -361,11 +362,12 @@ export function normalizeRequirementStatus(value: unknown): CourseRequirementSta
     : {};
   const missingFieldsValue = englishRaw.missingFields ?? englishRaw.missing_fields;
   const academicStates = new Set<RequirementState>(["numeric", "qualification_based", "missing", "unverified"]);
-  const englishStates = new Set<EnglishRequirementState>(["verified", "overall_only", "missing", "not_required", "unknown"]);
+  const englishStates = new Set<EnglishRequirementState>(["verified", "overall_only", "missing", "not_required", "tbc", "unknown"]);
   const academicState = academicRaw.state;
   const englishState = englishRaw.state;
   if (!academicStates.has(academicState as RequirementState)
     || !englishStates.has(englishState as EnglishRequirementState)) return null;
+  const rawSource = stringOrUndefined(englishRaw.source);
   return {
     academic: {
       state: academicState as RequirementState,
@@ -375,6 +377,7 @@ export function normalizeRequirementStatus(value: unknown): CourseRequirementSta
     englishComponents: {
       state: englishState as EnglishRequirementState,
       sourceUrl: stringOrUndefined(englishRaw.sourceUrl ?? englishRaw.source_url),
+      source: rawSource === "course" || rawSource === "central" ? rawSource : undefined,
       missingFields: Array.isArray(missingFieldsValue)
         ? missingFieldsValue
             .filter((field): field is string => typeof field === "string" && Boolean(field.trim()))
@@ -5001,12 +5004,18 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                         <td className="p-2 text-center">
                           {course.requirementStatus?.englishComponents.state === "not_required" ? (
                             <span className="text-xs font-medium text-slate-600">Not required</span>
+                          ) : course.requirementStatus?.englishComponents.state === "tbc" ? (
+                            <span className="text-xs font-medium text-slate-600" title="Official course and central English pages do not publish an IELTS score for this course">
+                              IELTS: TBC by university
+                            </span>
                           ) : course.ieltsOverall ? (
                             <span className="inline-flex flex-col text-purple-700 font-medium">
                               <span>{course.ieltsOverall}</span>
                               {course.requirementStatus?.englishComponents.state === "verified" && (
                                 <span className="text-[10px] font-medium text-green-700" title="IELTS overall and component requirements have verified source evidence. Other requirements are assessed separately.">
-                                  IELTS verified
+                                  {course.requirementStatus.englishComponents.source === "central"
+                                    ? "IELTS verified (central)"
+                                    : "IELTS verified"}
                                 </span>
                               )}
                               {course.requirementStatus?.englishComponents.state === "overall_only" && (

@@ -469,10 +469,15 @@ def build_requirement_status(
     elif overall is not None and missing_fields:
         english = {"state": "missing", "missingFields": missing_fields}
     elif overall is None:
-        # Absence never proves that IELTS components are not required. There is
-        # currently no narrow producer for explicit not_required proof, so even
-        # a hand-crafted/hash-shaped persisted claim is unsupported.
-        english = {"state": "unknown"}
+        # When IELTS is unpublished on both course and central pages, surface
+        # explicit non-blocking TBC state instead of leaving an opaque unknown.
+        _em = getattr(row, "extraction_method", None)
+        _av = _em.get("application_verification") if isinstance(_em, dict) else None
+        _tbc = _av.get("tbc_fields") if isinstance(_av, dict) else None
+        if isinstance(_tbc, list) and "english" in _tbc:
+            english = {"state": "tbc"}
+        else:
+            english = {"state": "unknown"}
     else:
         component_proofs: list[tuple[str, str]] = []
         for field in IELTS_COMPONENT_FIELDS:
@@ -507,7 +512,16 @@ def build_requirement_status(
 
         if len(component_proofs) == len(IELTS_COMPONENT_FIELDS):
             proof_url = component_proofs[0][0]
-            english = {"state": "verified", "sourceUrl": proof_url}
+            _is_central = bool(
+                proof_url
+                and source_url
+                and proof_url.rstrip("/") != str(source_url).rstrip("/")
+            )
+            english = {
+                "state": "verified",
+                "sourceUrl": proof_url,
+                "source": "central" if _is_central else "course",
+            }
             english["_fingerprint"] = _english_fingerprint(row, source_url=proof_url)
         elif previous_english.get("state") == "verified":
             proof_url = _valid_url(previous_english.get("sourceUrl"))
@@ -542,6 +556,6 @@ def public_requirement_status(row: Any) -> dict[str, Any]:
         "englishComponents": {
             key: value
             for key, value in status["englishComponents"].items()
-            if key in {"state", "missingFields", "sourceUrl"}
+            if key in {"state", "missingFields", "sourceUrl", "source"}
         },
     }

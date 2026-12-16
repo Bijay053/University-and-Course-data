@@ -1430,7 +1430,9 @@ def _evaluate(
                 for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
                     if _ek in _central_eng_default:
                         resolved_updates[_ek] = _central_eng_default[_ek]
-                evidence["ielts_overall"] = [_central_eng_default["evidence"]]
+                _central_ev = dict(_central_eng_default["evidence"])
+                _central_ev["source"] = "central"
+                evidence["ielts_overall"] = [_central_ev]
             else:
                 _has_structured_eng_conflict = bool(
                     english and "ielts_overall" not in promoted and ov_val is not None
@@ -1438,6 +1440,8 @@ def _evaluate(
                 if not _has_structured_eng_conflict:
                     reasons = [r for r in reasons if r != "english_unconfirmed"]
                     tbc_fields.append("english")
+                    for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                        resolved_updates[_ek] = None
                     evidence["ielts_overall"] = [{
                         "value": "TBC by university",
                         "snippet": "English requirement TBC by university (checked course and central English pages)",
