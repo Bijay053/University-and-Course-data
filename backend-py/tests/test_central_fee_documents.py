@@ -191,3 +191,17 @@ def test_inspect_source_preserves_aspnet_page_wrapper_form():
     ))
     assert res["verified"] is True
     assert "6.5" in (res.get("_fullText") or "") and "5.5" in (res.get("_fullText") or "")
+
+    # Also verify english_test.py extracts all 4 bands from "no less than 5.5 in component"
+    from app.services.scraper.extractors.english_test import extract as extract_english
+    evs = asyncio.run(extract_english(
+        html.decode("utf-8"),
+        "https://www.worcester.ac.uk/courses/understanding-domestic-and-sexual-violence-mapg-certpg-dip",
+    ))
+    by_key = {e.field_key: e.normalized for e in evs}
+    ielts = by_key.get("ielts_overall") or {}
+    assert ielts.get("ielts_overall") == 6.5
+    assert ielts.get("ielts_listening") == 5.5
+    assert ielts.get("ielts_reading") == 5.5
+    assert ielts.get("ielts_writing") == 5.5
+    assert ielts.get("ielts_speaking") == 5.5
