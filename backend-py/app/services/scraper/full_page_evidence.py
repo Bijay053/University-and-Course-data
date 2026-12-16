@@ -1,0 +1,420 @@
+"""Generic entity-decoded full-page fee and IELTS evidence extraction.
+
+Decodes HTML entities (``&pound;``, ``&#163;``, ``&nbsp;``, etc.), preserves
+collapsed accordion/tab content, and extracts:
+1. Latest-year full-time international tuition fee (rejecting scholarships,
+   discounts, deposits, domestic/UK/home fees, and part-time/per-credit figures).
+2. Verified IELTS overall score plus individual band floors (``no element/band
+   below X``, ``minimum X in each component``, or named-skill scores), or
+   explicit overall-only statements when no band floor is published.
+
+Every returned value carries its exact official ``source_url``, verbatim
+``snippet``, and ``source`` (``"course"`` or ``"central"``).
+"""
+from __future__ import annotations
+
+import html as html_lib
+import re
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from bs4 import BeautifulSoup
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<!\d)[.!?](?!\d)\s+|\n+")
+_CURRENCY_MAP = {
+    "£": "GBP",
+    "gbp": "GBP",
+    "€": "EUR",
+    "eur": "EUR",
+    "aud": "AUD",
+    "a$": "AUD",
+    "usd": "USD",
+    "us$": "USD",
+    "nzd": "NZD",
+    "nz$": "NZD",
+    "cad": "CAD",
+    "c$": "CAD",
+    "myr": "MYR",
+    "rm": "MYR",
+}
+_DISALLOWED_FEE_RE = re.compile(
+    r"\b(?:scholarship|discount|bursary|reduction|waiver|award\s+of|up\s+to\s+[£€$]|"
+    r"deposit|application\s+fee|registration\s+fee|bench\s+fee|materials?\s+fee|"
+    r"equipment|accommodation|halls?\s+of\s+residence|living\s+costs?|"
+    r"per\s+credit|per\s+module|per\s+20\s+credits|per\s+15\s+credits|"
+    r"part[- ]?time\s+(?:fee|tuition|students?)|eu\s+transition)\b",
+    re.I,
+)
+_HOME_FEE_ONLY_RE = re.compile(
+    r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu|\s*/\s*channel\s+islands)?|home(?:\s*/\s*eu)?|domestic)\s+"
+    r"(?:students?|applicants?|tuition|fees?|rate)\b",
+    re.I,
+)
+_INTL_FEE_RE = re.compile(r"\b(?:international|overseas)\b", re.I)
+_YEAR_RE = re.compile(r"\b(202[5-9])(?:\s*/\s*(?:20)?(\d{2}))?\b")
+_AMOUNT_RE = re.compile(
+    r"(GBP|AUD|USD|NZD|CAD|EUR|MYR|A\$|US\$|NZ\$|C\$|RM|£|€)\s*(\d[\d,]{2,7}(?:\.\d{1,2})?)(?![\d.])",
+    re.I,
+)
+_HOME_AMOUNT_RE = re.compile(
+    r"\b(?:uk(?:\s+and\s+eu|\s*/\s*eu)?|home(?:\s*/\s*eu)?|domestic)\s+"
+    r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?![\d.])",
+    re.I,
+)
+
+_IELTS_SCORE_NUM = r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)"
+_IELTS_OVERALL_PATTERNS = (
+    re.compile(
+        r"\bIELTS(?:\s+Academic)?(?:\s+(?:UKVI|for\s+UKVI))?"
+        r"(?:\s+(?:overall|total))?(?:\s+(?:score|band|level|requirement))?"
+        r"(?:\s+for\s+international\s+(?:students?|applicants?))?"
+        r"(?:\s+(?:of|is|at\s+least|minimum(?:\s+of)?|required|normally))?\s*[:=\-]?\s*"
+        + _IELTS_SCORE_NUM,
+        re.I,
+    ),
+    re.compile(
+        _IELTS_SCORE_NUM
+        + r"\s+(?:overall\s+)?(?:in\s+)?IELTS(?:\s+Academic)?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\bIELTS(?:\s+Academic)?\b[^.;\n]{0,90}?"
+        r"\b(?:overall(?:\s+(?:score|band))?|score(?:\s+of)?|minimum(?:\s+of)?|at\s+least|is)\s*[:=\-]?\s*"
+        + _IELTS_SCORE_NUM,
+        re.I,
+    ),
+)
+_IELTS_ALL_BAND_FLOOR_PATTERNS = (
+    re.compile(
+        r"\bno\s+(?:individual\s+)?(?:element|band|component|skill|sub[- ]?score|section|part)\s+"
+        r"(?:below|less\s+than|lower\s+than|under)\s*" + _IELTS_SCORE_NUM,
+        re.I,
+    ),
+    re.compile(
+        r"\bnothing\s+(?:below|less\s+than|lower\s+than)\s*" + _IELTS_SCORE_NUM
+        + r"(?:\s+in\s+(?:any|each)\s+(?:of\s+the\s+four\s+)?(?:element|band|component|skill|sub[- ]?score|section)s?)?",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:minimum(?:\s+of)?|at\s+least|not\s+(?:less|lower)\s+than)\s*" + _IELTS_SCORE_NUM
+        + r"\s+in\s+(?:each|every|all(?:\s+four)?|any)\s+(?:individual\s+)?"
+        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|section|area)s?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:each|every|all(?:\s+four)?)\s+(?:individual\s+)?"
+        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|section)s?\s+"
+        r"(?:at\s+|of\s+|minimum\s+|at\s+least\s+)?[:=\-]?\s*" + _IELTS_SCORE_NUM,
+        re.I,
+    ),
+    re.compile(
+        r"\bwith\s+" + _IELTS_SCORE_NUM + r"\s+in\s+(?:each|all(?:\s+four)?|every)\s+"
+        r"(?:element|band|component|skill|sub[- ]?score|section)s?\b",
+        re.I,
+    ),
+)
+_SKILLS = ("listening", "reading", "writing", "speaking")
+_NAMED_SKILL_PATTERNS = {
+    skill: (
+        re.compile(
+            rf"\b{skill}\b\s*(?:(?:minimum|at\s+least|score|band|of|is|must\s+be)\s*)*[:=\-]?\s*"
+            + _IELTS_SCORE_NUM,
+            re.I,
+        ),
+        re.compile(
+            _IELTS_SCORE_NUM + rf"\s+(?:in|for)\s+(?:the\s+)?{skill}\b",
+            re.I,
+        ),
+    )
+    for skill in _SKILLS
+}
+_AWARD_TOKENS = re.compile(
+    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MBA|MRes|MEng|LLM|MSci|MNurse|PGCE|PGDip|PGCert|PhD|MPhil|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
+    re.I,
+)
+_UG_AWARDS = frozenset({"ba", "bsc", "beng", "llb", "fda", "fdsc", "bed", "bmus", "meng", "msci", "mnurse"})
+_PG_AWARDS = frozenset({"ma", "msc", "mba", "mres", "llm", "pgce", "pgdip", "pgcert", "march", "mfa", "mph", "mpharm", "phd", "mphil", "dba", "edd"})
+
+
+def _valid_ielts(val: float) -> bool:
+    return 4.0 <= val <= 9.0 and abs(val * 2 - round(val * 2)) < 1e-6
+
+
+def extract_full_page_text(raw_html: str) -> str:
+    """Decode HTML entities and collect all course-body text including accordions/tabs."""
+    if not raw_html:
+        return ""
+    decoded = html_lib.unescape(raw_html)
+    soup = BeautifulSoup(decoded, "html.parser")
+    for node in soup.select("script, style, noscript, nav, footer, blockquote, [class*=related]"):
+        node.decompose()
+    raw_text = soup.get_text("\n", strip=True)
+    # Normalise non-breaking spaces and internal runs of spaces while keeping newlines
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln.replace("\xa0", " ")).strip() for ln in raw_text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _split_sentences(page_text: str) -> list[str]:
+    if not page_text:
+        return []
+    out: list[str] = []
+    for part in _SENTENCE_SPLIT_RE.split(page_text):
+        s = re.sub(r"\s+", " ", part).strip()
+        if len(s) >= 8:
+            out.append(s)
+    return out
+
+
+def _award_compatible(sentence: str, course_name: str, degree_level: str) -> bool:
+    """If a fee sentence explicitly names awards or UG/PG level, ensure it matches this course."""
+    sent_awards = {m.lower() for m in _AWARD_TOKENS.findall(sentence)}
+    course_awards = {m.lower() for m in _AWARD_TOKENS.findall(course_name or "")}
+    dl = (degree_level or "").lower()
+    is_ug = bool(course_awards & _UG_AWARDS) or any(k in dl for k in ("bachelor", "undergraduate", "foundation"))
+    is_pg = bool(course_awards & _PG_AWARDS) or any(k in dl for k in ("master", "postgraduate", "doctor", "phd", "mphil"))
+    if sent_awards:
+        if course_awards:
+            if sent_awards & course_awards:
+                return True
+            # MSc/MA/MBA/MRes standard PG fee sentences also apply to PGDip/PGCert if course is PG
+            if is_pg and (sent_awards & _PG_AWARDS) and not (course_awards & _UG_AWARDS):
+                return True
+            if is_ug and (sent_awards & _UG_AWARDS) and not (course_awards & _PG_AWARDS):
+                return True
+            return False
+        if is_ug and (sent_awards & _UG_AWARDS):
+            return True
+        if is_pg and (sent_awards & _PG_AWARDS):
+            return True
+        return False
+    sl = sentence.lower()
+    if "undergraduate" in sl and "postgraduate" not in sl and is_pg and not is_ug:
+        return False
+    if "postgraduate" in sl and "undergraduate" not in sl and is_ug and not is_pg:
+        return False
+    return True
+
+
+def extract_latest_international_fee(
+    page_text: str,
+    url: str,
+    *,
+    course_name: str = "",
+    degree_level: str = "",
+    is_central: bool = False,
+) -> dict[str, Any] | None:
+    """Find all explicit full-time international tuition fees in decoded page text
+    and return the latest academic-year figure with exact source URL + snippet."""
+    if not page_text or not url:
+        return None
+    home_fee: float | None = None
+    for hm in _HOME_AMOUNT_RE.finditer(page_text):
+        try:
+            hv = float(hm.group(1).replace(",", ""))
+            if 5000.0 <= hv <= 30000.0:
+                home_fee = hv
+                break
+        except ValueError:
+            continue
+
+    sentences = _split_sentences(page_text)
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+
+    for idx, sent in enumerate(sentences):
+        if _DISALLOWED_FEE_RE.search(sent):
+            continue
+        if not _AMOUNT_RE.search(sent):
+            continue
+        # Context window includes immediately preceding heading line (e.g. "International students 2027/28")
+        prev = sentences[idx - 1] if idx > 0 and len(sentences[idx - 1]) <= 100 else ""
+        context = f"{prev} {sent}".strip() if prev else sent
+        if not _INTL_FEE_RE.search(context):
+            continue
+        if not _award_compatible(sent, course_name, degree_level):
+            continue
+
+        for am in _AMOUNT_RE.finditer(sent):
+            cur_tok = am.group(1).lower()
+            currency = _CURRENCY_MAP.get(cur_tok)
+            if not currency:
+                continue
+            try:
+                amount = float(am.group(2).replace(",", ""))
+            except ValueError:
+                continue
+            if not (500.0 <= amount <= 300000.0):
+                continue
+            if home_fee is not None and currency == "GBP" and amount < home_fee:
+                continue
+            # Ensure the closest audience label before this amount is international, not home/UK
+            before = context[: context.find(am.group(0))] if am.group(0) in context else sent[: am.start()]
+            intl_hits = list(_INTL_FEE_RE.finditer(before))
+            home_hits = list(_HOME_FEE_ONLY_RE.finditer(before))
+            if home_hits and (not intl_hits or home_hits[-1].end() > intl_hits[-1].end()):
+                continue
+            if not intl_hits and not _INTL_FEE_RE.search(sent[am.end(): am.end() + 60]):
+                continue
+
+            # Extract academic year (prefer year inside sentence, else preceding heading)
+            yr_matches = list(_YEAR_RE.finditer(sent)) or list(_YEAR_RE.finditer(prev))
+            fee_year = max((int(ym.group(1)) for ym in yr_matches), default=0)
+
+            is_full_course = bool(re.search(
+                r"\b(?:full\s+course|total\s+(?:course\s+)?(?:tuition|fee)|entire\s+(?:course|programme|program))\b",
+                sent, re.I,
+            ))
+            fee_term = "Full Course" if is_full_course else "Annual"
+            candidates.append((
+                fee_year,
+                idx,
+                {
+                    "international_fee": amount,
+                    "currency": currency,
+                    "fee_term": fee_term,
+                    "fee_year": fee_year or None,
+                    "source_url": url,
+                    "snippet": sent[:500],
+                    "source": "central" if is_central else "course",
+                    "method": "full_page_evidence:central_fee" if is_central else "full_page_evidence:course_fee",
+                },
+            ))
+
+    if not candidates:
+        return None
+    # Pick the latest academic year (tie-break: earliest matching sentence in that year)
+    max_year = max(c[0] for c in candidates)
+    best_year_cands = [c for c in candidates if c[0] == max_year]
+    # If distinct amounts exist for the exact same latest year on a central page, refuse ambiguity
+    distinct_amounts = {c[2]["international_fee"] for c in best_year_cands}
+    if is_central and len(distinct_amounts) > 1:
+        return None
+    best_year_cands.sort(key=lambda c: c[1])
+    return best_year_cands[0][2]
+
+
+def extract_verified_ielts(
+    page_text: str,
+    url: str,
+    *,
+    course_name: str = "",
+    degree_level: str = "",
+    is_central: bool = False,
+) -> dict[str, Any] | None:
+    """Extract verified IELTS overall + component bands from decoded full page text.
+
+    Handles both inline band floors (``no element below 5.5``) and adjacent
+    sentences, plus named-skill overrides (e.g. ``7.0 in writing``).
+    """
+    if not page_text or not url or not re.search(r"\bIELTS\b", page_text, re.I):
+        return None
+    sentences = _split_sentences(page_text)
+    matches: list[dict[str, Any]] = []
+
+    for idx, sent in enumerate(sentences):
+        if not re.search(r"\bIELTS\b", sent, re.I):
+            continue
+        if is_central and not _award_compatible(sent, course_name, degree_level):
+            prev = sentences[idx - 1] if idx > 0 else ""
+            if not _award_compatible(prev, course_name, degree_level):
+                continue
+        # Combine with next sentence if it specifies band floors without repeating "IELTS"
+        nxt = sentences[idx + 1] if idx + 1 < len(sentences) else ""
+        use_nxt = bool(
+            nxt
+            and not re.search(r"\bIELTS\b", nxt, re.I)
+            and re.search(r"\b(?:element|band|component|skill|listening|reading|writing|speaking)\b", nxt, re.I)
+        )
+        window = f"{sent} {nxt}".strip() if use_nxt else sent
+
+        overall: float | None = None
+        for pat in _IELTS_OVERALL_PATTERNS:
+            m = pat.search(sent)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if _valid_ielts(val):
+                        overall = val
+                        break
+                except ValueError:
+                    continue
+        if overall is None:
+            continue
+
+        # Check all-band floor ("no element below X", "minimum X in each component")
+        floor_val: float | None = None
+        for fpat in _IELTS_ALL_BAND_FLOOR_PATTERNS:
+            fm = fpat.search(window)
+            if fm:
+                try:
+                    fv = float(fm.group(1))
+                    if _valid_ielts(fv) and fv <= overall:
+                        floor_val = fv
+                        break
+                except ValueError:
+                    continue
+
+        bands: dict[str, float | None] = {
+            f"ielts_{sk}": floor_val for sk in _SKILLS
+        }
+        # Named-skill overrides (e.g. "minimum 6.5 in writing")
+        for sk in _SKILLS:
+            for npat in _NAMED_SKILL_PATTERNS[sk]:
+                nm = npat.search(window)
+                if nm:
+                    try:
+                        nv = float(nm.group(1))
+                        if _valid_ielts(nv) and nv <= overall:
+                            bands[f"ielts_{sk}"] = nv
+                            break
+                    except ValueError:
+                        continue
+
+        has_all_bands = all(bands[f"ielts_{sk}"] is not None for sk in _SKILLS)
+        matches.append({
+            "ielts_overall": overall,
+            **bands,
+            "overall_only": not has_all_bands,
+            "source_url": url,
+            "snippet": window[:500],
+            "source": "central" if is_central else "course",
+            "method": "central_english_page" if is_central else "full_page_evidence:course_ielts",
+        })
+
+    if not matches:
+        return None
+    # Prefer a match that includes full component bands over an overall-only mention
+    full_band_matches = [m for m in matches if not m["overall_only"]]
+    if full_band_matches:
+        return full_band_matches[0]
+    return matches[0]
+
+
+def discover_central_links_from_html(raw_html: str, page_url: str) -> dict[str, list[str]]:
+    """Find official same-domain central English & international fee links on a page."""
+    out: dict[str, list[str]] = {"english": [], "fees": []}
+    if not raw_html or not page_url:
+        return out
+    base_host = (urlsplit(page_url).hostname or "").lower().removeprefix("www.")
+    if not base_host:
+        return out
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        abs_url = urljoin(page_url, href).split("#")[0]
+        parsed = urlsplit(abs_url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        if parsed.scheme != "https" or host != base_host or parsed.path.lower().endswith(".pdf"):
+            continue
+        label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
+        path_l = parsed.path.lower()
+        if (re.search(r"english.*(?:language|requirement)|ielts", label)
+                or re.search(r"english[-_]?(?:language|requirement)", path_l)):
+            if abs_url not in out["english"]:
+                out["english"].append(abs_url)
+        if (re.search(r"(?:international|overseas).*(?:fee|tuition)|tuition\s+fees?", label)
+                or re.search(r"(?:international|tuition)[-_]?fees?", path_l)):
+            if abs_url not in out["fees"]:
+                out["fees"].append(abs_url)
+    return out

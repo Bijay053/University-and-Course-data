@@ -10,10 +10,12 @@ from bs4 import BeautifulSoup
 
 from .application_central import (
     extract_central_english_for_level,
+    extract_ielts_subbands_from_text,
     extract_table_fee_evidence,
     has_international_fee_table,
     infer_course_level_and_awards,
     verify_central_english,
+    verify_central_english_subbands,
     verify_central_fee,
     verify_central_intakes,
     verify_central_international_eligibility,
@@ -1256,13 +1258,35 @@ def _evaluate(
                 evidence["ielts_overall"] = [{"value": english, "snippet": english, "source_url": url, "promoted": True}]
                 promoted.add("ielts_overall")
                 break
+    _course_has_overall = bool(ov_val and english and re.search(ov_pat, english))
+    _course_subbands = (
+        extract_ielts_subbands_from_text(english, float(ov_val))
+        if _course_has_overall
+        else {}
+    )
+    _central_subbands_verified: dict[str, float] = {}
     if ov_val and central_sources:
-        _need_central_eng = (not english) or (
-            any(values.get("ielts_" + p) is not None for p in ("listening", "reading", "writing", "speaking"))
-            and len({float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", english)}) <= 1
-        )
-        if _need_central_eng:
-            c_eng_ev, central_eng_text = verify_central_english(central_sources, home or url, values, page_text)
+        if _course_has_overall and not _course_subbands:
+            # Course page publishes its own IELTS overall score without component sub-bands:
+            # pair the course-owned overall with verified central UG/PG sub-band floors.
+            c_sub_ev, c_bands, c_sub_text = verify_central_english_subbands(
+                central_sources, home or url, values, page_text,
+            )
+            if c_sub_ev is not None and c_bands:
+                _central_subbands_verified = c_bands
+                central_eng_text = c_sub_text
+                english = f"{english} | {c_sub_ev['value']}"
+                evidence.setdefault("ielts_overall", []).append(c_sub_ev)
+                promoted.add("ielts_overall")
+                for _part, _bval in c_bands.items():
+                    if values.get(f"ielts_{_part}") is None:
+                        resolved_updates[f"ielts_{_part}"] = _bval
+                if "eligibility_unconfirmed" in reasons and not excluded:
+                    reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
+        elif not _course_has_overall:
+            c_eng_ev, central_eng_text = verify_central_english(
+                central_sources, home or url, values, page_text, course_has_overall=False,
+            )
             if c_eng_ev is not None:
                 english = c_eng_ev["value"]
                 evidence["ielts_overall"] = [c_eng_ev]
@@ -1271,21 +1295,36 @@ def _evaluate(
                     reasons = [r for r in reasons if r != "eligibility_unconfirmed"]
     if not ov_val or not re.search(ov_pat, english):
         reasons.append("english_unconfirmed")
+    elif _central_subbands_verified:
+        # Course-page overall + central sub-band floors already verified (including
+        # exact match for every populated candidate sub-band).
+        pass
     else:
         _ielts_m = re.search(r"\bielts\b", english, re.I)
         _ielts_clause = english[_ielts_m.start():] if _ielts_m else english
         published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", _ielts_clause)}
         if not published_scores:
             published_scores = {float(s) for s in re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", english)}
-        bands = [values.get("ielts_" + part) for part in ("listening", "reading", "writing", "speaking")]
-        if published_scores - {float(ov_val)}:
+        _part_names = ("listening", "reading", "writing", "speaking")
+        bands = [values.get("ielts_" + part) for part in _part_names]
+        _parsed_bands = _course_subbands or extract_ielts_subbands_from_text(_ielts_clause, float(ov_val))
+        if _parsed_bands and any(b is not None for b in bands):
+            # Course page (or verified central block) explicitly specifies sub-band floors:
+            # every populated candidate sub-band must match the parsed floor for that skill.
+            _bands_ok = all(
+                b is None or (part in _parsed_bands and abs(float(b) - _parsed_bands[part]) < 1e-6)
+                for part, b in zip(_part_names, bands)
+            )
+            if not _bands_ok:
+                reasons.append("english_unconfirmed")
+        elif published_scores - {float(ov_val)}:
             if "ielts_overall" not in promoted:
                 _b_pat = re.escape(f"{float(bands[0] or 0):g}")
                 if (any(b is None for b in bands)
                         or not re.search(
                             rf"(?:\bno\s+(?:individual\s+)?(?:element|band|component|skill|section|sub[- ]?(?:score|test)).*?"
                             rf"(?:below|less\s+than|lower\s+than|under)\s*{_b_pat}(?!\d|\.\d)"
-                            rf"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than)\s*"
+                            rf"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than|not\s+less\s+than)\s*"
                             rf"{_b_pat}(?!\d|\.\d)\s*(?:in\s+(?:each|every|all)\b)?"
                             rf"|\bminimum\s+(?:element|band|component)\s*{_b_pat}(?!\d|\.\d))",
                             english, re.I,
@@ -1300,7 +1339,6 @@ def _evaluate(
             # "IELTS 7.0 overall (including 7.0 in academic writing)"), allow
             # populated bands that equal ov_val and are explicitly named in the
             # IELTS clause.
-            _part_names = ("listening", "reading", "writing", "speaking")
             _all_equal_ov = all(b is None or float(b) == float(ov_val) for b in bands)
             _named_ok = bool(re.search(
                 r"\b(?:each|every|all\s+(?:four\s+)?(?:components?|elements?|bands?|skills?)|"
@@ -1382,16 +1420,37 @@ def _evaluate(
             )
             _intl_closed = bool(intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1]))
             if not (_fee_has_disallowed_kind or _fee_yr_conflict or _intl_closed):
-                reasons = [r for r in reasons if r != "fee_unconfirmed"]
-                tbc_fields.append("fee")
-                resolved_updates["international_fee"] = None
-                resolved_updates["fee_term"] = "TBC by university"
-                evidence["international_fee"] = [{
-                    "value": "TBC by university",
-                    "snippet": "International tuition fee TBC by university (checked course and central fees pages)",
-                    "source_url": url,
-                    "promoted": True,
-                }]
+                from .full_page_evidence import extract_latest_international_fee
+                _fp_fee = extract_latest_international_fee(
+                    page_text, url,
+                    course_name=str(values.get("course_name") or name or ""),
+                    degree_level=str(values.get("degree_level") or ""),
+                )
+                if _fp_fee is not None:
+                    reasons = [r for r in reasons if r != "fee_unconfirmed"]
+                    resolved_updates["international_fee"] = _fp_fee["international_fee"]
+                    resolved_updates["currency"] = _fp_fee["currency"]
+                    resolved_updates["fee_term"] = _fp_fee["fee_term"]
+                    if _fp_fee.get("fee_year"):
+                        resolved_updates["fee_year"] = _fp_fee["fee_year"]
+                    evidence["international_fee"] = [{
+                        "value": str(_fp_fee["international_fee"]),
+                        "snippet": _fp_fee["snippet"],
+                        "source_url": _fp_fee["source_url"],
+                        "source": _fp_fee["source"],
+                        "promoted": True,
+                    }]
+                else:
+                    reasons = [r for r in reasons if r != "fee_unconfirmed"]
+                    tbc_fields.append("fee")
+                    resolved_updates["international_fee"] = None
+                    resolved_updates["fee_term"] = "TBC by university"
+                    evidence["international_fee"] = [{
+                        "value": "TBC by university",
+                        "snippet": "International tuition fee TBC by university (checked course and central fees pages)",
+                        "source_url": url,
+                        "promoted": True,
+                    }]
 
         # Intake: mark TBC when unpublished on course & central pages (never override explicit structured conflict).
         if "intake_unconfirmed" in reasons:
@@ -1417,37 +1476,57 @@ def _evaluate(
                 "promoted": True,
             }]
 
-        # English: use university's central English requirement for level (UG/PG + bands) first;
-        # only mark TBC if none published on course or central English page.
+        # English: use university's central English requirement for level (UG/PG + bands) first
+        # when the course page has no course-owned IELTS overall; never overwrite a course-owned
+        # exception with a different central default.
         if "english_unconfirmed" in reasons:
-            _central_eng_default = (
-                extract_central_english_for_level(central_sources, home or url, values, page_text)
-                if central_sources
-                else None
+            from .full_page_evidence import extract_verified_ielts
+            _fp_ielts = extract_verified_ielts(
+                page_text, url,
+                course_name=str(values.get("course_name") or name or ""),
+                degree_level=str(values.get("degree_level") or ""),
             )
-            if _central_eng_default is not None:
+            if _fp_ielts is not None:
                 reasons = [r for r in reasons if r != "english_unconfirmed"]
                 for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                    if _ek in _central_eng_default:
-                        resolved_updates[_ek] = _central_eng_default[_ek]
-                _central_ev = dict(_central_eng_default["evidence"])
-                _central_ev["source"] = "central"
-                evidence["ielts_overall"] = [_central_ev]
+                    resolved_updates[_ek] = _fp_ielts.get(_ek)
+                evidence["ielts_overall"] = [{
+                    "value": str(_fp_ielts["ielts_overall"]),
+                    "snippet": _fp_ielts["snippet"],
+                    "source_url": _fp_ielts["source_url"],
+                    "source": _fp_ielts["source"],
+                    "promoted": True,
+                }]
             else:
-                _has_structured_eng_conflict = bool(
-                    english and "ielts_overall" not in promoted and ov_val is not None
+                _central_eng_default = (
+                    extract_central_english_for_level(central_sources, home or url, values, page_text)
+                    if (central_sources and not _course_has_overall)
+                    else None
                 )
-                if not _has_structured_eng_conflict:
+                if _central_eng_default is not None:
                     reasons = [r for r in reasons if r != "english_unconfirmed"]
-                    tbc_fields.append("english")
                     for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                        resolved_updates[_ek] = None
-                    evidence["ielts_overall"] = [{
-                        "value": "TBC by university",
-                        "snippet": "English requirement TBC by university (checked course and central English pages)",
-                        "source_url": url,
-                        "promoted": True,
-                    }]
+                        if _ek in _central_eng_default:
+                            resolved_updates[_ek] = _central_eng_default[_ek]
+                    _central_ev = dict(_central_eng_default["evidence"])
+                    _central_ev["source"] = "central"
+                    evidence["ielts_overall"] = [_central_ev]
+                else:
+                    _has_structured_eng_conflict = bool(
+                        _course_has_overall
+                        or (english and "ielts_overall" not in promoted and ov_val is not None)
+                    )
+                    if not _has_structured_eng_conflict:
+                        reasons = [r for r in reasons if r != "english_unconfirmed"]
+                        tbc_fields.append("english")
+                        for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                            resolved_updates[_ek] = None
+                        evidence["ielts_overall"] = [{
+                            "value": "TBC by university",
+                            "snippet": "English requirement TBC by university (checked course and central English pages)",
+                            "source_url": url,
+                            "promoted": True,
+                        }]
 
     # Preserve every confirmed/promoted source candidate (including official central page URLs).
     flat = {k: {"source_url": (v[0].get("source_url") if v else None) or url,
