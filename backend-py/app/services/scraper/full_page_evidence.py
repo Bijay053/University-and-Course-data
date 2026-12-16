@@ -225,7 +225,12 @@ _MONTH_NAMES: tuple[str, ...] = (
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 )
-_MONTH_RE = re.compile(r"\b(" + "|".join(_MONTH_NAMES) + r")\b", re.I)
+# Match all month names case-insensitively EXCEPT "May", which must be capitalized
+# (or ALL-CAPS "MAY") so the English modal verb "may" ("may also be eligible to apply")
+# is never misclassified as an intake month.
+_MONTH_RE = re.compile(
+    r"\b(?:(?i:January|February|March|April|June|July|August|September|October|November|December)|May|MAY)\b"
+)
 _NON_INTAKE_CONTEXT_RE = re.compile(
     r"\b(?:deadline|closing\s+date|apply\s+by|open\s+day|graduation|exam\s+board|award\s+board|"
     r"published\s+in|updated\s+in|last\s+reviewed|ucas\s+equal\s+consideration)\b",
@@ -268,13 +273,35 @@ def extract_full_time_duration(page_text: str, url: str, *, course_name: str = "
                     "source": "course",
                     "method": "full_page_evidence:course_duration",
                 }
+    # Fallback: adjacent lines where "Full-time:" is on one line and "Around 13 months" on the next
+    lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+    for idx, ln in enumerate(lines[:-1]):
+        if re.fullmatch(r"full[- ]?time\s*[:\-]?", ln, re.I):
+            combined = f"{ln} {lines[idx + 1]}"
+            for pat in patterns:
+                m = pat.search(combined)
+                if m:
+                    val = float(m.group(1))
+                    unit = m.group(2).rstrip("s").title()
+                    months = val * (12.0 if unit == "Year" else 1.0 if unit == "Month" else 12.0 / 52.0)
+                    if 3.0 <= months <= 96.0:
+                        if course_name and has_placement_year_variant(course_name) and not re.search(r"placement|sandwich", combined, re.I):
+                            val, unit = expected_placement_duration(val, unit, course_name)
+                        return {
+                            "duration": val,
+                            "duration_term": unit,
+                            "source_url": url,
+                            "snippet": combined[:500],
+                            "source": "course",
+                            "method": "full_page_evidence:course_duration",
+                        }
     return None
 
 
 def _months_in_text(text: str) -> list[str]:
     found: list[str] = []
     for m in _MONTH_RE.finditer(text or ""):
-        canon = m.group(1).title()
+        canon = m.group(0).title()
         if canon not in found:
             found.append(canon)
     return found
