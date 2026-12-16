@@ -23,7 +23,7 @@ def _sample_xlsx_bytes() -> bytes:
     ws.append(["Type", "Mode of Study", "Award", "Description", "Fee £"])
     ws.append(["Undergraduate", "Full time", "Pre-Masters", "Pre-Masters in Business", 15300])
     ws.append(["Postgraduate", "Full time", "MPhil & PhD", "MPhil & PhD per annum", 18400])
-    ws.append(["Postgraduate", "Full time", "Masters Degree", "MA, MSc, MBA, MRes", 18400])
+    ws.append(["Postgraduate", "Full time", "Masters Degree", "MA / MSc\xa0/ MBA / LLM / MRes (see exceptions)", 18400])
     ws.append(["Postgraduate", "Full time", "Masters Degree", "MSc Physician Associate - per annum", 23100])
     ws.append(["Postgraduate", "Full time", "PGCE", "PGCE", 18400])
     ws.append(["Postgraduate", "Part time", "MPhil & PhD", "MPhil & PhD per annum", 9200])

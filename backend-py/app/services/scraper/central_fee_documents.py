@@ -235,7 +235,14 @@ def match_course_in_fee_rows(
             if fam_key in _award_families(f"{row.get('award', '')} {row.get('description', '')}")
             and not (
                 fam_key == "masters"
-                and len(_norm_tokens(row.get("description", "")) - {"ma", "msc", "mba", "mres", "llm", "standard", "taught", "masters", "master"}) >= 2
+                and len(
+                    _norm_tokens(row.get("description", ""))
+                    - {
+                        "ma", "msc", "mba", "mres", "llm", "march", "mfa", "mph",
+                        "standard", "taught", "masters", "master", "see", "exception",
+                        "exceptions", "programme", "programmes", "program", "programs",
+                    }
+                ) >= 2
                 and len(c_tokens & _norm_tokens(row.get("description", ""))) < 2
             )
         ]
