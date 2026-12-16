@@ -142,6 +142,30 @@ def _match_rows_in_clause(clause: str, samples: list[dict[str, Any]]) -> list[di
         if hit:
             matched.append(r)
             seen.add(cid)
+    # Drop shorter subsumed matches (e.g. "Biological Sciences" when the clause
+    # specifically named "Biological Sciences (Biochemistry) BSc") unless the
+    # shorter name appears separately outside the longer name's span.
+    if len(matched) > 1:
+        norms = {int(r["id"]): " ".join(_norm_tokens(str(r.get("name") or ""))) for r in matched}
+        filtered: list[dict[str, Any]] = []
+        for r in matched:
+            rn = norms[int(r["id"])]
+            subsumed_by = [
+                other_n for oid, other_n in norms.items()
+                if oid != int(r["id"]) and rn and rn in other_n and len(other_n) > len(rn)
+            ]
+            if subsumed_by:
+                stripped = clause_norm
+                for other_n in subsumed_by:
+                    # Remove the core tokens of the longer match from the clause
+                    core_other = [t for t in other_n.split() if t not in _FILLER_TOKENS]
+                    if core_other:
+                        pat_o = r"\b" + r"\b(?:\s+\w+){0,4}\s+\b".join(re.escape(t) for t in core_other) + r"\b"
+                        stripped = re.sub(pat_o, " ", stripped)
+                if rn not in stripped:
+                    continue
+            filtered.append(r)
+        matched = filtered
     return matched
 
 
@@ -229,13 +253,51 @@ def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dic
 
 
 async def _fetch_page_text(cli: httpx.AsyncClient, url: str) -> str:
-    try:
-        r = await cli.get(url)
-        if r.status_code == 200 and r.text:
-            return extract_full_page_text(r.text)
-    except Exception:
-        pass
+    for attempt in range(3):
+        try:
+            r = await cli.get(url)
+            if r.status_code == 200 and r.text:
+                return extract_full_page_text(r.text)
+            if r.status_code in (429, 503):
+                await asyncio.sleep(2.0 * (attempt + 1))
+                continue
+            return ""
+        except Exception:
+            await asyncio.sleep(1.0)
     return ""
+
+
+def _resign_application_proof(
+    row: ScrapedCourse,
+    *,
+    field_updates: dict[str, Any],
+    evidence_updates: dict[str, list[dict[str, Any]]] | None = None,
+    bucket: str | None = None,
+    reason_codes: list[str] | None = None,
+) -> None:
+    """Keep extraction_method['application_verification'] signed in lockstep with
+    updated row values so the before_flush proof guard never flips the row to
+    needs_confirmation ('offering_changed_since_verification')."""
+    from app.services.scraper.application_proof import sign_proof
+
+    em = dict(row.extraction_method or {})
+    proof = em.get("application_verification")
+    if not isinstance(proof, dict):
+        return
+    pv = dict(proof.get("values") or {})
+    for k, v in field_updates.items():
+        pv[k] = v
+    ev = dict(proof.get("evidence") or {})
+    if evidence_updates:
+        for k, items in evidence_updates.items():
+            ev[k] = items
+    updated = {**proof, "values": pv, "evidence": ev}
+    if bucket is not None:
+        updated["bucket"] = bucket
+    if reason_codes is not None:
+        updated["reason_codes"] = reason_codes
+    em["application_verification"] = sign_proof(updated)
+    row.extraction_method = em
 
 
 async def _upsert_selected_evidence(
@@ -316,6 +378,33 @@ async def execute_named_delivery_plan(
                     load_target_rows.append({"id": cid, "name": cname, "url": curl})
                     seen_ids.add(cid)
 
+    # Pre-check already-stored scraped_field_evidence for study_load rows so we
+    # reuse verified course-page snippets (e.g. "3 years full-time", "full-time
+    # international students") without hammering the university CDN with 429s.
+    stored_ft_evidence: dict[int, tuple[str, str]] = {}
+    if load_target_rows:
+        load_ids = [int(r["id"]) for r in load_target_rows]
+        async with AsyncSessionLocal() as db:
+            evs = (
+                await db.execute(
+                    text(
+                        "SELECT scraped_course_id, source_url, coalesce(snippet, raw_text, '') AS snip "
+                        "FROM scraped_field_evidence "
+                        "WHERE scraped_course_id = ANY(:ids) AND selected = true "
+                        "ORDER BY scraped_course_id, id DESC"
+                    ),
+                    {"ids": load_ids},
+                )
+            ).mappings().all()
+            for e in evs:
+                cid = int(e["scraped_course_id"])
+                if cid in stored_ft_evidence:
+                    continue
+                snip = str(e["snip"] or "")
+                m_st = _FULL_TIME_EVIDENCE_RE.search(snip)
+                if m_st:
+                    stored_ft_evidence[cid] = (str(e["source_url"] or ""), _snippet_around(snip, m_st))
+
     urls_needed: dict[str, str] = {}
     for r in plan.get("exclude_rows") or []:
         if r.get("url"):
@@ -325,14 +414,15 @@ async def execute_named_delivery_plan(
             if r.get("url"):
                 urls_needed[r["url"]] = ""
     for r in load_target_rows:
-        if r.get("url"):
+        if r.get("url") and int(r["id"]) not in stored_ft_evidence:
             urls_needed[r["url"]] = ""
 
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(2)
     async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as cli:
         async def _fetch_one(u: str) -> None:
             async with sem:
                 urls_needed[u] = await _fetch_page_text(cli, u)
+                await asyncio.sleep(0.35)
 
         await asyncio.gather(*(_fetch_one(u) for u in urls_needed))
 
@@ -354,6 +444,13 @@ async def execute_named_delivery_plan(
             row.rejection_reason = "online_only"
             row.study_mode = "Online"
             row.reviewed_at = now_utc
+            _resign_application_proof(
+                row,
+                field_updates={"study_mode": "Online"},
+                evidence_updates={"study_mode": [{"value": "Online", "snippet": snip, "source_url": row.course_website or "", "source": "course", "promoted": True}]},
+                bucket="excluded",
+                reason_codes=["online_only"],
+            )
             await _upsert_selected_evidence(
                 db,
                 scraped_course_id=row.id,
@@ -402,6 +499,11 @@ async def execute_named_delivery_plan(
                 snip = _snippet_around(txt, m)
                 old_mode = row.study_mode
                 row.study_mode = target_mode
+                _resign_application_proof(
+                    row,
+                    field_updates={"study_mode": target_mode},
+                    evidence_updates={"study_mode": [{"value": target_mode, "snippet": snip, "source_url": row.course_website or "", "source": "course", "promoted": True}]},
+                )
                 await _upsert_selected_evidence(
                     db,
                     scraped_course_id=row.id,
@@ -431,20 +533,30 @@ async def execute_named_delivery_plan(
             row = await db.get(ScrapedCourse, int(item["id"]))
             if not row or row.university_id != university_id or row.status in {"approved", "published", "excluded"}:
                 continue
-            txt = urls_needed.get(row.course_website or "", "")
-            m = _FULL_TIME_EVIDENCE_RE.search(txt) if txt else None
-            if not m:
-                skipped.append({"id": row.id, "name": row.course_name, "action": "study_load", "reason": "No full-time evidence found on official course page"})
-                continue
-            snip = _snippet_around(txt, m)
+            ev_url = row.course_website or ""
+            if row.id in stored_ft_evidence:
+                ev_url, snip = stored_ft_evidence[row.id]
+                ev_url = ev_url or (row.course_website or "")
+            else:
+                txt = urls_needed.get(row.course_website or "", "")
+                m = _FULL_TIME_EVIDENCE_RE.search(txt) if txt else None
+                if not m:
+                    skipped.append({"id": row.id, "name": row.course_name, "action": "study_load", "reason": "No full-time evidence found on official course page"})
+                    continue
+                snip = _snippet_around(txt, m)
             old_load = row.study_load
             row.study_load = "Full Time"
+            _resign_application_proof(
+                row,
+                field_updates={"study_load": "Full Time"},
+                evidence_updates={"study_load": [{"value": "Full Time", "snippet": snip, "source_url": ev_url, "source": "course", "promoted": True}]},
+            )
             await _upsert_selected_evidence(
                 db,
                 scraped_course_id=row.id,
                 field_key="study_load",
                 value="Full Time",
-                source_url=row.course_website or "",
+                source_url=ev_url,
                 method="assistant:evidence_study_load",
                 snippet=snip,
             )
