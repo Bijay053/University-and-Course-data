@@ -614,6 +614,11 @@ async def investigate(thread_id: str, turn_id: str):
                 await assistant_eligibility.run(
                     service, thread_id, turn_id, run_id, ctx, requested["content"])
                 return
+            from app.services.assistant_named_delivery_actions import handle as handle_named_delivery, parse_named_delivery_plan
+            _named_ctx = await context(claimed_thread.job_id, provider_wide=True)
+            if parse_named_delivery_plan(requested["content"], _named_ctx.get("samples") or []):
+                if await handle_named_delivery(service, thread_id, turn_id, run_id, _named_ctx, requested["content"]):
+                    return
             from app.services.assistant_online_exclusion import intent as online_exclusion_intent
             from app.services.assistant_delivery_review import linked_delivery_question, handle_linked_delivery_question
             if linked_delivery_question(requested["content"]):

@@ -27,6 +27,32 @@ field_key = "study_mode"
 # describe overseas-student delivery as "Onshore - required to attend
 # on campus"). "% online" appearing alongside any on-campus signal is a
 # Blended marker even without the literal word "blended".
+# Explicit primary online / distance-learning programme declarations.
+# Checked BEFORE Blended heuristics so an online/distance programme that
+# mentions a single residential / face-to-face block or "flexible" study
+# is classified as Online (not Blended) and excluded for international visas.
+_PRIMARY_ONLINE_DISTANCE_RE = re.compile(
+    r"\b(?:"
+    r"(?:is\s+)?delivered\s+(?:primarily|mainly|predominantly|entirely|wholly|fully|100%)\s+"
+    r"(?:online|(?:through|via|by)\s+distance\s+learning)"
+    r"|primarily\s+(?:through|via|by)\s+distance\s+learning"
+    r"|flexible\s+online\s+(?:program(?:me)?|course|degree|masters?)"
+    r"|online\s+distance\s+learning\s+(?:program(?:me)?|course|degree)"
+    r"|(?:100%|fully|entirely|wholly)\s+online\s+(?:program(?:me)?|course|degree|delivery|study)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Teaching-method / VLE context where "blended" or "online lectures/sessions"
+# describes classroom pedagogy on an on-campus course rather than Blended delivery.
+_TEACHING_BLENDED_CONTEXT_RE = re.compile(
+    r"\b(?:some\s+sessions\s+may\s+be\s+delivered\s+as\s+blended|"
+    r"blended\s+learning\s+via\s+platforms?|blended\s+delivery\s+of\s+these\s+semesters|"
+    r"intensive\s+preparation\s+and\s+blended\s+delivery|"
+    r"(?:lectures|seminars|workshops|practical\s+activities)\s*,\s*blended\s+learning)\b",
+    re.IGNORECASE,
+)
+
 _MODE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -36,12 +62,14 @@ _MODE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             # for all 24 staged courses. Require an explicit delivery
             # noun to follow the keyword (delivery / mode / format /
             # program / programme) so generic uses don't fire. Multi-mode
-            # combos ("On Campus and Online") are still authoritative on
-            # their own — those phrases only ever describe course delivery.
+            # combos ("On Campus and Online") are still authoritative ONLY
+            # when not modifying teaching nouns ("on-campus and online lectures").
             r"\b(blended|hybrid|mixed[\s\-]?mode)[\s\-]+"
             r"(delivery|mode|format|program(?:me)?)\b|"
-            r"\bon[\s\-]?campus\s+(?:and|&)\s+online\b|"
-            r"\bonline\s+(?:and|&)\s+on[\s\-]?campus\b",
+            r"\bon[\s\-]?campus\s+(?:and|&)\s+online\b"
+            r"(?!\s+(?:lectures?|sessions?|seminars?|tutorials?|workshops?|resources?|materials?|activities|support|classes|learning|teaching))|"
+            r"\bonline\s+(?:and|&)\s+on[\s\-]?campus\b"
+            r"(?!\s+(?:lectures?|sessions?|seminars?|tutorials?|workshops?|resources?|materials?|activities|support|classes|learning|teaching))",
             re.IGNORECASE,
         ),
         "Blended",
@@ -639,6 +667,12 @@ def classify_study_mode(
             end = min(len(plain), label_match.end() + 20)
             return canonical, plain[start:end].strip(), 0.7
 
+    prim_online = _PRIMARY_ONLINE_DISTANCE_RE.search(plain)
+    if prim_online:
+        start = max(0, prim_online.start() - 60)
+        end = min(len(plain), prim_online.end() + 80)
+        return "Online", plain[start:end].strip(), 0.95
+
     pct = _PERCENT_ONLINE_RE.search(plain)
     if pct and _ON_CAMPUS_RE.search(plain):
         start = max(0, pct.start() - 60)
@@ -648,6 +682,10 @@ def classify_study_mode(
     for i, (pattern, label) in enumerate(_MODE_PATTERNS):
         m = pattern.search(plain)
         if m:
+            if label == "Blended":
+                ctx_win = plain[max(0, m.start() - 80) : min(len(plain), m.end() + 80)]
+                if _TEACHING_BLENDED_CONTEXT_RE.search(ctx_win):
+                    continue
             start = max(0, m.start() - 30)
             # PR-5 Bug 2: bare-`\bonline\b` is the last pattern and is
             # the noisy one — drop confidence so location/PDF signals

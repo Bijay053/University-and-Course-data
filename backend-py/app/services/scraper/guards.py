@@ -901,6 +901,22 @@ def is_confirmed_host_online_only_page(
     except Exception:
         return False
 
+    # Generic primary online / distance-learning programme exclusion:
+    # Courses explicitly described as an online programme or delivered primarily
+    # through distance learning are ineligible for international on-campus study
+    # even when a short residential / single face-to-face block is mentioned.
+    if re.search(
+        r"\b(?:"
+        r"(?:is\s+)?delivered\s+(?:primarily|mainly|predominantly|entirely|wholly|fully|100%)\s+"
+        r"(?:online|(?:through|via|by)\s+distance\s+learning)"
+        r"|primarily\s+(?:through|via|by)\s+distance\s+learning"
+        r"|flexible\s+online\s+(?:program(?:me)?|course|degree|masters?)"
+        r"|online\s+distance\s+learning\s+(?:program(?:me)?|course|degree)"
+        r")\b",
+        page_text,
+    ):
+        return True
+
     mandatory_in_person = bool(
         re.search(
             r"\b(?:must|will|need(?:ed)?\s+to|required\s+to|"
@@ -1662,6 +1678,13 @@ _BLOCK_URL_LAST_SEGMENTS: dict[str, str] = {
     "online-courses":           "category_landing_page_url_block",
     "double-degrees":           "category_landing_page_url_block",
     "new-degrees":              "category_landing_page_url_block",
+    "stem":                     "category_landing_page_url_block",
+    "foundationyear":           "category_landing_page_url_block",
+    "foundation-year":          "category_landing_page_url_block",
+    "foundation-years":         "category_landing_page_url_block",
+    "foundation-courses":       "category_landing_page_url_block",
+    "foundation-programmes":    "category_landing_page_url_block",
+    "foundation-programs":      "category_landing_page_url_block",
     "english-language-programs": "pathway_page",
     # NOTE: "english-language" (bare slug) intentionally NOT here.
     # The path-based patterns /english-language-programs and

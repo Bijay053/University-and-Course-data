@@ -1,0 +1,532 @@
+"""Generic Scrape Assistant actions for evidence-backed named-row exclusions,
+study_mode updates, and study_load backfills.
+
+Handles single or compound user prompts such as:
+- EXCLUDE <course A> and <course B> (online / distance delivery)
+- set study_mode On Campus on <course C>, <course D>
+- set study_load Full Time on pending rows with null study_load from evidence
+
+Never touches approved/published rows. Always verifies live official course-page
+evidence before mutating any row, persists selected scraped_field_evidence and
+CourseAuditLog entries, and returns an itemized old -> new + evidence report.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urldefrag, urlsplit
+
+import httpx
+from sqlalchemy import select, text
+
+from app.database import AsyncSessionLocal
+from app.models import ScrapedCourse
+from app.models.audit import CourseAuditLog
+from app.services.scraper.full_page_evidence import extract_full_page_text
+
+_PRIMARY_ONLINE_RE = re.compile(
+    r"\b(?:"
+    r"(?:is\s+)?delivered\s+(?:primarily|mainly|predominantly|entirely|wholly|fully|100%)\s+"
+    r"(?:online|(?:through|via|by)\s+distance\s+learning)"
+    r"|primarily\s+(?:through|via|by)\s+distance\s+learning"
+    r"|flexible\s+online\s+(?:program(?:me)?|course|degree|masters?)"
+    r"|online\s+distance\s+learning\s+(?:program(?:me)?|course|degree)"
+    r"|(?:100%|fully|entirely|wholly)\s+online\s+(?:program(?:me)?|course|degree|delivery|study)"
+    r"|distance\s+learning\s+(?:program(?:me)?|course|degree)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ON_CAMPUS_EVIDENCE_RE = re.compile(
+    r"\b(?:"
+    r"supervise\s+you\s+on\s+campus"
+    r"|on[\s\-]?campus\s+(?:and\s+online\s+)?(?:lectures?|seminars?|workshops?|labs?|teaching|study|classes|delivery)"
+    r"|start\s+date\s+and\s+location\s*[:\-]?\s*[^\n.]{3,60}"
+    r"|taught\s+(?:on[\s\-]?campus|at\s+our\s+[^\n.]{3,40}\s+campus)"
+    r"|campus\s*[:\-]\s*[A-Z][a-zA-Z\s]{2,40}"
+    r"|practical\s+(?:laboratory|clinical|activities|placements?)"
+    r"|face[\s\-]?to[\s\-]?face\s+(?:lectures?|seminars?|workshops?|teaching|sessions?)"
+    r"|in[\s\-]?person\s+(?:lectures?|seminars?|workshops?|teaching|sessions?)"
+    r"|on[\s\-]?campus"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FULL_TIME_EVIDENCE_RE = re.compile(
+    r"\b(?:"
+    r"(?:\d+(?:\.\d+)?|one|two|three|four|five|six)\s+years?\s+full[\s\-]?time"
+    r"|\d+\s+months?\s+full[\s\-]?time"
+    r"|full[\s\-]?time\s+(?:course|degree|programme|program|study|route|international\s+students?|undergraduate|postgraduate|duration|option|over\s+\w+\s+years?)"
+    r"|delivered\s+full[\s\-]?time"
+    r"|apply\s+full[\s\-]?time"
+    r"|full[\s\-]?time\s+and\s+part[\s\-]?time"
+    r"|fees\s+contents\s+full[\s\-]?time"
+    r"|study\s+full[\s\-]?time"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FILLER_TOKENS = {
+    "the", "and", "of", "in", "for", "with", "hons", "honours",
+    "bsc", "ba", "msc", "ma", "mba", "llb", "llm", "mres", "pgdip",
+    "pgcert", "pgce", "phd", "fdsc", "fda", "dit", "integrated", "masters",
+    "pre", "registration", "reg",
+}
+
+
+def _norm_tokens(value: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", (value or "").casefold()) if len(t) > 1]
+
+
+def _snippet_around(text_val: str, match: re.Match[str], before: int = 80, after: int = 120) -> str:
+    start = max(0, match.start() - before)
+    end = min(len(text_val), match.end() + after)
+    return re.sub(r"\s+", " ", text_val[start:end]).strip()[:320]
+
+
+def _match_rows_in_clause(clause: str, samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Match named pending/held rows mentioned in a clause by ID, URL, path, exact name,
+    or distinctive subject-token subset (ignoring punctuation/slashes/Hons)."""
+    if not clause or not samples:
+        return []
+    ids = {int(v) for v in re.findall(r"\b(?:row|record)\s*#?\s*(\d+)\b", clause, re.I)}
+    ids |= {int(v) for v in re.findall(r"(?<!\w)#(\d{4,})\b", clause)}
+    urls = {urldefrag(u.rstrip(".,;:)"))[0].rstrip("/") for u in re.findall(r"https?://[^\s)]+", clause)}
+    rel_paths = {
+        "/" + m.strip("/").rstrip(".,;:)").lower()
+        for m in re.findall(r"(?:(?<=[\s(\"'`])|^)/?(courses?/[a-z0-9][a-z0-9_/-]{1,})", clause, re.I)
+    }
+    clause_norm = " ".join(_norm_tokens(clause))
+    clause_tokens = set(_norm_tokens(clause))
+
+    matched: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for r in samples:
+        cid = int(r["id"])
+        if cid in seen:
+            continue
+        r_url = urldefrag(r.get("url") or "")[0].rstrip("/")
+        r_path = (urlsplit(r_url).path or "").rstrip("/").lower() if r_url else ""
+        r_name = str(r.get("name") or "")
+        r_norm = " ".join(_norm_tokens(r_name))
+
+        hit = False
+        if cid in ids or (r_url and r_url in urls) or (r_path and r_path in rel_paths):
+            hit = True
+        elif r_norm and r_norm in clause_norm:
+            hit = True
+        else:
+            # Distinctive subject tokens (strip generic award & filler words)
+            all_toks = _norm_tokens(r_name)
+            core = [t for t in all_toks if t not in _FILLER_TOKENS]
+            if len(core) >= 2 and all(t in clause_tokens for t in core):
+                # Require consecutive/near-consecutive span in clause_norm to prevent
+                # accidental cross-course token collisions.
+                pat = r"\b" + r"\b(?:\s+\w+){0,4}\s+\b".join(re.escape(t) for t in core) + r"\b"
+                if re.search(pat, clause_norm):
+                    hit = True
+            elif len(core) == 1 and len(all_toks) >= 2 and all(t in clause_tokens for t in all_toks):
+                # Single-subject-word award (e.g. "Physiotherapy (Pre-registration) MSc"
+                # written as "Physiotherapy MSc Pre-registration"): require all tokens
+                # within a tight span around the subject word.
+                subj = core[0]
+                for m_sub in re.finditer(rf"\b{re.escape(subj)}\b", clause_norm):
+                    win = clause_norm[max(0, m_sub.start() - 40) : min(len(clause_norm), m_sub.end() + 50)]
+                    win_toks = set(win.split())
+                    if all(t in win_toks for t in all_toks):
+                        hit = True
+                        break
+        if hit:
+            matched.append(r)
+            seen.add(cid)
+    return matched
+
+
+def parse_named_delivery_plan(prompt: str, samples: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Parse explicit named-row exclude, study_mode, and/or study_load actions from a prompt.
+
+    Returns None when the prompt does not request any of these actions.
+    """
+    if not prompt or re.search(
+        r"\b(?:read[- ]only|(?:only|just)\s+(?:explain|diagnose|report))\b",
+        prompt, re.I,
+    ):
+        return None
+    if not re.search(
+        r"\b(?:exclude|set\s+study_?mode|study_?mode\s+(?:to\s+)?(?:on\s+campus|blended|online)|"
+        r"set\s+study_?load|study_?load\s+(?:to\s+)?full[\s\-]?time|"
+        r"study_?load\s+(?:is\s+)?null|fill\s+(?:missing\s+)?study_?load)\b",
+        prompt, re.I,
+    ):
+        return None
+
+    # Split into directive clauses on ';' or sentence boundaries before action verbs.
+    clauses = re.split(
+        r"\s*;\s*|\.\s+(?=(?:also\b|then\b|set\b|exclude\b|mark\b|change\b|update\b|\d+\s+pending\b))",
+        prompt,
+        flags=re.I,
+    )
+
+    exclude_rows: list[dict[str, Any]] = []
+    study_mode_ops: list[tuple[str, list[dict[str, Any]]]] = []
+    fill_study_load_null = False
+    study_load_named: list[dict[str, Any]] = []
+
+    for cl in clauses:
+        cl_s = cl.strip()
+        if not cl_s:
+            continue
+        # Clause (a): Exclude named rows
+        if re.search(r"\b(?:exclude|mark\s+.{0,40}\bexcluded)\b", cl_s, re.I) and not re.search(
+            r"\b(?:extractor\s+must\s+exclude|must\s+exclude\s+courses)\b", cl_s, re.I
+        ):
+            # Take the sub-part starting at EXCLUDE if preceded by intro text
+            m_ex = re.search(r"\bexclude\b(.*)$", cl_s, re.I | re.S)
+            sub = m_ex.group(1) if m_ex else cl_s
+            rows = _match_rows_in_clause(sub, samples)
+            for r in rows:
+                if all(x["id"] != r["id"] for x in exclude_rows):
+                    exclude_rows.append(r)
+
+        # Clause (b): Set study_mode <On Campus | Blended | Online> on named rows
+        m_sm = re.search(
+            r"\b(?:set|change|update)\s+(?:the\s+)?study_?mode\s+(?:to\s+)?"
+            r"(On\s+Campus|Blended|Online)\b(.*)$",
+            cl_s, re.I | re.S,
+        )
+        if m_sm:
+            raw_mode = re.sub(r"\s+", " ", m_sm.group(1)).strip().casefold()
+            target_mode = {"on campus": "On Campus", "blended": "Blended", "online": "Online"}[raw_mode]
+            rows = _match_rows_in_clause(m_sm.group(2), samples)
+            if rows:
+                study_mode_ops.append((target_mode, rows))
+
+        # Clause (c): Set study_load Full Time (either blank-study-load pending rows or named rows)
+        if re.search(
+            r"\b(?:study_?load\s+(?:is\s+)?null|missing\s+study_?load|blank\s+study_?load|"
+            r"set\s+(?:study_?load\s+(?:to\s+)?)?full[\s\-]?time\s+from\s+evidence)\b",
+            cl_s, re.I,
+        ):
+            named = _match_rows_in_clause(cl_s, samples)
+            if named:
+                for r in named:
+                    if all(x["id"] != r["id"] for x in study_load_named):
+                        study_load_named.append(r)
+            else:
+                fill_study_load_null = True
+
+    if not exclude_rows and not study_mode_ops and not fill_study_load_null and not study_load_named:
+        return None
+    return {
+        "exclude_rows": exclude_rows,
+        "study_mode_ops": study_mode_ops,
+        "fill_study_load_null": fill_study_load_null,
+        "study_load_named": study_load_named,
+    }
+
+
+async def _fetch_page_text(cli: httpx.AsyncClient, url: str) -> str:
+    try:
+        r = await cli.get(url)
+        if r.status_code == 200 and r.text:
+            return extract_full_page_text(r.text)
+    except Exception:
+        pass
+    return ""
+
+
+async def _upsert_selected_evidence(
+    db,
+    *,
+    scraped_course_id: int,
+    field_key: str,
+    value: str,
+    source_url: str,
+    method: str,
+    snippet: str,
+) -> None:
+    await db.execute(
+        text(
+            "DELETE FROM scraped_field_evidence "
+            "WHERE scraped_course_id = :cid AND field_key = :fk AND extraction_method = :m"
+        ),
+        {"cid": scraped_course_id, "fk": field_key, "m": method},
+    )
+    await db.execute(
+        text(
+            "UPDATE scraped_field_evidence SET selected = false, decision_status = 'superseded' "
+            "WHERE scraped_course_id = :cid AND field_key = :fk"
+        ),
+        {"cid": scraped_course_id, "fk": field_key},
+    )
+    await db.execute(
+        text(
+            "INSERT INTO scraped_field_evidence "
+            "(scraped_course_id, field_key, candidate_value, normalized_value, source_url, "
+            " page_type, extraction_method, raw_text, snippet, confidence, decision_score, "
+            " validation_status, decision_status, selected) "
+            "VALUES (:cid, :fk, :val, :nval, :url, 'course', :m, :snip, :snip, 0.98, 0.98, "
+            " 'verified', 'selected', true)"
+        ),
+        {
+            "cid": scraped_course_id,
+            "fk": field_key,
+            "val": value,
+            "nval": json.dumps({field_key: value}),
+            "url": source_url,
+            "m": method,
+            "snip": snippet[:500],
+        },
+    )
+
+
+async def execute_named_delivery_plan(
+    university_id: int,
+    plan: dict[str, Any],
+    *,
+    actor_email: str = "scrape-assistant",
+) -> dict[str, Any]:
+    """Execute the parsed exclude / study_mode / study_load plan with live evidence."""
+    excluded_results: list[dict[str, Any]] = []
+    study_mode_results: list[dict[str, Any]] = []
+    study_load_results: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    # Collect all candidate row IDs to fetch live pages concurrently (bounded).
+    load_target_rows: list[dict[str, Any]] = list(plan.get("study_load_named") or [])
+    if plan.get("fill_study_load_null"):
+        async with AsyncSessionLocal() as db:
+            null_rows = (
+                await db.execute(
+                    select(ScrapedCourse.id, ScrapedCourse.course_name, ScrapedCourse.course_website)
+                    .where(
+                        ScrapedCourse.university_id == university_id,
+                        ScrapedCourse.status == "pending",
+                        (ScrapedCourse.study_load.is_(None)) | (ScrapedCourse.study_load == ""),
+                    )
+                    .order_by(ScrapedCourse.id)
+                )
+            ).all()
+            seen_ids = {r["id"] for r in load_target_rows}
+            for cid, cname, curl in null_rows:
+                if cid not in seen_ids:
+                    load_target_rows.append({"id": cid, "name": cname, "url": curl})
+                    seen_ids.add(cid)
+
+    urls_needed: dict[str, str] = {}
+    for r in plan.get("exclude_rows") or []:
+        if r.get("url"):
+            urls_needed[r["url"]] = ""
+    for _, rows in plan.get("study_mode_ops") or []:
+        for r in rows:
+            if r.get("url"):
+                urls_needed[r["url"]] = ""
+    for r in load_target_rows:
+        if r.get("url"):
+            urls_needed[r["url"]] = ""
+
+    sem = asyncio.Semaphore(8)
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as cli:
+        async def _fetch_one(u: str) -> None:
+            async with sem:
+                urls_needed[u] = await _fetch_page_text(cli, u)
+
+        await asyncio.gather(*(_fetch_one(u) for u in urls_needed))
+
+    now_utc = datetime.now(timezone.utc)
+    async with AsyncSessionLocal() as db:
+        # (a) Exclude named rows with online/distance evidence
+        for item in plan.get("exclude_rows") or []:
+            row = await db.get(ScrapedCourse, int(item["id"]))
+            if not row or row.university_id != university_id or row.status in {"approved", "published"}:
+                continue
+            txt = urls_needed.get(row.course_website or "", "")
+            m = _PRIMARY_ONLINE_RE.search(txt) if txt else None
+            if not m:
+                skipped.append({"id": row.id, "name": row.course_name, "action": "exclude", "reason": "No online/distance delivery evidence found on official course page"})
+                continue
+            snip = _snippet_around(txt, m)
+            old_status, old_mode = row.status, row.study_mode
+            row.status = "excluded"
+            row.rejection_reason = "online_only"
+            row.study_mode = "Online"
+            row.reviewed_at = now_utc
+            await _upsert_selected_evidence(
+                db,
+                scraped_course_id=row.id,
+                field_key="study_mode",
+                value="Online",
+                source_url=row.course_website or "",
+                method="assistant:evidence_exclusion",
+                snippet=snip,
+            )
+            db.add(CourseAuditLog(
+                scraped_course_id=row.id,
+                field_key="status",
+                action="assistant_exclude_online",
+                old_value=f"{old_status}/{old_mode}",
+                new_value="excluded/Online",
+                reason=snip[:500],
+                actor=actor_email,
+            ))
+            excluded_results.append({
+                "id": row.id, "name": row.course_name,
+                "old": f"status={old_status}, study_mode={old_mode}",
+                "new": "status=excluded, study_mode=Online, reason=online_only",
+                "source_url": row.course_website, "evidence": snip,
+            })
+
+        # (b) Set study_mode on named rows with live evidence
+        for target_mode, rows in plan.get("study_mode_ops") or []:
+            for item in rows:
+                row = await db.get(ScrapedCourse, int(item["id"]))
+                if not row or row.university_id != university_id or row.status in {"approved", "published", "excluded"}:
+                    continue
+                txt = urls_needed.get(row.course_website or "", "")
+                if target_mode == "On Campus":
+                    # Refuse to set On Campus if the official page proves primary online/distance
+                    if txt and _PRIMARY_ONLINE_RE.search(txt):
+                        skipped.append({"id": row.id, "name": row.course_name, "action": "study_mode", "reason": "Official page states online/distance delivery"})
+                        continue
+                    m = _ON_CAMPUS_EVIDENCE_RE.search(txt) if txt else None
+                elif target_mode == "Online":
+                    m = _PRIMARY_ONLINE_RE.search(txt) if txt else None
+                else:
+                    m = re.search(r"\bblended\b", txt, re.I) if txt else None
+                if not m:
+                    skipped.append({"id": row.id, "name": row.course_name, "action": "study_mode", "reason": f"No {target_mode} evidence found on official course page"})
+                    continue
+                snip = _snippet_around(txt, m)
+                old_mode = row.study_mode
+                row.study_mode = target_mode
+                await _upsert_selected_evidence(
+                    db,
+                    scraped_course_id=row.id,
+                    field_key="study_mode",
+                    value=target_mode,
+                    source_url=row.course_website or "",
+                    method="assistant:evidence_study_mode",
+                    snippet=snip,
+                )
+                db.add(CourseAuditLog(
+                    scraped_course_id=row.id,
+                    field_key="study_mode",
+                    action="assistant_set_study_mode",
+                    old_value=str(old_mode) if old_mode is not None else None,
+                    new_value=target_mode,
+                    reason=snip[:500],
+                    actor=actor_email,
+                ))
+                study_mode_results.append({
+                    "id": row.id, "name": row.course_name,
+                    "old": str(old_mode), "new": target_mode,
+                    "source_url": row.course_website, "evidence": snip,
+                })
+
+        # (c) Set study_load = Full Time from official-page evidence
+        for item in load_target_rows:
+            row = await db.get(ScrapedCourse, int(item["id"]))
+            if not row or row.university_id != university_id or row.status in {"approved", "published", "excluded"}:
+                continue
+            txt = urls_needed.get(row.course_website or "", "")
+            m = _FULL_TIME_EVIDENCE_RE.search(txt) if txt else None
+            if not m:
+                skipped.append({"id": row.id, "name": row.course_name, "action": "study_load", "reason": "No full-time evidence found on official course page"})
+                continue
+            snip = _snippet_around(txt, m)
+            old_load = row.study_load
+            row.study_load = "Full Time"
+            await _upsert_selected_evidence(
+                db,
+                scraped_course_id=row.id,
+                field_key="study_load",
+                value="Full Time",
+                source_url=row.course_website or "",
+                method="assistant:evidence_study_load",
+                snippet=snip,
+            )
+            db.add(CourseAuditLog(
+                scraped_course_id=row.id,
+                field_key="study_load",
+                action="assistant_set_study_load",
+                old_value=str(old_load) if old_load is not None else None,
+                new_value="Full Time",
+                reason=snip[:500],
+                actor=actor_email,
+            ))
+            study_load_results.append({
+                "id": row.id, "name": row.course_name,
+                "old": str(old_load), "new": "Full Time",
+                "source_url": row.course_website, "evidence": snip,
+            })
+
+        await db.commit()
+
+    return {
+        "excluded": excluded_results,
+        "study_mode": study_mode_results,
+        "study_load": study_load_results,
+        "skipped": skipped,
+    }
+
+
+def format_named_delivery_reply(res: dict[str, Any]) -> str:
+    lines: list[str] = []
+    ex = res.get("excluded") or []
+    sm = res.get("study_mode") or []
+    sl = res.get("study_load") or []
+    sk = res.get("skipped") or []
+    lines.append(
+        f"Completed evidence-backed updates (approved rows untouched): "
+        f"excluded {len(ex)}, updated study_mode on {len(sm)}, updated study_load on {len(sl)}"
+        + (f", skipped {len(sk)} without matching official evidence." if sk else ".")
+    )
+    if ex:
+        lines.append("\nExcluded (not eligible — online/distance delivery):")
+        for r in ex:
+            lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']} | {r['source_url']} | \"{r['evidence'][:180]}\"")
+    if sm:
+        lines.append("\nUpdated study_mode:")
+        for r in sm:
+            lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']} | {r['source_url']} | \"{r['evidence'][:180]}\"")
+    if sl:
+        lines.append(f"\nUpdated study_load ({len(sl)} rows -> Full Time from official course-page evidence):")
+        for r in sl[:10]:
+            lines.append(f"- #{r['id']} {r['name']}: {r['old']} -> {r['new']} | \"{r['evidence'][:140]}\"")
+        if len(sl) > 10:
+            lines.append(f"- ... and {len(sl) - 10} more rows updated with selected evidence.")
+    if sk:
+        lines.append("\nSkipped (no confirming official evidence):")
+        for r in sk[:10]:
+            lines.append(f"- #{r['id']} {r['name']} ({r['action']}): {r['reason']}")
+    return "\n".join(lines)
+
+
+async def handle(service, thread_id, turn_id, run_id, ctx, prompt) -> bool:
+    """Handle explicit named-row exclusion / study_mode / study_load prompts directly."""
+    plan = parse_named_delivery_plan(prompt, ctx.get("samples") or [])
+    if not plan:
+        return False
+    uni_id = int((ctx.get("university") or {}).get("id") or (ctx.get("job") or {}).get("universityId") or 0)
+    if not uni_id:
+        return False
+    result = await execute_named_delivery_plan(uni_id, plan)
+    reply = format_named_delivery_reply(result)
+    await service.save_research_reply(
+        thread_id,
+        turn_id,
+        run_id,
+        {
+            "role": "assistant",
+            "turnId": turn_id,
+            "createdAt": service.now().isoformat(),
+            "content": reply,
+            "actions": [],
+            "sources": [],
+        },
+        detail=f"Applied named delivery/exclusion updates (excluded={len(result['excluded'])}, study_mode={len(result['study_mode'])}, study_load={len(result['study_load'])}).",
+    )
+    return True
