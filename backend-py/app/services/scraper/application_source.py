@@ -1770,8 +1770,8 @@ def _evaluate(
                     }]
         else:
             # Even when an initial fee was extracted, upgrade it if the decoded full page
-            # publishes a newer academic-year full-time international fee or if the initial
-            # value is suspiciously low (<3000 per-module/part-time) or <= UK/home fee.
+            # publishes a newer/disagreeing academic-year full-time international fee, or if
+            # the initial value is suspiciously low (<3000 per-module/part-time) or <= UK/home fee.
             from .full_page_evidence import extract_latest_international_fee, _HOME_AMOUNT_RE
             _fp_fee = extract_latest_international_fee(
                 page_text, url,
@@ -1785,11 +1785,13 @@ def _evaluate(
                 _home_m = _HOME_AMOUNT_RE.search(page_text)
                 _home_amt = float(_home_m.group(1).replace(",", "")) if _home_m else None
                 _cur_f = float(_cur_amt) if _cur_amt is not None else None
+                _new_f = float(_fp_fee["international_fee"])
                 _needs_upgrade = (
                     _cur_f is None
                     or _cur_f < 3000.0
                     or (_home_amt is not None and _fp_fee["currency"] == "GBP" and _cur_f <= _home_amt)
                     or (_new_yr > _cur_yr and _new_yr >= 2026)
+                    or (_new_yr >= 2026 and abs(_cur_f - _new_f) > 1.0)
                 )
                 if _needs_upgrade:
                     resolved_updates["international_fee"] = _fp_fee["international_fee"]
@@ -2324,7 +2326,117 @@ async def _verify_current_source(
         # while retaining the actual fetched term URL on every source citation.
         proof = sign_proof({**proof, "source_url": row.course_website,
                             "verified_source_url": url})
+    # Official central fee spreadsheet upgrade: when a course page only publishes an older
+    # academic year (e.g. 2026/27) or UK-only/unconfirmed fee while the university's own
+    # newest central fee spreadsheet (e.g. 27-28-International.xlsx) publishes a newer
+    # full-time international fee for this course, promote the official spreadsheet figure.
+    try:
+        _eff_fee = (resolved_out or {}).get("international_fee", payload.get("international_fee"))
+        _eff_yr = int((resolved_out or {}).get("fee_year") or payload.get("fee_year") or 0)
+        _fee_ev_list = (proof.get("evidence") or {}).get("international_fee") or []
+        _course_confirmed_2027 = bool(
+            _eff_yr >= 2027
+            and _eff_fee is not None
+            and float(_eff_fee) >= 12000.0
+            and any("2027/28" in str(e.get("snippet") or "") and str(e.get("source") or "") == "course" for e in _fee_ev_list)
+        )
+        if not _course_confirmed_2027:
+            _cen = await _lookup_central_spreadsheet_fee(
+                home or url,
+                course_name=str(payload.get("course_name") or row.course_name or ""),
+                degree_level=str(payload.get("degree_level") or row.degree_level or ""),
+                central_sources=central_sources,
+            )
+            if _cen is not None and int(_cen.get("fee_year") or 0) >= 2027:
+                if resolved_out is not None:
+                    resolved_out["international_fee"] = _cen["international_fee"]
+                    resolved_out["currency"] = _cen["currency"]
+                    resolved_out["fee_term"] = _cen["fee_term"]
+                    resolved_out["fee_year"] = _cen["fee_year"]
+                _ev = dict(proof.get("evidence") or {})
+                _ev["international_fee"] = [{
+                    "value": str(_cen["international_fee"]),
+                    "snippet": _cen["snippet"],
+                    "source_url": _cen["source_url"],
+                    "source": "central",
+                    "promoted": True,
+                }]
+                _rc = [c for c in (proof.get("reason_codes") or []) if c != "fee_unconfirmed"]
+                _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
+                proof = sign_proof({**proof, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
+    except Exception:
+        pass
     return proof
+
+
+_CENTRAL_SPREADSHEET_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+async def _lookup_central_spreadsheet_fee(
+    home_or_url: str,
+    *,
+    course_name: str,
+    degree_level: str,
+    central_sources=None,
+) -> dict | None:
+    """Fetch & cache (10 min TTL) the university's newest official central fee spreadsheet
+    and return the matching full-time international fee row for this course."""
+    import time as _t
+    from urllib.parse import urlsplit as _us
+    import httpx
+    from .central_fee_documents import (
+        discover_fee_document_links,
+        pick_newest_fee_document_urls,
+        parse_fee_spreadsheet_bytes,
+        match_course_in_fee_rows,
+    )
+    from .full_page_evidence import discover_central_pages
+
+    parsed = _us(home_or_url or "")
+    host = (parsed.netloc or "").lower()
+    if not host:
+        return None
+    now = _t.monotonic()
+    cached = _CENTRAL_SPREADSHEET_CACHE.get(host)
+    if cached and (now - cached[0]) < 600.0:
+        rows = cached[1]
+    else:
+        rows = []
+        base = f"{parsed.scheme or 'https'}://{host}"
+        doc_urls: list[str] = []
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as cli:
+            fee_pages = await discover_central_pages(base, cli)
+            for cu in (fee_pages.get("fees") or [])[:4]:
+                try:
+                    r = await cli.get(cu)
+                    if r.status_code == 200 and r.text:
+                        for du in discover_fee_document_links(r.text, str(r.url)):
+                            if du not in doc_urls:
+                                doc_urls.append(du)
+                except Exception:
+                    continue
+            for du in pick_newest_fee_document_urls(doc_urls)[:1]:
+                try:
+                    dr = await cli.get(du)
+                    if dr.status_code == 200 and dr.content:
+                        rows.extend(parse_fee_spreadsheet_bytes(dr.content, du))
+                except Exception:
+                    continue
+        _CENTRAL_SPREADSHEET_CACHE[host] = (now, rows)
+    if not rows:
+        return None
+    hit = match_course_in_fee_rows(rows, course_name=course_name, degree_level=degree_level)
+    if hit is None:
+        return None
+    return {
+        "international_fee": float(hit["international_fee"]),
+        "currency": str(hit.get("currency") or "GBP"),
+        "fee_term": str(hit.get("fee_term") or "Annual"),
+        "fee_year": int(hit["fee_year"]) if hit.get("fee_year") else None,
+        "source_url": str(hit.get("source_url") or ""),
+        "snippet": str(hit.get("snippet") or "")[:500],
+        "source": "central",
+    }
 
 
 async def verify_current_source(
