@@ -158,7 +158,12 @@ def _sync_canonical_course_url(
     if target.status in REVIEW | {None, HOLD, EXCLUDED}:
         previous = (target.extraction_method or {}).get("application_eligibility")
         old_status = target.status
-        decision = apply_policy(target)
+        _recheck_deferred = bool(
+            isinstance(target.extraction_method, dict)
+            and isinstance(target.extraction_method.get("recheck_deferred"), dict)
+            and target.extraction_method["recheck_deferred"].get("deferred")
+        )
+        decision = apply_policy(target, recheck_failed=_recheck_deferred)
         if previous != decision or old_status != target.status:
             target._application_policy_audit = (old_status, target.status, decision)
 
