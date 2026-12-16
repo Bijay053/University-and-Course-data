@@ -86,30 +86,30 @@ _IELTS_OVERALL_PATTERNS = (
 )
 _IELTS_ALL_BAND_FLOOR_PATTERNS = (
     re.compile(
-        r"\bno\s+(?:individual\s+)?(?:element|band|component|skill|sub[- ]?score|section|part)\s+"
+        r"\bno\s+(?:individual\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section|part)\s+"
         r"(?:below|less\s+than|lower\s+than|under)\s*" + _IELTS_SCORE_NUM,
         re.I,
     ),
     re.compile(
         r"\bnothing\s+(?:below|less\s+than|lower\s+than)\s*" + _IELTS_SCORE_NUM
-        + r"(?:\s+in\s+(?:any|each)\s+(?:of\s+the\s+four\s+)?(?:element|band|component|skill|sub[- ]?score|section)s?)?",
+        + r"(?:\s+in\s+(?:any|each)\s+(?:of\s+the\s+four\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section)s?)?",
         re.I,
     ),
     re.compile(
-        r"\b(?:minimum(?:\s+of)?|at\s+least|not\s+(?:less|lower)\s+than)\s*" + _IELTS_SCORE_NUM
+        r"\b(?:minimum(?:\s+(?:score\s+)?of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s*" + _IELTS_SCORE_NUM
         + r"\s+in\s+(?:each|every|all(?:\s+four)?|any)\s+(?:individual\s+)?"
-        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|section|area)s?\b",
+        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section|area)s?\b",
         re.I,
     ),
     re.compile(
         r"\b(?:each|every|all(?:\s+four)?)\s+(?:individual\s+)?"
-        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|section)s?\s+"
+        r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section)s?\s+"
         r"(?:at\s+|of\s+|minimum\s+|at\s+least\s+)?[:=\-]?\s*" + _IELTS_SCORE_NUM,
         re.I,
     ),
     re.compile(
-        r"\bwith\s+" + _IELTS_SCORE_NUM + r"\s+in\s+(?:each|all(?:\s+four)?|every)\s+"
-        r"(?:element|band|component|skill|sub[- ]?score|section)s?\b",
+        r"\bwith\s+" + _IELTS_SCORE_NUM + r"\s+in\s+(?:each|all(?:\s+four)?|every|any)\s+"
+        r"(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section)s?\b",
         re.I,
     ),
 )

@@ -76,3 +76,17 @@ def test_extracts_overall_only_ielts_without_inventing_bands():
     assert res["ielts_overall"] == 6.0
     assert res["ielts_listening"] is None
     assert res["overall_only"] is True
+
+
+def test_extracts_no_less_than_in_any_component_and_minimum_score_in_every_component():
+    t1 = extract_full_page_text(
+        "<p>Postgraduate courses usually require a minimum IELTS of 6.5 (with no less than 5.5 in any component).</p>"
+    )
+    r1 = extract_verified_ielts(t1, "https://example.edu/english", course_name="Computing MSc", degree_level="Master's", is_central=True)
+    assert r1 is not None and r1["ielts_overall"] == 6.5 and r1["ielts_listening"] == 5.5 and r1["overall_only"] is False
+
+    t2 = extract_full_page_text(
+        "<p>For MPhil/PhD this is an IELTS score of 6.5 with a minimum score of 6.0 in every component.</p>"
+    )
+    r2 = extract_verified_ielts(t2, "https://example.edu/phd", course_name="Biology PhD", degree_level="Doctorate")
+    assert r2 is not None and r2["ielts_overall"] == 6.5 and r2["ielts_writing"] == 6.0 and r2["overall_only"] is False
