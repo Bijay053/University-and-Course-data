@@ -691,30 +691,59 @@ def format_named_delivery_reply(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-async def _fetch_html_polite(client: httpx.AsyncClient, url: str) -> tuple[str | None, int | None]:
-    """Fetch a course page politely with HTTP 429 exponential backoff."""
-    backoffs = (3.0, 8.0, 20.0)
-    last_status: int | None = None
-    for attempt in range(len(backoffs) + 1):
+async def _fetch_html_polite(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    use_tiered_fetcher: bool = False,
+) -> tuple[str | None, int | None, bool]:
+    """Fetch a course page politely.
+
+    When direct ``httpx`` hits HTTP 429/403/503 (e.g. university WAF rate-limiting
+    the server's egress IP), automatically escalates to ``http_fetcher.fetch_html``
+    (which rotates through curl_cffi / Scrape.do) and returns ``used_tiered=True``
+    so subsequent URLs on the same host skip redundant direct 429 retries.
+    """
+    from app.services.scraper.http_fetcher import fetch_html as _tiered_fetch_html  # noqa: PLC0415
+
+    if use_tiered_fetcher:
         try:
-            resp = await client.get(url)
-            last_status = resp.status_code
-            if resp.status_code == 200 and resp.text:
-                return resp.text, 200
-            if resp.status_code in (429, 503) and attempt < len(backoffs):
-                ra = resp.headers.get("Retry-After")
-                wait_s = backoffs[attempt]
-                if ra and ra.isdigit():
-                    wait_s = min(30.0, max(wait_s, float(ra)))
-                await asyncio.sleep(wait_s)
-                continue
-            return None, resp.status_code
+            html = await _tiered_fetch_html(url)
+            if html:
+                return html, 200, True
         except Exception:
-            if attempt < len(backoffs):
-                await asyncio.sleep(backoffs[attempt])
-                continue
-            return None, last_status
-    return None, last_status
+            pass
+        return None, 429, True
+
+    last_status: int | None = None
+    try:
+        resp = await client.get(url)
+        last_status = resp.status_code
+        if resp.status_code == 200 and resp.text:
+            return resp.text, 200, False
+        if resp.status_code in (429, 403, 503):
+            await asyncio.sleep(1.5)
+            resp2 = await client.get(url)
+            last_status = resp2.status_code
+            if resp2.status_code == 200 and resp2.text:
+                return resp2.text, 200, False
+            # Direct egress IP is rate-limited / WAF-blocked -> escalate to tiered fetcher
+            try:
+                html = await _tiered_fetch_html(url)
+                if html:
+                    return html, 200, True
+            except Exception:
+                pass
+            return None, last_status, True
+        return None, resp.status_code, False
+    except Exception:
+        try:
+            html = await _tiered_fetch_html(url)
+            if html:
+                return html, 200, True
+        except Exception:
+            pass
+        return None, last_status, False
 
 
 async def execute_pending_eligibility_audit(
@@ -722,7 +751,7 @@ async def execute_pending_eligibility_audit(
     *,
     actor_email: str = "scrape-assistant",
     delay_s: float = 0.25,
-    concurrency: int = 3,
+    concurrency: int = 4,
 ) -> dict[str, Any]:
     """Politely scan all pending rows for `university_id`, checking every page
     (including Key facts and course-option JSON) for:
@@ -758,7 +787,8 @@ async def execute_pending_eligibility_audit(
             for r in rows
         ]
 
-    # Fetch each unique URL with polite bounded concurrency + shared 429 cooldown
+    # Fetch each unique URL with polite bounded concurrency; if the host returns
+    # HTTP 429/403 to direct requests, switch that host to the tiered fetcher.
     unique_urls: list[str] = []
     seen_u: set[str] = set()
     for t in targets:
@@ -769,12 +799,14 @@ async def execute_pending_eligibility_audit(
 
     html_by_url: dict[str, str] = {}
     fetch_errors: list[dict[str, Any]] = []
+    tiered_hosts: set[str] = set()
     sem = asyncio.Semaphore(max(1, concurrency))
     rate_lock = asyncio.Lock()
     last_req_ts = 0.0
 
     async def _fetch_one(client: httpx.AsyncClient, url: str) -> None:
         nonlocal last_req_ts
+        host = (urlsplit(url).hostname or "").lower()
         async with sem:
             async with rate_lock:
                 now = asyncio.get_event_loop().time()
@@ -782,15 +814,25 @@ async def execute_pending_eligibility_audit(
                 if wait > 0:
                     await asyncio.sleep(wait)
                 last_req_ts = asyncio.get_event_loop().time()
-            html, status_code = await _fetch_html_polite(client, url)
+                use_tiered = host in tiered_hosts
+            html, status_code, escalated = await _fetch_html_polite(
+                client, url, use_tiered_fetcher=use_tiered
+            )
+            if escalated and host:
+                tiered_hosts.add(host)
             if html:
                 html_by_url[url] = html
             else:
                 fetch_errors.append({"url": url, "status_code": status_code})
 
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; StudyInfoEligibilityAudit/1.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
     async with httpx.AsyncClient(follow_redirects=True, timeout=25.0, headers=headers) as client:
-        await asyncio.gather(*(_fetch_one(client, u) for u in unique_urls))
+        # Probe first URL alone so if direct egress IP is 429-blocked we switch
+        # immediately before launching concurrent workers.
+        if unique_urls:
+            await _fetch_one(client, unique_urls[0])
+        if len(unique_urls) > 1:
+            await asyncio.gather(*(_fetch_one(client, u) for u in unique_urls[1:]))
 
     excluded_out: list[dict[str, Any]] = []
     held_out: list[dict[str, Any]] = []
