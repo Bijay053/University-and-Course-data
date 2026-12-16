@@ -256,14 +256,7 @@ export function ApplicationConfirmation({ selectedUni, onChanged }: { selectedUn
 
 function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?: string; onChanged?: () => void }) {
   const qc = useQueryClient();
-  const [uni, setUni] = useState(() => {
-    if (selectedUni) return selectedUni;
-    try {
-      return window.localStorage.getItem("confirmation-selected-uni:v1") || "";
-    } catch {
-      return "";
-    }
-  });
+  const [uni, setUni] = useState(() => selectedUni || "");
   const [assistantOpen, setAssistantOpen] = useState(() => {
     try {
       return window.localStorage.getItem("confirmation-assistant-open:v1") === "1";
@@ -295,15 +288,6 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
           }
         }
         setUniCounts(map);
-        // Default to the first university with held or pending rows when none is selected yet.
-        if (!touched.current && !uni) {
-          const preferred =
-            payload.results.find((r) => r.heldCount > 0) ??
-            payload.results.find((r) => r.pendingCount > 0);
-          if (preferred) {
-            setUni(String(preferred.universityId));
-          }
-        }
       })
       .catch(() => {});
     return () => {
@@ -362,12 +346,6 @@ function ApplicationConfirmationInner({ selectedUni, onChanged }: { selectedUni?
   const selectProvider = (nextId: string) => {
     touched.current = true;
     setUni(nextId);
-    try {
-      if (nextId) window.localStorage.setItem("confirmation-selected-uni:v1", nextId);
-      else window.localStorage.removeItem("confirmation-selected-uni:v1");
-    } catch {
-      // ignore storage failures
-    }
     setOffset(0);
     setProviderOpen(false);
     setProviderSearch("");
