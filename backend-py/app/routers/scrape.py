@@ -12108,3 +12108,61 @@ async def get_scrape_comparison(uni_id: int, db: AsyncSession = Depends(get_db))
         "staged_delta": (current["imported"] or 0) - (previous["imported"] or 0),
         "field_deltas": field_deltas,
     }
+
+
+@router.get("/accuracy-gate/{university_id}")
+async def get_accuracy_gate(
+    university_id: int,
+    db: AsyncSession = Depends(get_db),
+    _user: dict = Depends(require_permission("staged.view")),
+):
+    """Return the latest persisted Accuracy Gate report for *university_id*, or run
+    a fast DB-only baseline check if no report has been saved yet."""
+    from app.services.accuracy_gate import run_university_accuracy_gate
+    uni = await db.get(University, university_id)
+    if uni is None:
+        raise HTTPException(404, "University not found")
+    gate_cfg = (uni.scrape_config or {}).get("accuracy_gate") or {}
+    last_report = gate_cfg.get("last_report")
+    if isinstance(last_report, dict) and last_report.get("status") in {"PASS", "FAIL"}:
+        return last_report
+    return await run_university_accuracy_gate(db, university_id, live_check=False)
+
+
+@router.post("/accuracy-gate/{university_id}/run")
+async def run_accuracy_gate_endpoint(
+    university_id: int,
+    live: bool = True,
+    db: AsyncSession = Depends(get_db),
+    _user: dict = Depends(require_permission("staged.view")),
+):
+    """Run the full 5-check Pre-Approval Accuracy Gate for *university_id*."""
+    from app.services.accuracy_gate import run_university_accuracy_gate
+    try:
+        return await run_university_accuracy_gate(db, university_id, live_check=live)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/accuracy-gate/{university_id}/accept")
+async def accept_accuracy_gate_exception(
+    university_id: int,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(require_permission("staged.approve")),
+):
+    """Explicitly accept (or revoke acceptance for) an Accuracy Gate exception."""
+    from app.services.accuracy_gate import set_exception_acceptance
+    key = str(body.get("exceptionKey") or "").strip()
+    if not key:
+        raise HTTPException(400, "exceptionKey is required")
+    accept = bool(body.get("accept", True))
+    reason = str(body.get("reason") or "")
+    actor = str(user.get("email") or user.get("id") or "staff")
+    try:
+        return await set_exception_acceptance(
+            db, university_id, key, accept=accept, actor=actor, reason=reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+

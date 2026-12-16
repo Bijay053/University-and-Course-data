@@ -39,6 +39,7 @@ import {
   type ReviewStagedCourse,
   type ReviewEvidenceItem,
 } from "@/components/review-scraped-courses-table";
+import { AccuracyGatePanel, type AccuracyGateReport } from "@/components/accuracy-gate-panel";
 import { ScrapeJobCard } from "@/components/scrape-job-card";
 import { ScrapePromptAssistant } from "@/components/scrape-prompt-assistant";
 import { CurrentReviewSummary } from "@/components/current-review-summary";
@@ -1580,6 +1581,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
   const [rejectFieldKey, setRejectFieldKey] = useState("general");
   const [rejectSubmitting, setRejectSubmitting] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [accuracyGate, setAccuracyGate] = useState<AccuracyGateReport | null>(null);
   const approvalInFlight = useRef(false);
   const [approveProgress, setApproveProgress] = useState<{ done: number; total: number } | null>(null);
   const [approvalFailures, setApprovalFailures] = useState<ApprovalFailure[]>([]);
@@ -4466,8 +4468,18 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   size="sm"
                   className="bg-green-600 hover:bg-green-700 text-white"
                   onClick={() => handleApproveSelected()}
-                  disabled={selectedIds.size === 0 || approving || campusProgress !== null || !logicalGroups.some(group => group.ids.some(id => selectedIds.has(id)) && !group.members.some(isPartTimeOnlyCourse))}
-                  title="Submit selected courses for approval; review location-specific fee evidence before publishing"
+                  disabled={
+                    selectedIds.size === 0
+                    || approving
+                    || campusProgress !== null
+                    || (accuracyGate !== null && !accuracyGate.canApprove)
+                    || !logicalGroups.some(group => group.ids.some(id => selectedIds.has(id)) && !group.members.some(isPartTimeOnlyCourse))
+                  }
+                  title={
+                    accuracyGate !== null && !accuracyGate.canApprove
+                      ? `Accuracy Gate FAIL (${accuracyGate.summary.unresolvedCount} unresolved exception(s)) — pass audit or accept each exception first`
+                      : "Submit selected courses for approval; review location-specific fee evidence before publishing"
+                  }
                 >
                   {approving ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <CheckCircle2 className="w-4 h-4 mr-1" />}
                   {approving && approveProgress
@@ -4479,6 +4491,10 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                 </Button>
               </div>
             </div>
+            <AccuracyGatePanel
+              universityId={stagedCourses[0]?.universityId ?? null}
+              onGateChange={setAccuracyGate}
+            />
             <p className="text-sm text-muted-foreground">
               Tick courses, then use <strong>Fix</strong> once to recover all detected missing requirements, <strong>Approve</strong> to publish, or <strong>Reject</strong> to discard.
             </p>
