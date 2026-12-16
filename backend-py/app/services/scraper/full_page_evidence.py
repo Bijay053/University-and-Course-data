@@ -196,9 +196,36 @@ def extract_full_page_text(raw_html: str) -> str:
     return "\n".join(base_lines)
 
 
-def extract_full_time_duration(page_text: str, url: str) -> dict[str, Any] | None:
+_PLACEMENT_YEAR_RE = re.compile(
+    r"\b(?:with\s+(?:12[- ]?month|one[- ]?year|a\s+year|industrial|professional|work|paid)?\s*placement(?:\s+year)?|"
+    r"with\s+(?:a\s+)?year\s+in\s+industry|sandwich(?:\s+year)?)\b",
+    re.I,
+)
+
+
+def has_placement_year_variant(course_name: str) -> bool:
+    """Return True when the course title explicitly denotes a +1 year placement variant."""
+    return bool(_PLACEMENT_YEAR_RE.search(course_name or ""))
+
+
+def expected_placement_duration(base_duration: float, base_term: str, course_name: str) -> tuple[float, str]:
+    """Apply the generic placement-variant duration rule: a placement-year / 12-month
+    placement variant adds 1 year to the base full-time taught duration."""
+    if not has_placement_year_variant(course_name):
+        return base_duration, base_term
+    t = (base_term or "Year").strip()
+    if t.lower().startswith("year"):
+        return base_duration + 1.0, "Year"
+    if t.lower().startswith("month"):
+        return base_duration + 12.0, "Month"
+    return base_duration, base_term
+
+
+def extract_full_time_duration(page_text: str, url: str, *, course_name: str = "") -> dict[str, Any] | None:
     """Extract explicit full-time duration (e.g. ``Full-time: 18 months`` or
-    ``1 year full-time``) without confusing it with part-time alternatives."""
+    ``1 year full-time``) without confusing it with part-time alternatives.
+    When *course_name* is a placement-year variant (e.g. ``with 12 Month Placement``),
+    adds 1 year to the base taught duration unless the snippet already includes placement."""
     if not page_text or not url:
         return None
     patterns = (
@@ -216,6 +243,8 @@ def extract_full_time_duration(page_text: str, url: str) -> dict[str, Any] | Non
             unit = m.group(2).rstrip("s").title()
             months = val * (12.0 if unit == "Year" else 1.0 if unit == "Month" else 12.0 / 52.0)
             if 3.0 <= months <= 96.0:
+                if course_name and has_placement_year_variant(course_name) and not re.search(r"placement|sandwich", line, re.I):
+                    val, unit = expected_placement_duration(val, unit, course_name)
                 return {
                     "duration": val,
                     "duration_term": unit,

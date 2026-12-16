@@ -122,7 +122,9 @@ def _valid_ielts_num(v: Any) -> bool:
         return False
 
 
-def _sane_duration_months(val: Any, term: Any, course_name: str, degree_level: str) -> tuple[bool, str]:
+def _sane_duration_months(
+    val: Any, term: Any, course_name: str, degree_level: str, course_url: str = ""
+) -> tuple[bool, str]:
     if val is None:
         return True, ""
     try:
@@ -138,7 +140,10 @@ def _sane_duration_months(val: Any, term: Any, course_name: str, degree_level: s
         return False, f"Duration {num:g} {term} ({months:.1f}m) out of valid range (0–120m)"
     label = f"{course_name} {degree_level}"
     is_bachelor = bool(re.search(r"\b(?:bachelor|BSc|BA|BEng|LLB|BEd|BMus)\b", label, re.I))
-    is_topup = bool(re.search(r"\b(?:top[- ]?up|final[- ]?year\s+entry|standalone\s+honours|hons\s*\(1\s+year\))\b", label, re.I))
+    is_topup = bool(re.search(
+        r"\b(?:top[- ]?up|final[- ]?year\s+entry|standalone\s+honours|hons\s*\(1\s+year\))\b",
+        f"{label} {course_url}", re.I,
+    ))
     is_prereg_master = bool(re.search(r"\bpre[- ]?registration\b", label, re.I) and re.search(r"\b(?:master|MSc|MA)\b", label, re.I))
     if (is_bachelor and not is_topup and months < 24.0) or (is_prereg_master and months < 20.0):
         return False, f"Duration {num:g} {term} too short for {degree_level or 'award'}"
@@ -303,8 +308,15 @@ async def run_university_accuracy_gate(
     page_text_cache: dict[str, str] = {}
     fetch_err_cache: dict[str, str] = {}
     central_pages: dict[str, list[tuple[str, str]]] = {"english": [], "fees": []}
+    central_doc_fee_rows: list[dict[str, Any]] = []
+    configured_central = dict(cfg.get("central_sources") or {})
 
     if live_check:
+        from app.services.scraper.central_fee_documents import (
+            discover_fee_document_links,
+            match_course_in_fee_rows,
+            parse_fee_spreadsheet_bytes,
+        )
         urls = list(dict.fromkeys(
             r.course_website for r in (*pending_rows, *approved_rows) if r.course_website
         ))[:max_live_fetch]
@@ -326,19 +338,37 @@ async def run_university_accuracy_gate(
 
             await asyncio.gather(*(_get(u) for u in urls))
 
-            # Discover official central English and fee pages
+            # Discover official central English and fee pages (+ configured central_sources)
             central_links: dict[str, list[str]] = {"english": [], "fees": []}
+            if configured_central.get("english_page"):
+                central_links["english"].append(str(configured_central["english_page"]))
+            if configured_central.get("fees_page"):
+                central_links["fees"].append(str(configured_central["fees_page"]))
             for u, h in list(html_cache.items())[:25]:
                 found = discover_central_links_from_html(h, u)
                 for k in ("english", "fees"):
                     for cu in found[k]:
                         if cu not in central_links[k]:
                             central_links[k].append(cu)
+            doc_urls: list[str] = [str(du) for du in (configured_central.get("fees_documents") or []) if du]
             for k in ("english", "fees"):
                 for cu in central_links[k][:2]:
                     ch, _ = await _fetch_live_html(cli, cu, tok)
                     if ch:
                         central_pages[k].append((cu, extract_full_page_text(ch)))
+                        if k == "fees":
+                            for du in discover_fee_document_links(ch, cu):
+                                if du not in doc_urls:
+                                    doc_urls.append(du)
+            for du in doc_urls[:3]:
+                try:
+                    dr = await cli.get(du, timeout=25)
+                    if dr.status_code != 200 and tok:
+                        dr = await cli.get(f"https://api.scrape.do/?token={tok}&url={quote(du, safe='')}", timeout=30)
+                    if dr.status_code == 200 and dr.content:
+                        central_doc_fee_rows.extend(parse_fee_spreadsheet_bytes(dr.content, du))
+                except Exception:
+                    pass
 
     # ── (b) Evidence grounding, (c) No false TBC, (d) Eligibility, (e) Sanity ──
     for r in pending_rows:
@@ -363,7 +393,7 @@ async def run_university_accuracy_gate(
                             reason="International fee has no evidence snippet and value is not on live page",
                             source_url=u, accepted_keys=accepted_keys,
                         ))
-                elif fev.page_type != "central" and not _value_in_text("international_fee", r.international_fee, ptxt):
+                elif fev.page_type not in {"central", "central_document"} and not _value_in_text("international_fee", r.international_fee, ptxt):
                     exceptions.append(_make_exc(
                         check="evidence", course_id=r.id, course_name=cname, course_status="pending",
                         field="international_fee", portal_value=f"{r.currency or ''} {r.international_fee:g}",
@@ -401,6 +431,8 @@ async def run_university_accuracy_gate(
                         fh = extract_latest_international_fee(ctxt, cu, course_name=cname, degree_level=dlevel, is_central=True)
                         if fh is not None:
                             break
+                if fh is None and central_doc_fee_rows:
+                    fh = match_course_in_fee_rows(central_doc_fee_rows, course_name=cname, degree_level=dlevel)
                 if fh is not None:
                     exceptions.append(_make_exc(
                         check="no_false_tbc", course_id=r.id, course_name=cname, course_status="pending",
@@ -426,17 +458,17 @@ async def run_university_accuracy_gate(
                         source_url=ih["source_url"], accepted_keys=accepted_keys,
                     ))
 
-            # Full-time duration & student-visa On Campus mode check
-            dh = extract_full_time_duration(ptxt, u)
+            # Full-time duration (including generic +1 year placement-variant rule) & student-visa On Campus mode check
+            dh = extract_full_time_duration(ptxt, u, course_name=cname)
             if dh is not None and r.duration is not None:
                 cur_m = float(r.duration) * (12.0 if (r.duration_term or "").lower().startswith("year") else 1.0)
                 new_m = float(dh["duration"]) * (12.0 if dh["duration_term"] == "Year" else 1.0)
-                if abs(cur_m - new_m) >= 6.0 and cur_m > new_m:
+                if abs(cur_m - new_m) >= 6.0 and (cur_m > new_m or (new_m > cur_m and "placement" in cname.lower())):
                     exceptions.append(_make_exc(
                         check="sanity", course_id=r.id, course_name=cname, course_status="pending",
                         field="duration", portal_value=f"{float(r.duration):g} {r.duration_term}",
                         page_value=f"{dh['duration']:g} {dh['duration_term']} (full-time)",
-                        reason="Portal duration appears to be part-time instead of published full-time duration",
+                        reason="Portal duration does not match published full-time / placement-variant duration",
                         source_url=u, accepted_keys=accepted_keys,
                     ))
             mh = extract_international_study_mode(ptxt, u)
@@ -472,7 +504,7 @@ async def run_university_accuracy_gate(
                             source_url=u, accepted_keys=accepted_keys,
                         ))
 
-        dur_ok, dur_msg = _sane_duration_months(r.duration, r.duration_term, cname, dlevel)
+        dur_ok, dur_msg = _sane_duration_months(r.duration, r.duration_term, cname, dlevel, u)
         if not dur_ok:
             exceptions.append(_make_exc(
                 check="sanity", course_id=r.id, course_name=cname, course_status="pending",
