@@ -261,7 +261,7 @@ def extract_international_study_mode(page_text: str, url: str) -> dict[str, Any]
     if not page_text or not url:
         return None
     in_person_re = re.compile(
-        r"(?:student\s+visa[^.\n]{0,160}(?:not\s+(?:be\s+)?permitted\s+to\s+study\s+any\s+modules?\s+online|"
+        r"(?:student\s+(?:route\s+)?(?:visa|student)[^.\n]{0,160}(?:not\s+(?:be\s+)?permit(?:ted)?\s+(?:you\s+)?to\s+study(?:\s+any\s+modules?|\s+remotely\s+via)?\s+online|"
         r"must\s+(?:be\s+attended|attend)[^.\n]{0,60}in\s+person))"
         r"|(?:all\s+modules?\s+must\s+be\s+attended\s+in\s+person)",
         re.I,

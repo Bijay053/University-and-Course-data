@@ -135,7 +135,7 @@ _DECORATIVE_HINTS: Final = (
     "testimonial", "testimonials", "portrait", "headshot",
     "profile", "review", "reviews", "team-member", "team_member",
     "case-study", "case_study", "success-story", "success_story",
-    "alumni", "alum",
+    "alumni", "alum", "open-day", "openday", "promo", "campaign",
 )
 
 # File extensions that are ALWAYS skipped by the vision extractor.
@@ -183,6 +183,12 @@ _GENERIC_MARKETING_PATH_BLOCKS: Final = (
     "/shared/site-wide",
     "/shared/global",
     "/shared/header",
+    "/banner-images",
+    "/banners/",
+    "virtual-open-day",
+    "open-day-banner",
+    "/marketing/",
+    "/promo/",
     "/shared/footer",
     "/shared/nav",
     "/shared/apply",
@@ -334,6 +340,12 @@ def _find_english_section_images(html: str, base_url: str) -> list[tuple[str, st
             except Exception:  # noqa: BLE001
                 continue
             if absolute in seen:
+                continue
+            abs_low = absolute.lower()
+            fname_low = abs_low.rsplit("/", 1)[-1].split("?")[0]
+            if any(b in abs_low for b in _GENERIC_MARKETING_PATH_BLOCKS) or any(
+                h in fname_low for h in _DECORATIVE_HINTS
+            ):
                 continue
             seen.add(absolute)
             alt: str = img.get("alt") or ""

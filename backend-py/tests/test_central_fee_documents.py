@@ -82,3 +82,16 @@ def test_newest_fee_document_url_wins():
         "https://www.worcester.ac.uk/documents/27-28-International.xlsx",
     ]
     assert pick_newest_fee_document_urls(urls)[0].endswith("27-28-International.xlsx")
+
+
+def test_banner_and_open_day_images_filtered_in_vision_and_gate():
+    from app.services.accuracy_gate import _BANNER_IMAGE_URL_RE
+    from app.services.scraper.per_course_vision import _extract_img_candidates
+
+    bad_url = "https://www.worcester.ac.uk/images/banner-images/virtual-open-day-banner.x9aff2efb.jpg?crop=760,640"
+    assert _BANNER_IMAGE_URL_RE.search(bad_url) is not None
+    html = f'<div><h2>Entry Requirements</h2><img src="{bad_url}" alt="Open Day"/><img src="/docs/ielts-table.png" alt="IELTS"/></div>'
+    candidates, _tier0 = _extract_img_candidates(html, "https://www.worcester.ac.uk/courses/test")
+    urls = [u for u, _alt in candidates]
+    assert bad_url not in urls
+    assert "https://www.worcester.ac.uk/docs/ielts-table.png" in urls

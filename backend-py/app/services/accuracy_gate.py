@@ -76,6 +76,11 @@ _HOME_FEE_RE = re.compile(
     r"(?:students?|tuition\s+fees?|fees?)[^.\n]{0,140}?(?:£|GBP)\s*(\d[\d,]{3,6})(?![\d.])",
     re.I,
 )
+_BANNER_IMAGE_URL_RE = re.compile(
+    r"(?:/banner-images/|/banners/|banner|open-day|openday|hero|promo|logo|avatar|icon|thumbnail|campus-tour)"
+    r"[^?#]*\.(?:jpg|jpeg|png|webp|gif|svg)",
+    re.I,
+)
 
 
 def exception_key(check: str, course_id: int | None, field: str, reason: str) -> str:
@@ -372,12 +377,62 @@ async def run_university_accuracy_gate(
                     pass
 
     # ── (b) Evidence grounding, (c) No false TBC, (d) Eligibility, (e) Sanity ──
+    from app.services.scraper.requirement_status import effective_requirement_status
+    from app.services.scraper.central_fee_documents import match_course_in_fee_rows
+
+    newest_central_year = max((int(fr["fee_year"]) for fr in central_doc_fee_rows if fr.get("fee_year")), default=0)
+
     for r in pending_rows:
         u = r.course_website or ""
         cname = r.course_name or ""
         dlevel = r.degree_level or ""
         ptxt = page_text_cache.get(u, "")
         c_evs = ev_by_course.get(r.id, {})
+
+        # (b0) Reject selected evidence sourced from banner/marketing images
+        for fk, ev in c_evs.items():
+            if _BANNER_IMAGE_URL_RE.search(ev.source_url or ""):
+                exceptions.append(_make_exc(
+                    check="evidence", course_id=r.id, course_name=cname, course_status="pending",
+                    field=fk, portal_value=ev.candidate_value or "", page_value="non-marketing official source required",
+                    reason=f"Selected {fk} evidence came from a banner/marketing image",
+                    source_url=ev.source_url or u, accepted_keys=accepted_keys,
+                ))
+
+        # (b1) Require effective englishComponents state == "verified" whenever overall + all 4 bands are populated
+        if all(getattr(r, ik, None) is not None for ik in _IELTS_FIELDS):
+            eff_eng = effective_requirement_status(r)["englishComponents"]
+            if eff_eng.get("state") != "verified":
+                exceptions.append(_make_exc(
+                    check="evidence", course_id=r.id, course_name=cname, course_status="pending",
+                    field="ielts_verification", portal_value=str(eff_eng.get("state") or "unknown"),
+                    page_value="verified",
+                    reason=f"IELTS overall and all 4 bands are populated but effective englishComponents state is '{eff_eng.get('state') or 'unknown'}' instead of 'verified'",
+                    source_url=u, accepted_keys=accepted_keys,
+                ))
+
+        # (e0) Latest-fee rule: flag fees from an older academic year when the newest official central file covers the course
+        if (
+            r.international_fee is not None
+            and newest_central_year >= 2026
+            and (r.fee_year is None or int(r.fee_year) < newest_central_year)
+        ):
+            cen_hit = match_course_in_fee_rows(central_doc_fee_rows, course_name=cname, degree_level=dlevel)
+            if cen_hit is not None and int(cen_hit.get("fee_year") or 0) >= newest_central_year:
+                # Keep course-page figure only if the live page itself publishes the newest year
+                course_newest = (
+                    extract_latest_international_fee(ptxt, u, course_name=cname, degree_level=dlevel, is_central=False)
+                    if ptxt else None
+                )
+                if course_newest is None or int(course_newest.get("fee_year") or 0) < newest_central_year:
+                    exceptions.append(_make_exc(
+                        check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                        field="international_fee",
+                        portal_value=f"{r.currency or ''} {r.international_fee:g} ({r.fee_year or 'no year'})",
+                        page_value=f"{cen_hit['currency']} {cen_hit['international_fee']:g} ({cen_hit['fee_year']})",
+                        reason=f"Fee is from older academic year ({r.fee_year or 'unknown'}) than newest official central fee file ({newest_central_year})",
+                        source_url=cen_hit["source_url"], accepted_keys=accepted_keys,
+                    ))
 
         # (b) Evidence grounding on key pending fields
         if ptxt:
