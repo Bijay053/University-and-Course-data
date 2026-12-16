@@ -3096,6 +3096,7 @@ async def re_extract_staged(
             results.append({"id": sc_id, "ok": False, "error": "not found"})
             errors += 1
             continue
+        await db.refresh(row)
         fence_source_edit = bool(body.missing_only_fields or requested_field_keys & _SHORT_REQUEST_FIELDS)
         if fence_source_edit:
             from app.services.scrape_assistant import row_version as source_edit_version
@@ -3132,6 +3133,7 @@ async def re_extract_staged(
         # later course's transaction.
         if feedback_added:
             await db.commit()
+            await db.refresh(row)
 
         url = row.course_website
         if not url:
