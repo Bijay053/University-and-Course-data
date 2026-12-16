@@ -986,7 +986,29 @@ def _evaluate(
                 excluded.append("requires_uk_registration_workplace")
                 break
 
-    if (
+    from .international_eligibility import (  # noqa: PLC0415
+        detect_international_ineligibility as _detect_whole_page_inelig,
+        detect_partner_delivery as _detect_partner_delivery,
+    )
+
+    _full_scan_txt = "\n".join(x for x in (page_text, raw_text or "") if x)
+    _whole_page_inelig = (
+        _detect_whole_page_inelig(raw_html, is_html=True)
+        if raw_html
+        else _detect_whole_page_inelig(_full_scan_txt, is_html=False)
+    )
+    if _whole_page_inelig is not None:
+        _inelig_bucket = "workplace_based" if _whole_page_inelig["reason"] == "employment_required" else "domestic_only"
+        if _inelig_bucket not in excluded:
+            excluded.append(_inelig_bucket)
+        evidence.setdefault("student_market", []).append({
+            "value": _whole_page_inelig["reason"],
+            "snippet": _whole_page_inelig["quote"],
+            "source_url": url,
+            "source": "course",
+            "promoted": True,
+        })
+    elif (
         _DOMESTIC_ONLY_RE.search(market)
         or re.fullmatch(r"(?:domestic|home|uk(?:\s*/\s*eu)?)(?:\s+students?)?", market.strip(), re.I)
         or _DOMESTIC_ONLY_RE.search(page_text)
@@ -999,20 +1021,24 @@ def _evaluate(
     ):
         excluded.append("domestic_only")
     else:
-        # Partner-college / external centre delivery: usually domestic-only unless
-        # the official page explicitly confirms international full-time on-campus availability.
+        # Partner-college / external centre delivery: hold with
+        # "partner delivery - visa sponsorship unconfirmed" unless the page
+        # explicitly confirms international students / visa sponsorship can apply.
         _loc_val = str(values.get("course_location") or "")
-        _is_partner = bool(
-            (_loc_val and _PARTNER_COLLEGE_LOC_RE.search(_loc_val))
-            or _PARTNER_COLLEGE_TEXT_RE.search(page_text)
+        _partner_res = _detect_partner_delivery(
+            _loc_val,
+            _full_scan_txt,
+            is_html=False,
         )
-        if _is_partner:
-            _has_intl_fee_on_page = bool(
-                re.search(r"\binternational\b[^.\n]{0,80}(?:[£$€]\s*[\d,]{4,7}|tuition\s+fee)", course_specific_text, re.I)
-                or re.search(r"(?:[£$€]\s*[\d,]{4,7})[^.\n]{0,60}\binternational\b", course_specific_text, re.I)
-            )
-            if not (_has_intl_fee_on_page and has_ft_anywhere):
-                excluded.append("domestic_only")
+        if _partner_res and _partner_res.get("hold"):
+            reasons.append(_partner_res["reason"])
+            evidence.setdefault("student_market", []).append({
+                "value": _partner_res["reason"],
+                "snippet": _partner_res["quote"],
+                "source_url": url,
+                "source": "course",
+                "promoted": True,
+            })
 
     # Full-time on-campus PGCEs (Primary, Secondary, Further Education) with a
     # published international fee (or no home-only restriction) are included;

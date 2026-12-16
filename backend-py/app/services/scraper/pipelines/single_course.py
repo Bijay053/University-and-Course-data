@@ -2737,6 +2737,7 @@ async def _extract_uel_variant(variant, *, country: str | None) -> dict[str, Any
         "url": url,
         "payload": payload,
         "evidence": evidence,
+        "_fetched_html": html,
         "provenance_footer": build_course_page_provenance_footer(payload),
         "_uel_variant": True,
     }
@@ -3388,7 +3389,7 @@ async def extract_course(
             from app.services.scraper.application_terms import select_latest_term_source_safe
 
             async def _read_latest_term(target_url: str):
-                fetched = await asyncio.wait_for(fetch_html(target_url), timeout=15.0)
+                fetched = await asyncio.wait_for(fetch_html(target_url), timeout=10.0)
                 if not fetched:
                     return b"", target_url, {}
                 return fetched.encode("utf-8", errors="replace"), target_url, {}
@@ -3765,6 +3766,8 @@ async def extract_course(
         if not is_challenge_shell(_transport_html):
             cached = await _current_source(url, _transport_html)
             if cached is not None:
+                if isinstance(cached, dict) and not cached.get("_fetched_html"):
+                    cached["_fetched_html"] = html or _transport_html
                 return cached
 
     from app.services.scraper.extractors.hsu_facts import is_hsu_course as _is_hsu_course
@@ -4171,26 +4174,39 @@ async def extract_course(
                         kind="domestic_only_skip",
                         url=url,
                     )
-                return {"url": url, "payload": payload, "evidence": evidence}
+                return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": html}
         except Exception as _cqu_early_exc:  # noqa: BLE001
             log.warning("early cqu_json authority failed on %s: %s", url, _cqu_early_exc)
 
-    # ── Domestic-only early exit ──────────────────────────────────────────────
-    # If the page text explicitly states the course is not available to
-    # international students, flag it immediately.  The staging guard will
-    # reject it with reason "domestic_only" without running any more extractors.
-    # Phase 3: gated on extraction.filters.domestic_only.enabled (fail-open).
-    if _domestic_only_filter_enabled() and _is_domestic_only_page(html, url):
+    # ── Domestic-only / visa / employment ineligibility early exit ────────────
+    # Scan the whole course page (including Key facts and course-option JSON)
+    # for explicit international/visa/employment ineligibility statements.
+    from app.services.scraper.international_eligibility import (  # noqa: PLC0415
+        detect_international_ineligibility as _detect_intl_inelig,
+    )
+    _inelig_hit = _detect_intl_inelig(html, is_html=True) if html else None
+    if _inelig_hit is not None or (_domestic_only_filter_enabled() and _is_domestic_only_page(html, url)):
         payload["domestic_only"] = True
+        if _inelig_hit is not None:
+            payload["eligibility_exclusion_reason"] = _inelig_hit["reason"]
+            payload["eligibility_exclusion_quote"] = _inelig_hit["quote"]
+            evidence.append({
+                "field_key": "eligibility",
+                "value": _inelig_hit["reason"],
+                "source_url": url,
+                "extraction_method": "whole_page_eligibility_scanner",
+                "snippet": _inelig_hit["quote"],
+                "selected": True,
+            })
         if emit:
             await emit(
                 "status",
-                f"[DOMESTIC ONLY] {url} — course page states domestic-students-only; skipping",
+                f"[DOMESTIC ONLY] {url} — {(_inelig_hit or {}).get('quote') or 'course page states domestic-students-only'}; skipping",
                 phase="extract",
                 kind="domestic_only_skip",
                 url=url,
             )
-        return {"url": url, "payload": payload, "evidence": evidence}
+        return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": html}
 
     # Adelaide's online catalogue is explicit in both its route and its
     # course-owned mode/location metadata. Reject before shared navigation and
@@ -4281,7 +4297,7 @@ async def extract_course(
             kind="not_accepting_skip",
             url=url,
         )
-        return {"url": url, "payload": payload, "evidence": evidence}
+        return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": html}
 
     # ── Newcastle online-only early exit ─────────────────────────────────────
     # Newcastle pages with <meta name="UON.Degree.Location"
@@ -4653,7 +4669,7 @@ async def extract_course(
                     kind="broken_cms_skip",
                     url=url,
                 )
-                return {"url": url, "payload": payload, "evidence": evidence}
+                return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": html}
     except Exception as exc:  # noqa: BLE001 — never abort extraction
         log.warning("broken-cms-page check errored on %s: %s", url, exc)
 
@@ -5796,6 +5812,7 @@ async def extract_course(
             "url": url,
             "payload": payload,
             "evidence": evidence,
+            "_fetched_html": html,
             "_perf": _perf_flags,
         }
 
@@ -7714,7 +7731,7 @@ async def extract_course(
                 kind="domestic_only_skip",
                 url=url,
             )
-            return {"url": url, "payload": payload, "evidence": evidence}
+            return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": rendered_html or html}
 
     try:
         if ai_provider == "openai":
@@ -8966,7 +8983,7 @@ async def extract_course(
                         kind="domestic_only_skip",
                         url=url,
                     )
-                    return {"url": url, "payload": payload, "evidence": evidence}
+                    return {"url": url, "payload": payload, "evidence": evidence, "_fetched_html": html}
             except Exception as _lm_exc:  # noqa: BLE001 — never break a scrape
                 log.warning("londonmet_chrome_scrub failed on %s: %s", url, _lm_exc)
         # Build a lookup of which fields already have evidence from a
@@ -11286,37 +11303,63 @@ async def extract_course(
                 and 0 < _dur_years < 2.0
             )
             if _dur_years > _SUSPICIOUS_MAX or _dur_years < 0.25 or _bachelor_floor_breach:
-                # Before nullifying, try re-parsing directly from an explicit
-                # "<N> year(s) full-time" / "full-time (over) <N> year(s)" phrase
-                # on the page (handles cases where a pupil age range like "5-11 years"
-                # or a placement week count beat the real course length).
+                # Before nullifying, invoke the independent section reader on the
+                # official HTML (handles cases where a pupil age range like "5-11 years"
+                # or a placement week count beat the real course length) and save only
+                # when backed by an exact section snippet.
                 _re_parsed_years: float | None = None
+                _re_parsed_term: str = "Year"
+                _re_parsed_snippet: str | None = None
                 try:
-                    import re as _re_dur_rec
-                    from app.services.scraper.extractors.duration import _normalise_duration_prose
-                    _probe_txt = _normalise_duration_prose(
-                        (text or "") if "text" in locals() and isinstance(text, str) else ""
-                    )
-                    if not _probe_txt and isinstance(html, str):
-                        from app.services.scraper.extractors._text import html_to_text as _h2t
-                        _probe_txt = _normalise_duration_prose(_h2t(html))
-                    for _m_ft in _re_dur_rec.finditer(
-                        r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+full[- ]?time\b"
-                        r"|\bfull[- ]?time\s*(?:over\s+)?(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b",
-                        _probe_txt,
-                        _re_dur_rec.I,
-                    ):
-                        _cand_y = float(_m_ft.group(1) or _m_ft.group(2))
-                        _min_ok = 2.0 if (_is_bachelor_only and not _is_honours_one_year and not _is_topup_one_year) else 0.5
-                        if _min_ok <= _cand_y <= _SUSPICIOUS_MAX:
-                            _re_parsed_years = _cand_y
-                            break
+                    if isinstance(html, str) and html:
+                        from app.services.assistant_independent_reader import independent_repair_from_html
+                        _ind_dur = independent_repair_from_html(html, url, "duration", payload)
+                        if _ind_dur and _ind_dur["values"].get("duration") is not None:
+                            _re_parsed_years = float(_ind_dur["values"]["duration"])
+                            _re_parsed_term = str(_ind_dur["values"].get("duration_term") or "Year")
+                            _re_parsed_snippet = _ind_dur["snippet"]
                 except Exception:
                     _re_parsed_years = None
+                if _re_parsed_years is None:
+                    try:
+                        import re as _re_dur_rec
+                        from app.services.scraper.extractors.duration import _normalise_duration_prose
+                        _probe_txt = _normalise_duration_prose(
+                            (text or "") if "text" in locals() and isinstance(text, str) else ""
+                        )
+                        if not _probe_txt and isinstance(html, str):
+                            from app.services.scraper.extractors._text import html_to_text as _h2t
+                            _probe_txt = _normalise_duration_prose(_h2t(html))
+                        for _m_ft in _re_dur_rec.finditer(
+                            r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+full[- ]?time\b"
+                            r"|\bfull[- ]?time\s*(?:over\s+)?(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b",
+                            _probe_txt,
+                            _re_dur_rec.I,
+                        ):
+                            _cand_y = float(_m_ft.group(1) or _m_ft.group(2))
+                            _min_ok = 2.0 if (_is_bachelor_only and not _is_honours_one_year and not _is_topup_one_year) else 0.5
+                            if _min_ok <= _cand_y <= _SUSPICIOUS_MAX:
+                                _re_parsed_years = _cand_y
+                                _re_parsed_term = "Year"
+                                _re_parsed_snippet = _m_ft.group(0)
+                                break
+                    except Exception:
+                        _re_parsed_years = None
 
                 if _re_parsed_years is not None:
                     payload["duration"] = _re_parsed_years
-                    payload["duration_term"] = "Year"
+                    payload["duration_term"] = _re_parsed_term
+                    if _re_parsed_snippet:
+                        evidence.append({
+                            "field_key": "duration",
+                            "value": f"{_re_parsed_years:g} {_re_parsed_term}",
+                            "confidence": 0.92,
+                            "method": "independent_section_regex_verified",
+                            "source_url": url,
+                            "snippet": _re_parsed_snippet[:500],
+                            "selected": True,
+                            "decision_status": "selected",
+                        })
                 else:
                     # Nullify the value so bad data never reaches staging.
                     # A missing duration is better than a wrong one — operators

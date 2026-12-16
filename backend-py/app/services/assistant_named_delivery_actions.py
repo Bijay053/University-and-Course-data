@@ -691,12 +691,317 @@ def format_named_delivery_reply(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+async def _fetch_html_polite(client: httpx.AsyncClient, url: str) -> tuple[str | None, int | None]:
+    """Fetch a course page politely with HTTP 429 exponential backoff."""
+    backoffs = (3.0, 8.0, 20.0)
+    last_status: int | None = None
+    for attempt in range(len(backoffs) + 1):
+        try:
+            resp = await client.get(url)
+            last_status = resp.status_code
+            if resp.status_code == 200 and resp.text:
+                return resp.text, 200
+            if resp.status_code in (429, 503) and attempt < len(backoffs):
+                ra = resp.headers.get("Retry-After")
+                wait_s = backoffs[attempt]
+                if ra and ra.isdigit():
+                    wait_s = min(30.0, max(wait_s, float(ra)))
+                await asyncio.sleep(wait_s)
+                continue
+            return None, resp.status_code
+        except Exception:
+            if attempt < len(backoffs):
+                await asyncio.sleep(backoffs[attempt])
+                continue
+            return None, last_status
+    return None, last_status
+
+
+async def execute_pending_eligibility_audit(
+    university_id: int,
+    *,
+    actor_email: str = "scrape-assistant",
+    delay_s: float = 0.65,
+) -> dict[str, Any]:
+    """Politely scan all pending rows for `university_id`, checking every page
+    (including Key facts and course-option JSON) for:
+      1. Explicit visa sponsorship / international / domestic-only / employment ineligibility -> EXCLUDE with evidence
+      2. Partner-delivered course without explicit international/visa confirmation -> HOLD (needs_confirmation)
+         with reason ``"partner delivery - visa sponsorship unconfirmed"`` and evidence.
+
+    Never touches approved or published rows.
+    """
+    from app.models import University  # noqa: PLC0415
+    from app.services.scraper.international_eligibility import (  # noqa: PLC0415
+        detect_international_ineligibility,
+        detect_partner_delivery,
+    )
+
+    async with AsyncSessionLocal() as db:
+        uni = await db.get(University, university_id)
+        uni_name = (uni.name if uni else "") or ""
+        rows = (
+            await db.execute(
+                select(ScrapedCourse)
+                .where(ScrapedCourse.university_id == university_id, ScrapedCourse.status == "pending")
+                .order_by(ScrapedCourse.id)
+            )
+        ).scalars().all()
+        targets = [
+            {
+                "id": r.id,
+                "course_name": r.course_name,
+                "course_website": r.course_website or "",
+                "course_location": r.course_location or "",
+            }
+            for r in rows
+        ]
+
+    # Fetch each unique URL politely (sequential + delay + 429 backoff)
+    unique_urls: list[str] = []
+    seen_u: set[str] = set()
+    for t in targets:
+        u = t["course_website"]
+        if u and u not in seen_u:
+            seen_u.add(u)
+            unique_urls.append(u)
+
+    html_by_url: dict[str, str] = {}
+    fetch_errors: list[dict[str, Any]] = []
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; StudyInfoEligibilityAudit/1.0)"}
+    async with httpx.AsyncClient(follow_redirects=True, timeout=25.0, headers=headers) as client:
+        for idx, u in enumerate(unique_urls):
+            if idx > 0 and delay_s > 0:
+                await asyncio.sleep(delay_s)
+            html, status_code = await _fetch_html_polite(client, u)
+            if html:
+                html_by_url[u] = html
+            else:
+                fetch_errors.append({"url": u, "status_code": status_code})
+
+    excluded_out: list[dict[str, Any]] = []
+    held_out: list[dict[str, Any]] = []
+    partner_confirmed_out: list[dict[str, Any]] = []
+    cleared_count = 0
+
+    async with AsyncSessionLocal() as db:
+        for t in targets:
+            row = await db.get(ScrapedCourse, int(t["id"]))
+            if not row or row.university_id != university_id or row.status != "pending":
+                continue
+            url = row.course_website or ""
+            html = html_by_url.get(url, "")
+
+            # 1. Explicit whole-page ineligibility (Key facts + body + course-option JSON)
+            inelig = detect_international_ineligibility(html, is_html=True) if html else None
+            if inelig is not None:
+                old_status = row.status
+                row.status = "excluded"
+                row.exclusion_reason = inelig["reason"]
+                quote = inelig["quote"]
+                _resign_application_proof(
+                    row,
+                    field_updates={"status": "excluded", "exclusion_reason": inelig["reason"]},
+                    evidence_updates={
+                        "eligibility": [{
+                            "value": inelig["reason"],
+                            "snippet": quote,
+                            "source_url": url,
+                            "source": "course",
+                            "promoted": True,
+                        }]
+                    },
+                )
+                await _upsert_selected_evidence(
+                    db,
+                    scraped_course_id=row.id,
+                    field_key="eligibility",
+                    value=inelig["reason"],
+                    source_url=url,
+                    method="assistant:whole_page_eligibility_audit",
+                    snippet=quote,
+                )
+                db.add(CourseAuditLog(
+                    scraped_course_id=row.id,
+                    field_key="status",
+                    action="assistant_exclude_ineligible",
+                    old_value=old_status,
+                    new_value="excluded",
+                    reason=f"{inelig['label']}: {quote}"[:500],
+                    actor=actor_email,
+                ))
+                excluded_out.append({
+                    "id": row.id,
+                    "name": row.course_name,
+                    "location": row.course_location,
+                    "old": old_status,
+                    "new": "excluded",
+                    "reason": inelig["reason"],
+                    "label": inelig["label"],
+                    "source_url": url,
+                    "quote": quote,
+                })
+                continue
+
+            # 2. Partner-delivery check (hold unless page confirms international/visa can apply)
+            partner = detect_partner_delivery(
+                row.course_location,
+                html,
+                university_name=uni_name,
+                is_html=True,
+            )
+            if partner and partner.get("hold"):
+                old_status = row.status
+                reason = partner["reason"]
+                quote = partner["quote"]
+                row.status = "needs_confirmation"
+                warnings = list(row.scrape_warnings or [])
+                if reason not in warnings:
+                    warnings.append(reason)
+                row.scrape_warnings = warnings
+                if hasattr(row, "eligibility_hold_reason"):
+                    row.eligibility_hold_reason = reason
+                _resign_application_proof(
+                    row,
+                    field_updates={"status": "needs_confirmation"},
+                    evidence_updates={
+                        "eligibility": [{
+                            "value": reason,
+                            "snippet": quote,
+                            "source_url": url,
+                            "source": "course",
+                            "promoted": True,
+                        }]
+                    },
+                )
+                await _upsert_selected_evidence(
+                    db,
+                    scraped_course_id=row.id,
+                    field_key="eligibility",
+                    value=reason,
+                    source_url=url,
+                    method="assistant:partner_delivery_eligibility_audit",
+                    snippet=quote,
+                )
+                db.add(CourseAuditLog(
+                    scraped_course_id=row.id,
+                    field_key="status",
+                    action="assistant_hold_partner_delivery",
+                    old_value=old_status,
+                    new_value="needs_confirmation",
+                    reason=f"{reason}: {quote}"[:500],
+                    actor=actor_email,
+                ))
+                held_out.append({
+                    "id": row.id,
+                    "name": row.course_name,
+                    "location": row.course_location,
+                    "old": old_status,
+                    "new": "needs_confirmation",
+                    "reason": reason,
+                    "source_url": url,
+                    "quote": quote,
+                })
+                continue
+            elif partner and partner.get("confirmed_international"):
+                partner_confirmed_out.append({
+                    "id": row.id,
+                    "name": row.course_name,
+                    "location": row.course_location,
+                    "source_url": url,
+                    "quote": partner["quote"],
+                })
+
+            cleared_count += 1
+
+        await db.commit()
+
+    return {
+        "scanned": len(targets),
+        "fetched_urls": len(html_by_url),
+        "fetch_errors": fetch_errors,
+        "excluded": excluded_out,
+        "held": held_out,
+        "partner_confirmed": partner_confirmed_out,
+        "cleared": cleared_count,
+    }
+
+
+def _is_eligibility_audit_prompt(prompt: str) -> bool:
+    p = (prompt or "").strip()
+    if not p:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:visa\s+sponsorship|partner[- ]deliver(?:ed|y)|eligibility\s+(?:audit|check|scan|gap)|"
+            r"not\s+available\s+to\s+students\s+who\s+require\s+visa)\b",
+            p,
+            re.I,
+        )
+        and re.search(r"\b(?:check|scan|audit|run|apply|exclude|hold)\b", p, re.I)
+        and re.search(r"\b(?:all\s+pending|pending\s+rows|pending\s+courses|partner\s+rows)\b", p, re.I)
+    )
+
+
+def format_eligibility_audit_reply(res: dict[str, Any]) -> str:
+    lines: list[str] = []
+    ex = res.get("excluded") or []
+    hd = res.get("held") or []
+    pc = res.get("partner_confirmed") or []
+    fe = res.get("fetch_errors") or []
+    lines.append(
+        f"Completed whole-page eligibility & partner-delivery audit across {res.get('scanned', 0)} pending rows "
+        f"(approved rows untouched): excluded {len(ex)}, held {len(hd)} for partner-delivery confirmation, "
+        f"cleared {res.get('cleared', 0)}"
+        + (f", fetch errors: {len(fe)}." if fe else ".")
+    )
+    if ex:
+        lines.append("\nExcluded (with verbatim official evidence):")
+        for r in ex:
+            lines.append(
+                f"- #{r['id']} {r['name']} ({r.get('location') or 'no location'}): "
+                f"{r['old']} -> {r['new']} [{r['reason']}] | {r['source_url']} | \"{r['quote']}\""
+            )
+    if hd:
+        lines.append("\nHeld (partner delivery - visa sponsorship unconfirmed):")
+        for r in hd:
+            lines.append(
+                f"- #{r['id']} {r['name']} ({r.get('location') or 'partner'}): "
+                f"{r['old']} -> {r['new']} [{r['reason']}] | {r['source_url']} | \"{r['quote']}\""
+            )
+    if pc:
+        lines.append("\nPartner-delivered rows confirmed open to international students:")
+        for r in pc:
+            lines.append(f"- #{r['id']} {r['name']} ({r.get('location')}): \"{r['quote']}\"")
+    return "\n".join(lines)
+
+
 async def handle(service, thread_id, turn_id, run_id, ctx, prompt) -> bool:
-    """Handle explicit named-row exclusion / study_mode / study_load prompts directly."""
+    """Handle explicit named-row exclusion / study_mode / study_load prompts
+    and whole-page eligibility + partner-delivery audit prompts directly."""
+    uni_id = int((ctx.get("university") or {}).get("id") or (ctx.get("job") or {}).get("universityId") or 0)
+    if uni_id and _is_eligibility_audit_prompt(prompt):
+        result = await execute_pending_eligibility_audit(uni_id)
+        reply = format_eligibility_audit_reply(result)
+        await service.save_research_reply(
+            thread_id,
+            turn_id,
+            run_id,
+            {
+                "role": "assistant",
+                "turnId": turn_id,
+                "createdAt": service.now().isoformat(),
+                "content": reply,
+                "actions": [],
+                "sources": [],
+            },
+            detail=f"Completed pending eligibility & partner-delivery audit (scanned={result['scanned']}, excluded={len(result['excluded'])}, held={len(result['held'])}).",
+        )
+        return True
+
     plan = parse_named_delivery_plan(prompt, ctx.get("samples") or [])
     if not plan:
         return False
-    uni_id = int((ctx.get("university") or {}).get("id") or (ctx.get("job") or {}).get("universityId") or 0)
     if not uni_id:
         return False
     result = await execute_named_delivery_plan(uni_id, plan)
