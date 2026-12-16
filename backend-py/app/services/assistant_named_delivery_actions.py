@@ -704,9 +704,18 @@ async def _fetch_html_polite(
     (which rotates through curl_cffi / Scrape.do) and returns ``used_tiered=True``
     so subsequent URLs on the same host skip redundant direct 429 retries.
     """
-    from app.services.scraper.http_fetcher import fetch_html as _tiered_fetch_html  # noqa: PLC0415
+    from app.services.scraper.http_fetcher import (  # noqa: PLC0415
+        fetch_html as _tiered_fetch_html,
+        fetch_html_scrape_do as _scrape_do_fetch,
+    )
 
     if use_tiered_fetcher:
+        try:
+            html = await _scrape_do_fetch(url, render=False)
+            if html:
+                return html, 200, True
+        except Exception:
+            pass
         try:
             html = await _tiered_fetch_html(url)
             if html:
@@ -727,7 +736,13 @@ async def _fetch_html_polite(
             last_status = resp2.status_code
             if resp2.status_code == 200 and resp2.text:
                 return resp2.text, 200, False
-            # Direct egress IP is rate-limited / WAF-blocked -> escalate to tiered fetcher
+            # Direct egress IP is rate-limited / WAF-blocked -> escalate to Scrape.do static first
+            try:
+                html = await _scrape_do_fetch(url, render=False)
+                if html:
+                    return html, 200, True
+            except Exception:
+                pass
             try:
                 html = await _tiered_fetch_html(url)
                 if html:
