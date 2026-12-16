@@ -2326,46 +2326,60 @@ async def _verify_current_source(
         # while retaining the actual fetched term URL on every source citation.
         proof = sign_proof({**proof, "source_url": row.course_website,
                             "verified_source_url": url})
-    # Official central fee spreadsheet upgrade: when a course page only publishes an older
-    # academic year (e.g. 2026/27) or UK-only/unconfirmed fee while the university's own
-    # newest central fee spreadsheet (e.g. 27-28-International.xlsx) publishes a newer
-    # full-time international fee for this course, promote the official spreadsheet figure.
+    # Official 2027/28 fee upgrade: first check the decoded full course page for an explicit
+    # latest-year full-time international fee, then fall back to the university's newest
+    # official central fee spreadsheet (e.g. 27-28-International.xlsx) whenever the course
+    # page lacks a 2027+ figure. Always update proof["values"] before re-signing so the
+    # upgraded row stays staged ("pending") rather than flipping to needs_confirmation.
     try:
+        from .full_page_evidence import extract_full_page_text, extract_latest_international_fee
         _eff_fee = (resolved_out or {}).get("international_fee", payload.get("international_fee"))
         _eff_yr = int((resolved_out or {}).get("fee_year") or payload.get("fee_year") or 0)
-        _fee_ev_list = (proof.get("evidence") or {}).get("international_fee") or []
-        _course_confirmed_2027 = bool(
-            _eff_yr >= 2027
-            and _eff_fee is not None
-            and float(_eff_fee) >= 12000.0
-            and any("2027/28" in str(e.get("snippet") or "") and str(e.get("source") or "") == "course" for e in _fee_ev_list)
-        )
-        if not _course_confirmed_2027:
+        _cname = str(payload.get("course_name") or row.course_name or "")
+        _dlevel = str(payload.get("degree_level") or row.degree_level or "")
+        _promoted_fee = None
+        _course_txt = extract_full_page_text(html) if html else ""
+        _fp_2027 = extract_latest_international_fee(_course_txt, url, course_name=_cname, degree_level=_dlevel) if _course_txt else None
+        if _fp_2027 is not None and int(_fp_2027.get("fee_year") or 0) >= 2027:
+            if _eff_fee is None or abs(float(_eff_fee) - float(_fp_2027["international_fee"])) > 1.0 or _eff_yr < 2027:
+                _promoted_fee = _fp_2027
+        else:
             _cen = await _lookup_central_spreadsheet_fee(
                 home or url,
-                course_name=str(payload.get("course_name") or row.course_name or ""),
-                degree_level=str(payload.get("degree_level") or row.degree_level or ""),
+                course_name=_cname,
+                degree_level=_dlevel,
                 central_sources=central_sources,
                 course_html=html,
                 course_url=url,
             )
             if _cen is not None and int(_cen.get("fee_year") or 0) >= 2027:
-                if resolved_out is not None:
-                    resolved_out["international_fee"] = _cen["international_fee"]
-                    resolved_out["currency"] = _cen["currency"]
-                    resolved_out["fee_term"] = _cen["fee_term"]
-                    resolved_out["fee_year"] = _cen["fee_year"]
-                _ev = dict(proof.get("evidence") or {})
-                _ev["international_fee"] = [{
-                    "value": str(_cen["international_fee"]),
-                    "snippet": _cen["snippet"],
-                    "source_url": _cen["source_url"],
-                    "source": "central",
-                    "promoted": True,
-                }]
-                _rc = [c for c in (proof.get("reason_codes") or []) if c != "fee_unconfirmed"]
-                _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
-                proof = sign_proof({**proof, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
+                if _eff_fee is None or abs(float(_eff_fee) - float(_cen["international_fee"])) > 1.0 or _eff_yr < 2027:
+                    _promoted_fee = _cen
+        if _promoted_fee is not None:
+            if resolved_out is not None:
+                resolved_out["international_fee"] = _promoted_fee["international_fee"]
+                resolved_out["currency"] = _promoted_fee["currency"]
+                resolved_out["fee_term"] = _promoted_fee["fee_term"]
+                resolved_out["fee_year"] = _promoted_fee["fee_year"]
+            _pv = dict(proof.get("values") or {})
+            _pv["international_fee"] = _promoted_fee["international_fee"]
+            _pv["currency"] = _promoted_fee["currency"]
+            _pv["fee_term"] = _promoted_fee["fee_term"]
+            _pv["fee_year"] = _promoted_fee["fee_year"]
+            _ev = dict(proof.get("evidence") or {})
+            _ev["international_fee"] = [{
+                "value": str(_promoted_fee["international_fee"]),
+                "snippet": _promoted_fee["snippet"],
+                "source_url": _promoted_fee["source_url"],
+                "source": _promoted_fee.get("source") or "central",
+                "method": _promoted_fee.get("method") or (
+                    "central_fee_document" if _promoted_fee.get("source") == "central" else "full_page_evidence:course_fee"
+                ),
+                "promoted": True,
+            }]
+            _rc = [c for c in (proof.get("reason_codes") or []) if c != "fee_unconfirmed"]
+            _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
+            proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
     except Exception:
         pass
     return proof
