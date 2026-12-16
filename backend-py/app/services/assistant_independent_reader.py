@@ -107,8 +107,9 @@ def regex_values(field, text, course):
             patterns = (
                 rf"\b{skill}\s*(?:minimum|score|band|of|at least|:|=)*\s*" + NUMBER,
                 NUMBER + rf"\s+in\s+{skill}\b",
-                r"\bno\s+(?:individual\s+)?(?:band|component|skill)\s+(?:below|less than|lower than)\s*" + NUMBER,
-                r"\bminimum(?:\s+of)?\s*" + NUMBER + r"\s+in\s+(?:each|every|all(?: four)?)\s+(?:band|component|skill)",
+                r"\bno\s+(?:individual\s+)?(?:band|component|element|skill)\s+(?:below|less than|lower than)\s*" + NUMBER,
+                r"\b(?:with\s+)?(?:no\s+less\s+than|at\s+least|minimum(?:\s+of)?)\s*" + NUMBER
+                + r"\s+in\s+(?:(?:each|every|any|all(?:\s+four)?)\s+)?(?:band|component|element|skill)s?\b",
             )
         for pattern in patterns:
             for match in re.finditer(pattern, text, re.I):
@@ -142,7 +143,24 @@ def regex_values(field, text, course):
             r"\b(?:intakes?|start dates?|commencement|apply\s+for|apply\s+now|enrol(?:ment)?|starting\s+in|from\s+(?:early|mid|late)?\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|full[- ]?time)",
             text, re.I,
         ):
-            months = [m for m in MONTHS if re.search(r"\b" + m + r"\b", text, re.I)]
+            _abbr = {
+                "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+                "may": "May", "jun": "June", "jul": "July", "aug": "August",
+                "sep": "September", "sept": "September", "oct": "October",
+                "nov": "November", "dec": "December",
+            }
+            found: set[str] = set()
+            for m in MONTHS:
+                if re.search(r"\b" + m + r"\b", text, re.I):
+                    found.add(m)
+            for am in re.finditer(
+                r"\b(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\b(?=\s+20\d{2}\b|\s*[-–]\s*|\s*,)",
+                text, re.I,
+            ):
+                full_m = _abbr.get(am.group(1).lower())
+                if full_m:
+                    found.add(full_m)
+            months = [m for m in MONTHS if m in found]
             if months and not re.search(r"application deadline|closing date|open day|graduation", text, re.I):
                 result.append({field: months})
     elif field in {"course_location", "study_mode", "other_requirement"}:

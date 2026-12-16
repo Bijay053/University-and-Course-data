@@ -164,3 +164,8 @@ def test_named_course_scope_lock_and_course_options_and_ielts_no_less_than_in_co
     assert eh is not None
     assert eh["ielts_overall"] == 6.5
     assert eh["ielts_listening"] == 5.5 and eh["ielts_speaking"] == 5.5
+
+    # C3) Independent reader verifies both "no less than 5.5 in component" and "Jan 2027 / Sep 2027"
+    from app.services.assistant_independent_reader import regex_values
+    assert {"ielts_listening": 5.5} in regex_values("ielts_listening", dom_txt, {})
+    assert {"intake_months": ["January", "September"]} in regex_values("intake_months", opt_text, {})
