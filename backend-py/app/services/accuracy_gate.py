@@ -36,6 +36,7 @@ from app.models import ScrapedCourse, ScrapeRuntimeJob, University
 from app.models.evidence import ScrapedFieldEvidence
 from app.services.scraper.full_page_evidence import (
     discover_central_links_from_html,
+    extract_full_page_intakes,
     extract_full_page_text,
     extract_full_time_duration,
     extract_international_study_mode,
@@ -311,6 +312,7 @@ async def run_university_accuracy_gate(
 
     # Live fetch official pages for pending + approved rows (bounded & deduplicated)
     page_text_cache: dict[str, str] = {}
+    html_cache: dict[str, str] = {}
     fetch_err_cache: dict[str, str] = {}
     central_pages: dict[str, list[tuple[str, str]]] = {"english": [], "fees": []}
     central_doc_fee_rows: list[dict[str, Any]] = []
@@ -328,7 +330,6 @@ async def run_university_accuracy_gate(
         ))[:max_live_fetch]
         tok = os.environ.get("SCRAPE_DO_TOKEN", "").strip()
         sem = asyncio.Semaphore(8)
-        html_cache: dict[str, str] = {}
         async with httpx.AsyncClient(
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"},
@@ -434,6 +435,17 @@ async def run_university_accuracy_gate(
                         source_url=cen_hit["source_url"], accepted_keys=accepted_keys,
                     ))
 
+        # (e0b) Never allow a populated duration alongside tbc_fields=["duration"]
+        tbc_list = ((r.extraction_method or {}).get("application_verification") or {}).get("tbc_fields") or []
+        if r.duration is not None and "duration" in tbc_list:
+            exceptions.append(_make_exc(
+                check="sanity", course_id=r.id, course_name=cname, course_status="pending",
+                field="duration", portal_value=f"{float(r.duration):g} {r.duration_term} (marked TBC)",
+                page_value="either verified duration or null TBC",
+                reason="Duration value is populated while marked TBC in application_verification.tbc_fields",
+                source_url=u, accepted_keys=accepted_keys,
+            ))
+
         # (b) Evidence grounding on key pending fields
         if ptxt:
             # International fee evidence
@@ -512,6 +524,30 @@ async def run_university_accuracy_gate(
                         page_value=f"IELTS {ih['ielts_overall']} ({ih['source']})",
                         reason="IELTS is TBC in portal but published on official course/central page",
                         source_url=ih["source_url"], accepted_keys=accepted_keys,
+                    ))
+
+            # (c2) No false TBC on intake_months (checks Apply buttons, duration lines, module prose)
+            if not r.intake_months:
+                ih = extract_full_page_intakes(ptxt, u, raw_html=html_cache.get(u, ""))
+                if ih is not None:
+                    exceptions.append(_make_exc(
+                        check="no_false_tbc", course_id=r.id, course_name=cname, course_status="pending",
+                        field="intake_months", portal_value="TBC",
+                        page_value=", ".join(ih["intake_months"]),
+                        reason="Intake left TBC while official course page publishes start month(s)",
+                        source_url=ih["source_url"], accepted_keys=accepted_keys,
+                    ))
+
+            # (c3) No false TBC on duration
+            if r.duration is None:
+                dh_tbc = extract_full_time_duration(ptxt, u, course_name=cname)
+                if dh_tbc is not None:
+                    exceptions.append(_make_exc(
+                        check="no_false_tbc", course_id=r.id, course_name=cname, course_status="pending",
+                        field="duration", portal_value="TBC",
+                        page_value=f"{dh_tbc['duration']:g} {dh_tbc['duration_term']}",
+                        reason="Duration left TBC while official course page publishes full-time duration",
+                        source_url=dh_tbc["source_url"], accepted_keys=accepted_keys,
                     ))
 
             # Full-time duration (including generic +1 year placement-variant rule) & student-visa On Campus mode check

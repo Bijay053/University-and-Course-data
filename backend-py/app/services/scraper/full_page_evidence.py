@@ -221,16 +221,31 @@ def expected_placement_duration(base_duration: float, base_term: str, course_nam
     return base_duration, base_term
 
 
+_MONTH_NAMES: tuple[str, ...] = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_MONTH_RE = re.compile(r"\b(" + "|".join(_MONTH_NAMES) + r")\b", re.I)
+_NON_INTAKE_CONTEXT_RE = re.compile(
+    r"\b(?:deadline|closing\s+date|apply\s+by|open\s+day|graduation|exam\s+board|award\s+board|"
+    r"published\s+in|updated\s+in|last\s+reviewed|ucas\s+equal\s+consideration)\b",
+    re.I,
+)
+_PART_TIME_ONLY_BTN_RE = re.compile(r"\bpart[- ]?time\b", re.I)
+_FULL_TIME_BTN_RE = re.compile(r"\bfull[- ]?time\b", re.I)
+
+
 def extract_full_time_duration(page_text: str, url: str, *, course_name: str = "") -> dict[str, Any] | None:
-    """Extract explicit full-time duration (e.g. ``Full-time: 18 months`` or
-    ``1 year full-time``) without confusing it with part-time alternatives.
-    When *course_name* is a placement-year variant (e.g. ``with 12 Month Placement``),
-    adds 1 year to the base taught duration unless the snippet already includes placement."""
+    """Extract explicit full-time duration (e.g. ``Full-time: Around 13 months``,
+    ``Full-time: 18 months``, or ``1 year full-time``) without confusing it with
+    part-time alternatives. When *course_name* is a placement-year variant, adds
+    1 year to the base taught duration unless the snippet already includes placement."""
     if not page_text or not url:
         return None
+    approx = r"(?:(?:around|approx\.?|approximately|about|typically|up\s+to)\s+)?"
     patterns = (
-        re.compile(r"\bfull[- ]?time\s*[:\-]\s*(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\b", re.I),
-        re.compile(r"\b(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\s+full[- ]?time\b", re.I),
+        re.compile(rf"\bfull[- ]?time\s*[:\-]\s*{approx}(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\b", re.I),
+        re.compile(rf"\b{approx}(\d+(?:\.\d+)?)\s*(years?|months?|weeks?)\s+full[- ]?time\b", re.I),
     )
     for line in page_text.splitlines():
         if re.search(r"\bpart[- ]?time\s*[:\-]\s*\d", line, re.I) and not re.search(r"\bfull[- ]?time\b", line, re.I):
@@ -253,6 +268,123 @@ def extract_full_time_duration(page_text: str, url: str, *, course_name: str = "
                     "source": "course",
                     "method": "full_page_evidence:course_duration",
                 }
+    return None
+
+
+def _months_in_text(text: str) -> list[str]:
+    found: list[str] = []
+    for m in _MONTH_RE.finditer(text or ""):
+        canon = m.group(1).title()
+        if canon not in found:
+            found.append(canon)
+    return found
+
+
+def extract_full_page_intakes(
+    page_text: str,
+    url: str,
+    *,
+    raw_html: str = "",
+) -> dict[str, Any] | None:
+    """Generic intake extractor reading all three official course-page sources:
+    1. Apply / enrolment CTA button & link labels (e.g. ``Apply for September enrolment``,
+       ``APPLY FOR THIS COURSE - FULL TIME - JANUARY``, ``full time (January)``)
+    2. Duration / start-date lines (e.g. ``Duration Full-time: Around 13 months, from early September``)
+    3. Module-structure / study-timeline prose (e.g. ``full-time student ... starting in September``)
+    Skips part-time-only apply buttons and non-intake dates (deadlines, open days, graduation).
+    """
+    if (not page_text and not raw_html) or not url:
+        return None
+
+    # 1. Apply / enrolment buttons & links (collect ALL full-time start months)
+    cta_months: list[str] = []
+    cta_snippets: list[str] = []
+    cta_texts: list[str] = []
+    if raw_html:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for el in soup.select("a, button"):
+            t = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+            if t and len(t) <= 140 and re.search(r"\b(?:apply|enrol(?:ment)?|application)\b", t, re.I):
+                cta_texts.append(t)
+    for ln in (page_text or "").splitlines():
+        ls = ln.strip()
+        if ls and len(ls) <= 160 and re.search(r"\b(?:apply|enrol(?:ment)?)\b", ls, re.I):
+            cta_texts.append(ls)
+
+    for ct in cta_texts:
+        if _NON_INTAKE_CONTEXT_RE.search(ct):
+            continue
+        if _PART_TIME_ONLY_BTN_RE.search(ct) and not _FULL_TIME_BTN_RE.search(ct):
+            continue
+        ms = _months_in_text(ct)
+        if ms:
+            for mo in ms:
+                if mo not in cta_months:
+                    cta_months.append(mo)
+            if ct not in cta_snippets and len(cta_snippets) < 3:
+                cta_snippets.append(ct)
+    if cta_months:
+        return {
+            "intake_months": cta_months,
+            "source_url": url,
+            "snippet": " | ".join(cta_snippets)[:500],
+            "source": "course",
+            "method": "full_page_evidence:course_intake",
+        }
+
+    # 2. Duration / explicit start-date / intake lines
+    start_line_patterns = (
+        re.compile(r"\b(?:start\s+dates?|intakes?|commencement|entry\s+points?)\b[^.\n]{0,120}", re.I),
+        re.compile(
+            r"\b(?:duration|full[- ]?time)\b[^.\n]{0,120}\b(?:from\s+(?:early|mid|late)?\s*|starting\s+(?:in\s+)?|commencing\s+(?:in\s+)?)(?:"
+            + "|".join(_MONTH_NAMES) + r")\b",
+            re.I,
+        ),
+    )
+    for ln in (page_text or "").splitlines():
+        if _NON_INTAKE_CONTEXT_RE.search(ln):
+            continue
+        if _PART_TIME_ONLY_BTN_RE.search(ln) and not _FULL_TIME_BTN_RE.search(ln):
+            continue
+        for pat in start_line_patterns:
+            if pat.search(ln):
+                ms = _months_in_text(ln)
+                if ms:
+                    return {
+                        "intake_months": ms,
+                        "source_url": url,
+                        "snippet": ln.strip()[:500],
+                        "source": "course",
+                        "method": "full_page_evidence:course_intake",
+                    }
+
+    # 3. Module-structure / study-timeline prose (e.g. "starting in September and finishing in the following September")
+    prose_re = re.compile(
+        r"\b(?:starting|starts|begin(?:s|ning)?|commenc(?:es|ing)|enrol(?:s|ling)?)\s+(?:in\s+|from\s+)?(?:early\s+|mid[- ]?|late\s+)?("
+        + "|".join(_MONTH_NAMES) + r")\b",
+        re.I,
+    )
+    prose_months: list[str] = []
+    prose_snippet = ""
+    for ln in (page_text or "").splitlines():
+        if _NON_INTAKE_CONTEXT_RE.search(ln):
+            continue
+        if _PART_TIME_ONLY_BTN_RE.search(ln) and not _FULL_TIME_BTN_RE.search(ln):
+            continue
+        for m in prose_re.finditer(ln):
+            mo = m.group(1).title()
+            if mo not in prose_months:
+                prose_months.append(mo)
+            if not prose_snippet:
+                prose_snippet = ln.strip()[:500]
+    if prose_months:
+        return {
+            "intake_months": prose_months,
+            "source_url": url,
+            "snippet": prose_snippet,
+            "source": "course",
+            "method": "full_page_evidence:course_intake",
+        }
     return None
 
 

@@ -34,7 +34,7 @@ _AWARD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("pgce", re.compile(r"\b(?:pgce|initial\s+teacher\s+training)\b", re.I)),
     ("pgdip_pgcert", re.compile(r"\b(?:pgdip|pgcert|postgraduate\s+(?:diploma|certificate))\b", re.I)),
     ("diploma_fe", re.compile(r"\b(?:diploma\s+in\s+teaching|dit\b|cert\s*ed)\b", re.I)),
-    ("masters", re.compile(r"\b(?:masters?\s+degree|ma\b|msc\b|mba\b|mres\b|llm\b|march\b|mfa\b|mph\b)\b", re.I)),
+    ("masters", re.compile(r"\b(?:masters?\s+(?:degree|of\b)|ma\b|msc\b|mba\b|mres\b|llm\b|march\b|mfa\b|mph\b)\b", re.I)),
     ("foundation", re.compile(r"\b(?:foundation\s+degree|fda\b|fdsc\b|certhe\b|certificate\s+in\s+he)\b", re.I)),
     ("honours", re.compile(r"\b(?:honours\s+degree|ba\b|bsc\b|beng\b|llb\b|bed\b|bmus\b|integrated\s+masters?)\b", re.I)),
 ]

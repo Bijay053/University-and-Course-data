@@ -498,6 +498,18 @@ async def stage_course(
     if len(name) < 3:
         return StageResult(False, "course_name too short")
 
+    # Reject obvious non-course hub/category pages BEFORE check_candidate /
+    # persist_quarantine so blocked URLs (e.g. /howtoapply/courses/stem,
+    # /howtoapply/courses/foundationyear) and generic category headers never
+    # trigger live re-fetches or land as needs_confirmation rows in Review.
+    if is_generic_course_category_name(name):
+        return StageResult(False, "rejected: generic category page")
+    if source_url and not skip_url_block:
+        blocked, block_reason = is_blocked_page(source_url, payload.get("page_title"))
+        if blocked:
+            log.info("blocked_page rejected %r: %s (%s)", name, block_reason, source_url)
+            return StageResult(False, f"rejected: blocked_page:{block_reason}")
+
     # Verify the complete offering before legacy fallback, preservation or
     # permissive degree/fee guards can admit it to ordinary review. A hold is
     # persisted separately and never reported as an imported course.
@@ -522,12 +534,19 @@ async def stage_course(
     ).limit(1))).scalar_one_or_none()
     if application_decision["bucket"] != "staged" or existing_hold is not None:
         row, application_decision = await persist_quarantine(db, candidate, scrape_job_id, evidence)
-        if application_decision["bucket"] == "staged" and row.status == "pending":
-            return StageResult(True, "promoted_from_hold", scraped_course_id=row.id, extra={
-                "bucket": "staged",
-                "reason_codes": [],
-                "promoted_from_hold": True,
-            })
+        if application_decision["bucket"] == "staged" and row.status in ("pending", "review_ready"):
+            preserved = bool(application_decision.get("preserved_confirmed_pending"))
+            return StageResult(
+                True,
+                "preserved_confirmed_pending" if preserved else "promoted_from_hold",
+                scraped_course_id=row.id,
+                extra={
+                    "bucket": "staged",
+                    "reason_codes": [],
+                    "promoted_from_hold": not preserved,
+                    "preserved_confirmed_pending": preserved,
+                },
+            )
         return StageResult(False, application_decision["bucket"], scraped_course_id=row.id, extra={
             "bucket": application_decision["bucket"],
             "reason_codes": application_decision["reason_codes"],
@@ -550,37 +569,11 @@ async def stage_course(
     if getattr(candidate, "degree_level", None):
         payload["degree_level"] = candidate.degree_level
 
-    # Diff item G (MIGRATION_AUDIT.md §6): reject staging when course_name
-    # is just a catalogue header ("Business", "Master's Degrees", "Single
-    # Subjects"). These slip through when discovery walks a category
-    # landing page and treats every nav item as a real course; keeping
-    # them out of scraped_courses is cheaper than rejecting them later
-    # in the review modal.
-    if is_generic_course_category_name(name):
-        return StageResult(False, "rejected: generic category page")
-
     # ``intake_months`` is a calendar-month column.  Apply the shared
     # persistence guard before any staging gate or approved-row preservation so
     # period labels (Rolling / ROI / Research Term) cannot reach JSONB, while
     # real months in a mixed extractor result remain available.
     payload = sanitize_intake_months_payload(payload)
-
-    # Phase A defence-in-depth: refuse to stage a course whose source URL
-    # is on the page blocklist (apply / fees / news / faculty / etc.).
-    # Discovery should have caught this earlier; if a regression there
-    # ever lets one through, this stops the bad row from being saved.
-    # skip_url_block=True is passed by the orchestrator when the URL already
-    # matched discovery.course_detail_url_patterns — those patterns act as an
-    # explicit allow-list, so running the global block-list check a second time
-    # here would incorrectly reject valid detail pages whose URL paths happen to
-    # contain a segment that is also a known listing-page substring
-    # (e.g. Lancaster's /study/postgraduate/postgraduate-courses/… which
-    # matches the global "/study/postgraduate/" pattern).
-    if source_url and not skip_url_block:
-        blocked, block_reason = is_blocked_page(source_url, payload.get("page_title"))
-        if blocked:
-            log.info("blocked_page rejected %r: %s (%s)", name, block_reason, source_url)
-            return StageResult(False, f"rejected: blocked_page:{block_reason}")
 
     # Bugs A / B / C (Torrens T007 sweep): staging gate that rejects category
     # landing pages, domestic-only courses, and online-only courses.  Runs
@@ -1216,8 +1209,15 @@ async def stage_course(
                         continue
                     _old_campus = (_ocampus or "").strip().casefold()
                     _old_year = str(_oyear or "").strip().removesuffix(".0")
-                    if _old_campus == _new_campus and (
-                        _old_year == _new_year or not _old_year or not _new_year or _same_base
+                    _is_recovery = str(scrape_job_id or "").startswith("job_air_")
+                    _campus_compatible = (
+                        _old_campus == _new_campus
+                        or not _old_campus
+                        or not _new_campus
+                        or (_same_exact and (_is_recovery or _old_campus in _new_campus or _new_campus in _old_campus))
+                    )
+                    if _campus_compatible and (
+                        _old_year == _new_year or not _old_year or not _new_year or _same_base or _is_recovery
                     ):
                         _superseded_ids.append(_oid)
                 if _superseded_ids:
@@ -1244,6 +1244,12 @@ async def stage_course(
             if k in PERSISTABLE_STAGING_PAYLOAD_FIELDS
         },
     )
+    # Never store a default/guessed duration alongside tbc_fields=["duration"].
+    _av_tbc = ((sc.extraction_method or {}).get("application_verification") or {}).get("tbc_fields") or []
+    if "duration" in _av_tbc:
+        sc.duration = None
+        sc.duration_term = None
+
     # SQLAlchemy's insert default is not populated until flush; all newly
     # staged rows must be pending before eligibility helpers inspect them.
     sc.status = "pending"

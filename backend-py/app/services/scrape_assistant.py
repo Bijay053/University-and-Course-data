@@ -1083,7 +1083,7 @@ def known_sources(prompt, ctx, sampled):
     """Prefer verified stored paths over a separate model call that guesses URLs."""
     coverage = bool(re.search(r"missing|not\s+(?:listed|shown|showing)|catalog|compar|coverage", prompt, re.I))
     if re.search(r"\ball\s+courses?\b", prompt, re.I) and not re.search(
-        r"fix|correct|verif|ielts|english|fee|duration|location|band", prompt, re.I
+        r"fix|correct|verif|ielts|english|fee|duration|location|band|intake|start\s*date|enrol|tbc", prompt, re.I
     ):
         coverage = True
     from app.services.assistant_action_scope import catalogue_forbidden

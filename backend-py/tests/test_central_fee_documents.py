@@ -95,3 +95,29 @@ def test_banner_and_open_day_images_filtered_in_vision_and_gate():
     urls = [u for u, _alt in candidates]
     assert bad_url not in urls
     assert "https://www.worcester.ac.uk/docs/ielts-table.png" in urls
+
+
+def test_generic_intake_and_around_duration_extractors():
+    from app.services.scraper.full_page_evidence import (
+        extract_full_page_intakes,
+        extract_full_time_duration,
+    )
+
+    u = "https://www.worcester.ac.uk/courses/cultural-studies-ma"
+    txt_cs = "Duration\nFull-time: Around 13 months, from early September\n"
+    d = extract_full_time_duration(txt_cs, u)
+    assert d is not None and d["duration"] == 13.0 and d["duration_term"] == "Month"
+    i_cs = extract_full_page_intakes(txt_cs, u)
+    assert i_cs is not None and i_cs["intake_months"] == ["September"]
+
+    txt_spa = "As a full-time student you will study across two semesters, starting in September and finishing in the following September."
+    i_spa = extract_full_page_intakes(txt_spa, "https://www.worcester.ac.uk/courses/sport-performance-analysis-msc")
+    assert i_spa is not None and i_spa["intake_months"] == ["September"]
+
+    html_dom = '<a class="btn" href="/apply">Apply for September enrolment</a>'
+    i_dom = extract_full_page_intakes("Apply for September enrolment", "https://www.worcester.ac.uk/courses/understanding-domestic", raw_html=html_dom)
+    assert i_dom is not None and i_dom["intake_months"] == ["September"]
+
+    html_pm = '<a href="/apply1">Apply now - full time (January)</a><a href="/apply2">Apply now - full time (September)</a><a href="/apply3">Apply part time (May)</a>'
+    i_pm = extract_full_page_intakes("", "https://www.worcester.ac.uk/courses/pre-masters-in-business", raw_html=html_pm)
+    assert i_pm is not None and i_pm["intake_months"] == ["January", "September"]
