@@ -790,41 +790,148 @@ def extract_central_english_for_level(
     return None
 
 
+_CALENDAR_PAGE_HINT_RE = re.compile(
+    r"(?:term[-_ ]?dates?|semester[-_ ]?(?:and[-_ ]?term[-_ ]?)?dates?|academic[-_ ]?calendar|"
+    r"start[-_ ]?dates?|key[-_ ]?dates?|intake[-_ ]?dates?|intakes?)",
+    re.I,
+)
+_CALENDAR_START_BLOCK_RE = re.compile(
+    r"\b(?:intake|start\s+(?:date|of\s+(?:semester|term|block|teaching|course))|"
+    r"entry\s+(?:date|point)|commence\w*|term\s+date|academic\s+year|"
+    r"semester\s+(?:one|two|three|1|2|3)|trimester\s+(?:one|two|three|1|2|3)|"
+    r"induction|enrol(?:ment|lment)|new\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+students)\b",
+    re.I,
+)
+_CALENDAR_NON_START_ROW_RE = re.compile(
+    r"\b(?:end\s+of\s+(?:semester|term|block|teaching)|study\s+break|winter\s+break|"
+    r"spring\s+break|summer\s+break|christmas\s+break|easter\s+break|bank\s+holiday|"
+    r"assessment\s+period|exam(?:ination)?\s+period|dissertation\s+hand[- ]?in|graduation)\b",
+    re.I,
+)
+_DMY_DATE_RE = re.compile(r"\b(0?[1-9]|[12]\d|3[01])/(0?[1-9]|1[0-2])/(20\d{2})\b")
+_ISO_DATE_CENTRAL_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_CENTRAL_MONTH_NAMES = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_CENTRAL_MONTH_NUM_TO_LC = {i + 1: m.lower() for i, m in enumerate(_CENTRAL_MONTH_NAMES)}
+_CENTRAL_MONTH_ABBR_PAT = {
+    "january": r"\b(?:january|jan\.?)\b",
+    "february": r"\b(?:february|feb\.?)\b",
+    "march": r"\b(?:march|mar\.?)\b",
+    "april": r"\b(?:april|apr\.?)\b",
+    "june": r"\b(?:june|jun\.?)\b",
+    "july": r"\b(?:july|jul\.?)\b",
+    "august": r"\b(?:august|aug\.?)\b",
+    "september": r"\b(?:september|sept?\.?)\b",
+    "october": r"\b(?:october|oct\.?)\b",
+    "november": r"\b(?:november|nov\.?)\b",
+    "december": r"\b(?:december|dec\.?)\b",
+}
+_CENTRAL_MAY_MONTH_RE = re.compile(
+    r"\bMay\b(?!\s+(?:be|have|vary|apply|change|differ|require|also|not|need|include|offer|still|take|result|lead|depend)\b)"
+)
+
+
+def _central_block_months(block: str, *, allow_numeric_dates: bool = True) -> set[str]:
+    """Return lowercase month names evidenced as start/intake months in a central calendar block."""
+    if not block or _CALENDAR_NON_START_ROW_RE.search(block):
+        return set()
+    found: set[str] = set()
+    for m_lc, pat in _CENTRAL_MONTH_ABBR_PAT.items():
+        if re.search(pat, block, re.I):
+            found.add(m_lc)
+    if _CENTRAL_MAY_MONTH_RE.search(block):
+        found.add("may")
+    if allow_numeric_dates:
+        for m_dmy in _DMY_DATE_RE.finditer(block):
+            mo_num = int(m_dmy.group(2))
+            if mo_num in _CENTRAL_MONTH_NUM_TO_LC:
+                found.add(_CENTRAL_MONTH_NUM_TO_LC[mo_num])
+        for m_iso in _ISO_DATE_CENTRAL_RE.finditer(block):
+            mo_num = int(m_iso.group(2))
+            if mo_num in _CENTRAL_MONTH_NUM_TO_LC:
+                found.add(_CENTRAL_MONTH_NUM_TO_LC[mo_num])
+    return found
+
+
 def verify_central_intakes(
     central_sources: list[dict[str, Any]] | None,
     home: str,
     expected_months: list[str],
+    *,
+    values: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Confirm intake/start months from an official central dates/entry page."""
+    """Confirm intake/start months from an official central dates/entry/academic calendar page.
+
+    Supports both single-block matches and multi-block confirmation on a verified
+    university term-dates / academic-calendar page (including ``DD/MM/YYYY`` and
+    ISO start-of-semester/block tables), while ignoring end-of-term and break rows.
+    """
     if not central_sources or not expected_months:
         return None
     want = {str(m).strip().casefold() for m in expected_months if m}
+    # Normalize any dated or abbreviated expected month labels (e.g. "Sep 2027" -> "september")
+    norm_want: set[str] = set()
+    for w in want:
+        matched = False
+        for m_lc, pat in _CENTRAL_MONTH_ABBR_PAT.items():
+            if re.search(pat, w, re.I):
+                norm_want.add(m_lc)
+                matched = True
+        if not matched and re.search(r"\bmay\b", w, re.I):
+            norm_want.add("may")
+            matched = True
+        if not matched:
+            norm_want.add(w)
+    want = norm_want
     if not want:
         return None
+
+    level, _ = infer_course_level_and_awards(values or {}) if values else ("", set())
+
     for src in central_sources:
         if not isinstance(src, dict):
             continue
         kind = str(src.get("kind") or "auto").lower()
-        if kind not in ("auto", "dates", "intakes", "english", "international"):
+        if kind not in ("auto", "dates", "intakes", "calendar", "english", "international", "admissions"):
             continue
         c_url = str(src.get("url") or "").strip()
         c_html = str(src.get("html") or "")
         if not c_html or not _is_official_central_url(c_url, home):
             continue
         soup = _clean_soup(c_html)
+        page_title = _norm(soup.title.get_text(" ", strip=True)) if soup.title else ""
+        h1_txt = _norm(soup.h1.get_text(" ", strip=True)) if soup.h1 else ""
+        is_calendar_page = bool(
+            kind in ("dates", "intakes", "calendar")
+            or _CALENDAR_PAGE_HINT_RE.search(c_url)
+            or _CALENDAR_PAGE_HINT_RE.search(f"{page_title} {h1_txt}")
+        )
+
+        # Pass 1: single block confirms all expected months.
+        # Pass 2 (on dedicated calendar/term-dates pages): aggregate across start blocks
+        # on the same page (e.g. Semester 1 block has September, Semester 2 block has January).
+        covered: dict[str, str] = {}
         for block in _blocks_from_soup(soup):
-            if not re.search(r"\b(?:intake|start\s+date|entry\s+date|entry\s+point|commence|term\s+date|academic\s+year)\b", block, re.I):
+            if _CALENDAR_NON_START_ROW_RE.search(block):
                 continue
-            bl = block.casefold()
-            def _month_present(m: str) -> bool:
-                if m == "may":
-                    # Avoid matching the English modal verb "may" (e.g. "term dates may vary")
-                    return bool(re.search(
-                        r"\bMay\b(?!\s+(?:be|have|vary|apply|change|differ|require|also|not|need|include|offer)\b)",
-                        block,
-                    ))
-                return bool(re.search(r"\b" + re.escape(m[:3]) + r"[a-z]*\b", bl))
-            if all(_month_present(m) for m in want):
+            if level and _block_belongs_to_other_level(block, level):
+                continue
+            has_cue = bool(
+                re.search(
+                    r"\b(?:intake|start\s+date|entry\s+date|entry\s+point|commence|term\s+date|academic\s+year)\b",
+                    block,
+                    re.I,
+                )
+                or (is_calendar_page and _CALENDAR_START_BLOCK_RE.search(block))
+            )
+            if not has_cue:
+                continue
+            block_months = _central_block_months(block, allow_numeric_dates=is_calendar_page)
+            if not block_months:
+                continue
+            if want <= block_months:
                 return {
                     "value": ", ".join(expected_months),
                     "snippet": block[:400],
@@ -833,6 +940,83 @@ def verify_central_intakes(
                     "official_central_page": True,
                     "method": "official_central_page:intakes",
                 }
+            if is_calendar_page:
+                for m in (want & block_months):
+                    covered.setdefault(m, block[:180])
+        if is_calendar_page and want <= set(covered.keys()):
+            snippets = list(dict.fromkeys(covered.values()))
+            return {
+                "value": ", ".join(expected_months),
+                "snippet": " | ".join(snippets)[:400],
+                "source_url": c_url,
+                "promoted": True,
+                "official_central_page": True,
+                "method": "official_central_page:intakes",
+            }
+    return None
+
+
+_STANDARD_LEVEL_INTAKE_RE = re.compile(
+    r"\b(?:all\s+(?:undergraduate|postgraduate(?:\s+taught)?|full[- ]?time)?\s*(?:courses?|programmes?|programs?|degrees?)\s+"
+    r"(?:start|commence|begin)\s+in|"
+    r"standard\s+(?:undergraduate|postgraduate(?:\s+taught)?)?\s*(?:intake|start\s+date|entry\s+point)s?\s*(?:is|are|:))\b",
+    re.I,
+)
+
+
+def extract_central_intakes_for_level(
+    central_sources: list[dict[str, Any]] | None,
+    home: str,
+    values: dict[str, Any],
+    course_page_text: str,
+) -> dict[str, Any] | None:
+    """Extract standard level-wide intake months from an official central dates page
+    ONLY when the page explicitly states a standard university/level intake without
+    course-specific exceptions and the course page does not contradict it."""
+    if not central_sources:
+        return None
+    level, awards = infer_course_level_and_awards(values)
+    course_name = str(values.get("course_name") or "")
+    if not level:
+        return None
+    for src in central_sources:
+        if not isinstance(src, dict):
+            continue
+        kind = str(src.get("kind") or "auto").lower()
+        if kind not in ("auto", "dates", "intakes", "calendar", "admissions", "international"):
+            continue
+        compat, dedicated_level = _source_level_compatible(src, level)
+        if not compat:
+            continue
+        c_url = str(src.get("url") or "").strip()
+        c_html = str(src.get("html") or "")
+        if not c_html or not _is_official_central_url(c_url, home):
+            continue
+        soup = _clean_soup(c_html)
+        for block in _blocks_from_soup(soup):
+            if not _STANDARD_LEVEL_INTAKE_RE.search(block):
+                continue
+            if not (dedicated_level or _level_matches_text(block, level, awards)):
+                continue
+            if _block_belongs_to_other_level(block, level):
+                continue
+            if _exception_blocks_course(block, course_name):
+                continue
+            months_lc = _central_block_months(block, allow_numeric_dates=False)
+            if not months_lc or len(months_lc) > 4:
+                continue
+            ordered = [m for m in _CENTRAL_MONTH_NAMES if m.lower() in months_lc]
+            return {
+                "intake_months": ordered,
+                "evidence": {
+                    "value": ", ".join(ordered),
+                    "snippet": block[:400],
+                    "source_url": c_url,
+                    "promoted": True,
+                    "official_central_page": True,
+                    "method": "official_central_page:intakes_level_default",
+                },
+            }
     return None
 
 
