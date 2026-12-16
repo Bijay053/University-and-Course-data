@@ -11286,27 +11286,59 @@ async def extract_course(
                 and 0 < _dur_years < 2.0
             )
             if _dur_years > _SUSPICIOUS_MAX or _dur_years < 0.25 or _bachelor_floor_breach:
-                # Nullify the value so bad data never reaches staging.
-                # A missing duration is better than a wrong one — operators
-                # can fill it via the review UI; a wrong value propagates silently.
-                payload["duration"] = None
-                payload["duration_term"] = None
-                if "suspicious_duration" not in _scrape_warnings:
-                    _scrape_warnings.append("suspicious_duration")
-                if emit:
-                    _reason = (
-                        "bachelor degree floor"
-                        if _bachelor_floor_breach
-                        else "sanity limit"
+                # Before nullifying, try re-parsing directly from an explicit
+                # "<N> year(s) full-time" / "full-time (over) <N> year(s)" phrase
+                # on the page (handles cases where a pupil age range like "5-11 years"
+                # or a placement week count beat the real course length).
+                _re_parsed_years: float | None = None
+                try:
+                    import re as _re_dur_rec
+                    from app.services.scraper.extractors.duration import _normalise_duration_prose
+                    _probe_txt = _normalise_duration_prose(
+                        (text or "") if "text" in locals() and isinstance(text, str) else ""
                     )
-                    await emit(
-                        "status",
-                        f"[NULLIFIED] {payload.get('course_name','?')[:40]} — duration {_dur_val} {_dur_term} ({_dur_years:.1f} yrs) exceeds {_reason}; cleared",
-                        phase="extract",
-                        kind="scrape_warning",
-                        warning="suspicious_duration",
-                        url=url,
-                    )
+                    if not _probe_txt and isinstance(html, str):
+                        from app.services.scraper.extractors._text import html_to_text as _h2t
+                        _probe_txt = _normalise_duration_prose(_h2t(html))
+                    for _m_ft in _re_dur_rec.finditer(
+                        r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+full[- ]?time\b"
+                        r"|\bfull[- ]?time\s*(?:over\s+)?(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b",
+                        _probe_txt,
+                        _re_dur_rec.I,
+                    ):
+                        _cand_y = float(_m_ft.group(1) or _m_ft.group(2))
+                        _min_ok = 2.0 if (_is_bachelor_only and not _is_honours_one_year and not _is_topup_one_year) else 0.5
+                        if _min_ok <= _cand_y <= _SUSPICIOUS_MAX:
+                            _re_parsed_years = _cand_y
+                            break
+                except Exception:
+                    _re_parsed_years = None
+
+                if _re_parsed_years is not None:
+                    payload["duration"] = _re_parsed_years
+                    payload["duration_term"] = "Year"
+                else:
+                    # Nullify the value so bad data never reaches staging.
+                    # A missing duration is better than a wrong one — operators
+                    # can fill it via the review UI; a wrong value propagates silently.
+                    payload["duration"] = None
+                    payload["duration_term"] = None
+                    if "suspicious_duration" not in _scrape_warnings:
+                        _scrape_warnings.append("suspicious_duration")
+                    if emit:
+                        _reason = (
+                            "bachelor degree floor"
+                            if _bachelor_floor_breach
+                            else "sanity limit"
+                        )
+                        await emit(
+                            "status",
+                            f"[NULLIFIED] {payload.get('course_name','?')[:40]} — duration {_dur_val} {_dur_term} ({_dur_years:.1f} yrs) exceeds {_reason}; cleared",
+                            phase="extract",
+                            kind="scrape_warning",
+                            warning="suspicious_duration",
+                            url=url,
+                        )
         except (TypeError, ValueError):
             pass
 

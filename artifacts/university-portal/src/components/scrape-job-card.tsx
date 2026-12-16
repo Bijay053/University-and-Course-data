@@ -688,6 +688,19 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
   const extractionStartRef = useRef<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [resultSummary, setResultSummary] = useState<{ imported: number; skipped: number; errors: number } | null>(null);
+  type UniversitySummary = {
+    catalogueTotal: number;
+    found: number;
+    eligible: number;
+    pending: number;
+    held: number;
+    excluded: number;
+    approved: number;
+    tbcCount: number;
+    excludedByReason: Record<string, number>;
+    fullDiscoveryPassed: boolean;
+  };
+  const [universitySummary, setUniversitySummary] = useState<UniversitySummary | null>(null);
   const [completedSkipReasons, setCompletedSkipReasons] = useState<Record<string, number> | undefined>();
   const [completedJobId, setCompletedJobId] = useState<string | null>(null);
   const [targetedRetryDiagnostic, setTargetedRetryDiagnostic] = useState<TargetedRetryDiagnostic | null>(null);
@@ -1845,6 +1858,13 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
             }
           }
 
+          const rawUniSummary = (data as { universitySummary?: UniversitySummary | null }).universitySummary;
+          if (rawUniSummary) {
+            setUniversitySummary(rawUniSummary);
+            if (rawUniSummary.fullDiscoveryPassed) {
+              setUrlFilterWarning(prev => (prev?.kind === "category_pages" ? null : prev));
+            }
+          }
           const doneLog = data.logs.find((l) => l.event === "done");
           if (doneLog) {
             setResultSummary({
@@ -2976,8 +2996,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
         {/* ── DONE: Result summary ──────────────────────────────────── */}
         {replayPhase === "idle" && phase === "done" && (
           <>
-            {/* URL filter warning persists into done state */}
-            {urlFilterWarning && (
+            {/* URL filter warning persists into done state (suppress false-alarm category_pages when full discovery passed) */}
+            {urlFilterWarning && !(urlFilterWarning.kind === "category_pages" && universitySummary?.fullDiscoveryPassed) && (
               <div className={`rounded-lg border p-2.5 space-y-2 text-[11px] ${
                 urlFilterWarning.kind === "category_pages" ? "bg-red-50 border-red-300" : "bg-amber-50 border-amber-300"
               }`}>
@@ -3183,32 +3203,71 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
               </div>
             )}
 
-            {resultSummary && (
+            {(universitySummary || resultSummary) && (
               <div className="space-y-1.5">
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="bg-green-50 rounded-lg p-2">
-                    <div className="text-lg font-bold text-green-700">{resultSummary.imported}</div>
-                    <div className="text-xs text-green-600">Staged</div>
-                  </div>
-                  <div className="bg-amber-50 rounded-lg p-2">
-                    <div className="text-lg font-bold text-amber-700">{resultSummary.skipped}</div>
-                    <div className="text-xs text-amber-600">Skipped</div>
-                  </div>
-                  <div className="bg-red-50 rounded-lg p-2">
-                    <div className="text-lg font-bold text-red-700">{resultSummary.errors}</div>
-                    <div className="text-xs text-red-600">Errors</div>
-                  </div>
-                </div>
-                {(() => {
-                  const accounted = resultSummary.imported + resultSummary.skipped;
-                  const officialTotal = Math.max(accounted, progress?.total || 0);
-                  if (officialTotal <= 0) return null;
-                  return (
-                    <div className="text-xs text-muted-foreground text-center" data-testid="scrape-card-coverage">
-                      coverage: {accounted} of {officialTotal} official courses accounted for
+                {universitySummary ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-2 text-center" data-testid="scrape-card-university-summary">
+                      <div className="bg-green-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-green-700">{universitySummary.pending}</div>
+                        <div className="text-xs text-green-600">
+                          Pending{universitySummary.tbcCount > 0 ? ` (${universitySummary.tbcCount} TBC)` : ""}
+                        </div>
+                      </div>
+                      <div className="bg-amber-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-amber-700">{universitySummary.held}</div>
+                        <div className="text-xs text-amber-600">Held</div>
+                      </div>
+                      <div className="bg-slate-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-slate-700">{universitySummary.excluded}</div>
+                        <div className="text-xs text-slate-600">Excluded</div>
+                      </div>
                     </div>
-                  );
-                })()}
+                    <div className="text-[11px] text-muted-foreground text-center space-y-0.5" data-testid="scrape-card-coverage">
+                      <div>
+                        Catalogue {universitySummary.catalogueTotal} · Found {universitySummary.found} · Eligible {universitySummary.eligible}
+                        {universitySummary.approved > 0 ? ` · Approved ${universitySummary.approved}` : ""}
+                      </div>
+                      {Object.keys(universitySummary.excludedByReason).length > 0 && (
+                        <div className="text-[10px] text-slate-500 truncate" title={Object.entries(universitySummary.excludedByReason).map(([k, v]) => `${k}: ${v}`).join(", ")}>
+                          Excluded: {Object.entries(universitySummary.excludedByReason).slice(0, 4).map(([k, v]) => `${k.replace(/_/g, " ")} ${v}`).join(" · ")}
+                        </div>
+                      )}
+                      {resultSummary && (
+                        <div className="text-[10px] text-slate-400">
+                          Last run: {resultSummary.imported} staged · {resultSummary.skipped} skipped · {resultSummary.errors} errors
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : resultSummary ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="bg-green-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-green-700">{resultSummary.imported}</div>
+                        <div className="text-xs text-green-600">Staged</div>
+                      </div>
+                      <div className="bg-amber-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-amber-700">{resultSummary.skipped}</div>
+                        <div className="text-xs text-amber-600">Skipped</div>
+                      </div>
+                      <div className="bg-red-50 rounded-lg p-2">
+                        <div className="text-lg font-bold text-red-700">{resultSummary.errors}</div>
+                        <div className="text-xs text-red-600">Errors</div>
+                      </div>
+                    </div>
+                    {(() => {
+                      const accounted = resultSummary.imported + resultSummary.skipped;
+                      const officialTotal = Math.max(accounted, progress?.total || 0);
+                      if (officialTotal <= 0) return null;
+                      return (
+                        <div className="text-xs text-muted-foreground text-center" data-testid="scrape-card-coverage">
+                          coverage: {accounted} of {officialTotal} official courses accounted for
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : null}
               </div>
             )}
 

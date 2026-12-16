@@ -365,8 +365,16 @@ async def dispatch_quality_actions(
         Pre-computed average if caller already has it; re-queried from DB
         when None.
     """
+    import inspect
     result = DispatchResult()
-    emit_fn = emit if callable(emit) else (lambda *a, **kw: None)
+
+    async def emit_fn(*a: Any, **kw: Any) -> Any:
+        if callable(emit):
+            res = emit(*a, **kw)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        return None
 
     if overall_avg is None:
         overall_avg = await get_avg_completeness(job_id, db)

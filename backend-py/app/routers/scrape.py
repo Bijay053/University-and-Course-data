@@ -1166,8 +1166,76 @@ async def get_status(
         error_message=job.error_message or "",
     )
     sanitize_provider_logs(logs)
+    university_summary: dict | None = None
+    if job.university_id:
+        try:
+            _u_rows = (await db.execute(
+                _text("""
+                    SELECT status, eligibility_reason, extraction_method
+                    FROM scraped_courses
+                    WHERE university_id = :u
+                      AND status IN ('pending', 'review', 'review_ready', 'needs_confirmation', 'held', 'excluded', 'approved')
+                """),
+                {"u": job.university_id},
+            )).all()
+            _pending_n = 0
+            _held_n = 0
+            _excluded_n = 0
+            _approved_n = 0
+            _tbc_n = 0
+            _excl_by_reason: dict[str, int] = {}
+            for _st, _er, _em in _u_rows:
+                if _st in ("pending", "review", "review_ready"):
+                    _pending_n += 1
+                    if isinstance(_em, dict):
+                        _av = _em.get("application_verification")
+                        if isinstance(_av, dict) and (_av.get("tbc_fields") or []):
+                            _tbc_n += 1
+                elif _st in ("needs_confirmation", "held"):
+                    _held_n += 1
+                elif _st == "excluded":
+                    _excluded_n += 1
+                    _rk = ((_er or "excluded").split(",")[0]).strip() or "excluded"
+                    _excl_by_reason[_rk] = _excl_by_reason.get(_rk, 0) + 1
+                elif _st == "approved":
+                    _approved_n += 1
+            _found_n = _pending_n + _held_n + _excluded_n + _approved_n
+            _eligible_n = _pending_n + _held_n + _approved_n
+            _cat_total: int | None = None
+            _cov_row = (await db.execute(
+                _text("""
+                    SELECT catalogue_total, coverage_pct FROM coverage_reports
+                    WHERE university_id = :u
+                    ORDER BY created_at DESC LIMIT 1
+                """),
+                {"u": job.university_id},
+            )).first()
+            if _cov_row and _cov_row[0]:
+                _cat_total = int(_cov_row[0])
+            _full_disc_ok = bool(
+                (_pending_n + _approved_n >= 10)
+                or (_cov_row and _cov_row[1] is not None and float(_cov_row[1]) >= 50.0)
+            )
+            university_summary = {
+                "catalogueTotal": max(_cat_total or 0, _found_n),
+                "found": _found_n,
+                "eligible": _eligible_n,
+                "pending": _pending_n,
+                "held": _held_n,
+                "excluded": _excluded_n,
+                "approved": _approved_n,
+                "tbcCount": _tbc_n,
+                "excludedByReason": dict(
+                    sorted(_excl_by_reason.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+                ),
+                "fullDiscoveryPassed": _full_disc_ok,
+            }
+        except Exception:
+            university_summary = None
+
     return {
         "provider_failure": provider_failure,
+        "universitySummary": university_summary,
         "id": job.runtime_job_id,
         "runtimeJobId": job.runtime_job_id,
         "jobId": job.runtime_job_id,
