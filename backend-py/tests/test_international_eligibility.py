@@ -75,6 +75,20 @@ def test_partner_delivery_holds_without_explicit_intl_confirmation():
     assert res["hold"] is True
     assert res["reason"] == PARTNER_DELIVERY_HOLD_REASON
 
+    # Own university campus with study-abroad partner institution mention must NOT be flagged
+    abroad_html = """
+    <html><body><main>
+      <h1>Biological Sciences (Biology) BSc (Hons)</h1>
+      <p>Broaden your academic horizons by studying abroad for a semester or a whole year in one of our partner institutions.</p>
+    </main></body></html>
+    """
+    assert detect_partner_delivery(
+        "Worcester",
+        abroad_html,
+        university_name="University of Worcester",
+        is_html=True,
+    ) is None
+
     # Own university campus must NOT be flagged as partner delivery
     own_html = "<html><body><main><h1>Accounting BSc</h1><p>Taught at St John's Campus, Worcester.</p></main></body></html>"
     assert detect_partner_delivery(

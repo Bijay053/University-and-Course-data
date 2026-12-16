@@ -160,6 +160,14 @@ _PARTNER_TEXT_RE = re.compile(
     re.I,
 )
 
+# Study-abroad / exchange mentions ("studying abroad for a semester ... in one of
+# our partner institutions") are NOT partner-college course delivery.
+_STUDY_ABROAD_EXCHANGE_RE = re.compile(
+    r"\b(?:study(?:ing)?\s+abroad|semester\s+abroad|year\s+abroad|exchange\s+(?:programme|program|semester|year)|"
+    r"international\s+exchange|erasmus|turing\s+scheme)\b",
+    re.I,
+)
+
 # Explicit confirmation that international students / visa sponsorship CAN apply
 # to this specific partner-delivered course (never satisfied by generic
 # university-wide standard fee boilerplate).
@@ -346,7 +354,14 @@ def detect_partner_delivery(
         ):
             partner_loc_hit = True
 
-    partner_text_match = _PARTNER_TEXT_RE.search(text) if text else None
+    partner_text_match = None
+    if text:
+        for _pm in _PARTNER_TEXT_RE.finditer(text):
+            _pquote = _clean_sentence_around(text, _pm)
+            if _STUDY_ABROAD_EXCHANGE_RE.search(_pquote):
+                continue
+            partner_text_match = _pm
+            break
 
     if not partner_loc_hit and not partner_text_match:
         return None
