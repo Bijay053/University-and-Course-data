@@ -592,13 +592,27 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
                 if hasattr(row, k):
                     setattr(row, k, v)
             if "ielts_overall" in decl_payload and decl_payload.get("ielts_overall") is not None:
-                _rs = dict(methods.get("requirement_status") or {})
-                _rs["englishComponents"] = {"state": "verified", "source": "central_english_page"}
-                methods["requirement_status"] = _rs
+                from .requirement_status import build_requirement_status
+                _eng_evs = [
+                    {
+                        "field_key": e.get("field_key"),
+                        "source_url": e.get("source_url") or row.course_website,
+                        "snippet": e.get("snippet") or "",
+                        "method": e.get("method") or "central_english_page",
+                    }
+                    for e in decl_evidence
+                    if str(e.get("field_key") or "").startswith("ielts_")
+                ]
+                _eng_url = (_eng_evs[0]["source_url"] if _eng_evs else None) or row.course_website
+                _built_rs = build_requirement_status(
+                    row,
+                    evidence=_eng_evs,
+                    source_url=_eng_url,
+                    previous=getattr(row, "requirement_status", None),
+                )
+                methods["requirement_status"] = _built_rs
                 if hasattr(row, "requirement_status"):
-                    _col_rs = dict(row.requirement_status or {})
-                    _col_rs["englishComponents"] = {"state": "verified", "source": "central_english_page"}
-                    row.requirement_status = _col_rs
+                    row.requirement_status = _built_rs
                 row.scrape_warnings = [
                     w for w in (row.scrape_warnings or [])
                     if str(w) not in {"english_section_detected_scores_blank", "english_tbc"}
