@@ -595,6 +595,10 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
                 _rs = dict(methods.get("requirement_status") or {})
                 _rs["englishComponents"] = {"state": "verified", "source": "central_english_page"}
                 methods["requirement_status"] = _rs
+                if hasattr(row, "requirement_status"):
+                    _col_rs = dict(row.requirement_status or {})
+                    _col_rs["englishComponents"] = {"state": "verified", "source": "central_english_page"}
+                    row.requirement_status = _col_rs
                 row.scrape_warnings = [
                     w for w in (row.scrape_warnings or [])
                     if str(w) not in {"english_section_detected_scores_blank", "english_tbc"}
