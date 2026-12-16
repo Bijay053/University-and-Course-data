@@ -1202,19 +1202,28 @@ async def get_status(
             _found_n = _pending_n + _held_n + _excluded_n + _approved_n
             _eligible_n = _pending_n + _held_n + _approved_n
             _cat_total: int | None = None
-            _cov_row = (await db.execute(
-                _text("""
-                    SELECT catalogue_total, coverage_pct FROM coverage_reports
-                    WHERE university_id = :u
-                    ORDER BY created_at DESC LIMIT 1
-                """),
-                {"u": job.university_id},
-            )).first()
-            if _cov_row and _cov_row[0]:
-                _cat_total = int(_cov_row[0])
+            _cov_pct: float | None = None
+            try:
+                async with db.begin_nested():
+                    _cov_row = (await db.execute(
+                        _text("""
+                            SELECT catalogue_total, coverage_pct FROM coverage_reports
+                            WHERE university_id = :u
+                            ORDER BY created_at DESC LIMIT 1
+                        """),
+                        {"u": job.university_id},
+                    )).first()
+                if _cov_row:
+                    if _cov_row[0]:
+                        _cat_total = int(_cov_row[0])
+                    if _cov_row[1] is not None:
+                        _cov_pct = float(_cov_row[1])
+            except Exception:
+                _cat_total = None
+                _cov_pct = None
             _full_disc_ok = bool(
                 (_pending_n + _approved_n >= 10)
-                or (_cov_row and _cov_row[1] is not None and float(_cov_row[1]) >= 50.0)
+                or (_cov_pct is not None and _cov_pct >= 50.0)
             )
             university_summary = {
                 "catalogueTotal": max(_cat_total or 0, _found_n),

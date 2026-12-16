@@ -209,14 +209,28 @@ def re_sign_verified_normalization(row) -> bool:
     return True
 
 
-def apply_policy(row):
+def apply_policy(row, *, recheck_failed: bool = False):
     """Promote rows whose offering fields all verify against the official page
     to `pending` automatically; hold with `staff_confirmation_required` only
     when explicit judgement-call reason codes (`application_pending_reason_codes`)
-    are present."""
-    decision = assess(row)
+    are present.
+
+    A failed or blocked re-fetch (`recheck_failed=True`) must NEVER demote an
+    already-pending row or strip its prior verified values: keep the existing
+    status and record `recheck_deferred`.
+    """
     if getattr(row, "status", None) in {"approved", "published"}:
-        return decision
+        return assess(row)
+    if recheck_failed and getattr(row, "status", None) in REVIEW:
+        methods = dict(getattr(row, "extraction_method", None) or {})
+        methods["recheck_deferred"] = {
+            "deferred": True,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "reason": "recheck_deferred",
+        }
+        row.extraction_method = methods
+        return {"bucket": "staged", "reason_codes": ["recheck_deferred"], "evidence": {}}
+    decision = assess(row)
     methods = dict(getattr(row, "extraction_method", None) or {})
     extra = list(methods.get("application_pending_reason_codes") or [])
     if decision["bucket"] == "staged":

@@ -1996,6 +1996,14 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
           }
         }
 
+        const rawUniSummary = (data as { universitySummary?: UniversitySummary | null }).universitySummary;
+        if (rawUniSummary) {
+          setUniversitySummary(rawUniSummary);
+          if (rawUniSummary.fullDiscoveryPassed) {
+            setUrlFilterWarning((prev) => (prev?.kind === "category_pages" ? null : prev));
+          }
+        }
+
         if (typeof data.reviewableCount === "number") {
           setResultSummary((previous) => ({
             imported: data.reviewableCount ?? previous?.imported ?? data.imported ?? 0,
