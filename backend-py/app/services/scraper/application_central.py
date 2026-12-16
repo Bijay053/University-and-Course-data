@@ -107,10 +107,8 @@ def _level_matches_text(text: str, level: str, awards: set[str]) -> bool:
     return False
 
 
-def _exception_blocks_course(text: str, course_name: str) -> bool:
-    """True if text contains unmappable subject exceptions or a named exception matching course_name."""
-    if _UNMAPPABLE_EXC_RE.search(text):
-        return True
+def _named_exception_blocks_course(text: str, course_name: str) -> bool:
+    """True if text contains a named exception matching course_name (or an open-ended named list)."""
     course_toks = _tokens(course_name)
     for m in _NAMED_EXC_RE.finditer(text):
         exc_clause = m.group(1)
@@ -126,6 +124,165 @@ def _exception_blocks_course(text: str, course_name: str) -> bool:
             if pt <= course_toks or (len(pt) >= 1 and any(t in course_toks for t in pt if len(t) >= 4)):
                 return True
     return False
+
+
+def _exception_blocks_course(text: str, course_name: str) -> bool:
+    """True if text contains unmappable subject exceptions or a named exception matching course_name."""
+    if _UNMAPPABLE_EXC_RE.search(text):
+        return True
+    return _named_exception_blocks_course(text, course_name)
+
+
+_IELTS_SKILL_NAMES = ("listening", "reading", "writing", "speaking")
+_BAND_SCORE_PAT = r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)"
+_UNIT_WORD_PAT = r"(?:element|band|component|skill|section|sub[- ]?(?:score|test)|area|part)s?"
+_UNIFORM_SUBBAND_RES = (
+    re.compile(
+        rf"\bno\s+(?:individual\s+|single\s+)?(?:{_UNIT_WORD_PAT}|score)\b[^.\n]{{0,45}}?"
+        rf"(?:below|less\s+than|lower\s+than|under)\s*{_BAND_SCORE_PAT}",
+        re.I,
+    ),
+    re.compile(
+        rf"\b(?:no\s+less\s+than|not\s+less\s+than|at\s+least|minimum(?:\s+score)?(?:\s+of)?|"
+        rf"with\s+(?:a\s+)?minimum\s+(?:score\s+)?of|with\s+at\s+least)\s*{_BAND_SCORE_PAT}"
+        rf"\s+in\s+(?:each|every|all(?:\s+four)?|any)\b",
+        re.I,
+    ),
+    re.compile(
+        rf"\bminimum\s+(?:individual\s+)?{_UNIT_WORD_PAT}\s*(?:score\s*(?:of\s*)?)?{_BAND_SCORE_PAT}",
+        re.I,
+    ),
+    re.compile(
+        rf"(?:\bwith\s+)?{_BAND_SCORE_PAT}\s+(?:(?:minimum|or\s+(?:above|higher))\s+)?"
+        rf"in\s+(?:each|every|all(?:\s+four)?|any)\s*(?:individual\s+)?{_UNIT_WORD_PAT}",
+        re.I,
+    ),
+    re.compile(
+        rf"{_BAND_SCORE_PAT}\s+in\s+(?:listening|reading|writing|speaking)"
+        rf"(?:\s*(?:,|and|&)\s*(?:listening|reading|writing|speaking)){{2,3}}\b",
+        re.I,
+    ),
+    re.compile(
+        rf"\bielts\b[^.\n]{{0,35}}?(?<![\d.])[4-9](?:\.[05])?(?!\d|\.\d)\s*\(\s*(?:min(?:imum)?\.?\s*)?{_BAND_SCORE_PAT}\s*\)",
+        re.I,
+    ),
+)
+_SKILL_BEFORE_SCORE_RE = re.compile(
+    r"\b(listening|reading|writing|speaking)\b\s*(?::|at\s+least|minimum(?:\s+of)?|of)?\s*"
+    rf"{_BAND_SCORE_PAT}",
+    re.I,
+)
+_SCORE_BEFORE_SKILL_RE = re.compile(
+    rf"{_BAND_SCORE_PAT}\s+(?:(?:minimum|or\s+(?:above|higher))\s+)?in\s+"
+    r"((?:academic\s+)?(?:listening|reading|writing|speaking)"
+    r"(?:\s*(?:,|and|&)\s*(?:academic\s+)?(?:listening|reading|writing|speaking))*)",
+    re.I,
+)
+_OTHER_SKILLS_FLOOR_RE = re.compile(
+    rf"(?:\b(?:no\s+less\s+than|not\s+less\s+than|at\s+least|minimum(?:\s+of)?|with)\s+)?{_BAND_SCORE_PAT}"
+    rf"\s+in\s+(?:all\s+)?(?:the\s+)?other\s+{_UNIT_WORD_PAT}",
+    re.I,
+)
+
+
+def extract_ielts_subbands_from_text(
+    text: str,
+    overall: float | None = None,
+) -> dict[str, float]:
+    """Extract verified IELTS component sub-band floors from an official English clause.
+
+    Supports both uniform floors (e.g. 'no element below 5.5', 'with 5.5 in each component',
+    'at least 5.5 in all four skills') and skill-specific overrides (e.g. '6.0 in writing
+    and 5.5 in listening, reading and speaking').
+    """
+    if not text:
+        return {}
+    # Strip pre-sessional / pathway sentences so lower pre-sessional scores never
+    # fabricate course component sub-bands.
+    clean_sentences = [
+        seg for seg in re.split(r"(?<=[.!?])\s+|\n+", text)
+        if seg.strip() and not _PRESESSIONAL_CLAUSE_RE.search(seg)
+    ]
+    text = " ".join(clean_sentences)
+    if not text:
+        return {}
+    ov = float(overall) if overall is not None else None
+    out: dict[str, float] = {}
+
+    def _valid(val: float) -> bool:
+        if not (4.0 <= val <= 9.0):
+            return False
+        if ov is not None and val > ov + 1e-6:
+            return False
+        return True
+
+    # 1. Explicit skill-specific scores (e.g. "6.0 in writing", "writing: 6.0")
+    for m in _SCORE_BEFORE_SKILL_RE.finditer(text):
+        val = float(m.group(1))
+        if not _valid(val):
+            continue
+        for skill in re.findall(r"\b(listening|reading|writing|speaking)\b", m.group(2), re.I):
+            out[skill.lower()] = val
+    for m in _SKILL_BEFORE_SCORE_RE.finditer(text):
+        skill = m.group(1).lower()
+        val = float(m.group(2))
+        if _valid(val) and skill not in out:
+            out[skill] = val
+
+    # 2. "X in all other components/skills" fills remaining skills
+    if out and len(out) < 4:
+        m_other = _OTHER_SKILLS_FLOOR_RE.search(text)
+        if m_other:
+            val = float(m_other.group(1))
+            if _valid(val):
+                for skill in _IELTS_SKILL_NAMES:
+                    out.setdefault(skill, val)
+
+    # 3. Uniform floor across all four components
+    if len(out) < 4:
+        for pat in _UNIFORM_SUBBAND_RES:
+            m = pat.search(text)
+            if not m:
+                continue
+            val = float(m.group(1))
+            if not _valid(val):
+                continue
+            # Avoid mistaking the overall score itself (e.g. "minimum of 6.0 overall")
+            # for a component floor unless an explicit component/each/all word is present.
+            if ov is not None and abs(val - ov) < 1e-6:
+                span_after = text[m.end():m.end() + 45]
+                if re.search(r"\boverall\b", span_after, re.I) and not re.search(
+                    rf"\b(?:each|every|all|any|{_UNIT_WORD_PAT})\b",
+                    m.group(0) + " " + span_after,
+                    re.I,
+                ):
+                    continue
+            for skill in _IELTS_SKILL_NAMES:
+                out.setdefault(skill, val)
+            break
+
+    return out
+
+
+def _source_level_compatible(src: dict[str, Any], level: str) -> tuple[bool, bool]:
+    """Return (is_compatible, is_dedicated_level_page) for a central source entry."""
+    src_level = str(src.get("level") or "").strip().lower()
+    if src_level in ("ug", "undergraduate"):
+        src_level = "undergraduate"
+    elif src_level in ("pg", "postgraduate"):
+        src_level = "postgraduate"
+    elif src_level in ("doc", "doctorate", "phd"):
+        src_level = "doctorate"
+    else:
+        src_level = ""
+
+    if not src_level:
+        return True, False
+    if not level:
+        return True, False
+    if src_level == level:
+        return True, True
+    return False, False
 
 
 def _is_official_central_url(c_url: str, home: str) -> bool:
@@ -146,18 +303,31 @@ def _clean_soup(html: str) -> BeautifulSoup:
     return soup
 
 
+_PRESESSIONAL_CLAUSE_RE = re.compile(
+    r"\b(?:pre[- ]?sessional|if\s+you\s+(?:do\s+not|don'?t)\s+meet|"
+    r"below\s+the\s+(?:required|minimum)|pathway\s+(?:course|programme)|"
+    r"english\s+language\s+preparation)\b",
+    re.I,
+)
+
+
 def _course_page_contradicts_english(course_page_text: str, ov_val: float) -> bool:
-    """True if the course page itself states an explicit IELTS score that differs from ov_val."""
+    """True if the course page itself states explicit course IELTS overall score(s)
+    and NONE of them match ov_val (ignoring pre-sessional/pathway mentions)."""
     if not course_page_text:
         return False
+    found_scores: list[float] = []
     for m in re.finditer(
-        r"\bielts\b[^.\n]{0,80}(?<![\d.])([4-9](?:\.[05])?)(?![\d.])",
+        r"[^.\n]{0,60}\bielts\b[^.\n]{0,80}(?<![\d.])([4-9](?:\.[05])?)(?![\d.])",
         course_page_text, re.I,
     ):
-        found = float(m.group(1))
-        if abs(found - float(ov_val)) > 1e-6:
-            return True
-    return False
+        clause = m.group(0)
+        if _PRESESSIONAL_CLAUSE_RE.search(clause):
+            continue
+        found_scores.append(float(m.group(1)))
+    if not found_scores:
+        return False
+    return all(abs(s - float(ov_val)) > 1e-6 for s in found_scores)
 
 
 def _course_page_contradicts_fee(course_page_text: str, amount: float) -> bool:
@@ -179,29 +349,93 @@ def _course_page_contradicts_fee(course_page_text: str, amount: float) -> bool:
     return False
 
 
+def _nearest_heading_prefix(el: Any) -> str:
+    """Return nearest preceding heading context (including parent h2 above h3/h4)."""
+    h = el.find_previous(["h1", "h2", "h3", "h4"])
+    if not h:
+        return ""
+    h_txt = _norm(h.get_text(" ", strip=True))
+    if not h_txt:
+        return ""
+    if h.name in ("h3", "h4"):
+        h2 = h.find_previous(["h1", "h2"])
+        if h2:
+            h2_txt = _norm(h2.get_text(" ", strip=True))
+            if h2_txt and h2_txt.lower() != h_txt.lower():
+                return f"{h2_txt} | {h_txt}: "
+    return f"{h_txt}: "
+
+
 def _blocks_from_soup(soup: BeautifulSoup) -> list[str]:
-    """Extract readable heading+body blocks and table rows from a central page."""
+    """Extract readable heading+body blocks, table rows, and combined section blocks from a central page."""
     blocks: list[str] = []
-    # Table rows with headers
+    seen: set[str] = set()
+
+    def _add(b: str) -> None:
+        b = _norm(b)
+        if b and b not in seen:
+            seen.add(b)
+            blocks.append(b)
+
+    # 1. Table rows with headers + nearest preceding section heading
     for table in soup.select("table"):
-        headers = [_norm(c.get_text(" ", strip=True)) for c in table.select("thead th")]
-        for tr in table.select("tr"):
+        tbl_prefix = _nearest_heading_prefix(table)
+        thead_ths = table.select("thead th")
+        rows = table.select("tr")
+        if thead_ths:
+            headers = [_norm(c.get_text(" ", strip=True)) for c in thead_ths]
+            data_rows = table.select("tbody tr") or rows[1:]
+        elif rows:
+            first_cells = rows[0].find_all(["th", "td"], recursive=False)
+            if first_cells and all(c.name == "th" for c in first_cells):
+                headers = [_norm(c.get_text(" ", strip=True)) for c in first_cells]
+                data_rows = rows[1:]
+            else:
+                headers = []
+                data_rows = rows
+        else:
+            headers = []
+            data_rows = []
+        for tr in data_rows:
             cells = [_norm(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
             if len(cells) >= 2:
                 if headers and len(headers) == len(cells):
-                    blocks.append(" | ".join(f"{h}: {c}" for h, c in zip(headers, cells)))
+                    row_str = " | ".join(f"{h}: {c}" for h, c in zip(headers, cells))
                 else:
-                    blocks.append(" | ".join(cells))
-    # Sections / heading + following siblings
-    for el in soup.select("section, article, div, p, li"):
-        if el.name in ("p", "li"):
-            txt = _norm(el.get_text(" ", strip=True))
-            if txt:
-                # Prepend nearest preceding heading if inside a section
-                parent = el.parent
-                heading = parent.find(["h1", "h2", "h3", "h4"]) if parent else None
-                prefix = (_norm(heading.get_text(" ", strip=True)) + ": ") if heading else ""
-                blocks.append(f"{prefix}{txt}")
+                    row_str = " | ".join(cells)
+                _add(f"{tbl_prefix}{row_str}")
+
+    # 2. Individual paragraphs, list items, and definition descriptions with preceding heading
+    for el in soup.select("p, li, dd"):
+        txt = _norm(el.get_text(" ", strip=True))
+        if txt:
+            prefix = _nearest_heading_prefix(el)
+            _add(f"{prefix}{txt}")
+
+    # 3. Combined section blocks (heading + adjacent sibling paragraphs/lists) so
+    #    overall score in <p>1 and sub-band floor in <p>2 stay together.
+    _H_RANK = {"h1": 1, "h2": 2, "h3": 3, "h4": 4}
+    for h in soup.select("h2, h3, h4"):
+        h_txt = _norm(h.get_text(" ", strip=True))
+        if not h_txt:
+            continue
+        rank = _H_RANK.get(h.name, 4)
+        parts = [h_txt]
+        total_len = len(h_txt)
+        for sib in h.find_next_siblings():
+            sib_name = getattr(sib, "name", None)
+            if sib_name in _H_RANK and _H_RANK[sib_name] <= rank:
+                break
+            if sib_name in ("p", "ul", "ol", "dl", "div"):
+                st = _norm(sib.get_text(" ", strip=True))
+                if st:
+                    if total_len + len(st) > 1200:
+                        break
+                    parts.append(st)
+                    total_len += len(st)
+        if len(parts) >= 2:
+            _add(": ".join([parts[0], " ".join(parts[1:])]))
+
     return blocks
 
 
@@ -210,8 +444,15 @@ def verify_central_english(
     home: str,
     values: dict[str, Any],
     course_page_text: str,
+    *,
+    course_has_overall: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """Verify IELTS (+ optional PTE/TOEFL) from an official central English page.
+
+    When ``course_has_overall=False`` (course page publishes no IELTS), unmappable
+    subject exceptions ("some courses require higher") continue to hold.
+    When ``course_has_overall=True`` (course page already corroborates ``ov_val``),
+    only named exceptions matching ``course_name`` block matching.
 
     Returns (evidence_entry_or_None, matched_central_text).
     """
@@ -227,12 +468,20 @@ def verify_central_english(
         return None, ""
 
     ov_pat = rf"(?<![\d.])(?:{re.escape(f'{float(ov_val):g}')}|{re.escape(f'{float(ov_val):.1f}')})(?![\d.])"
+    cand_bands = {
+        part: float(values[f"ielts_{part}"])
+        for part in _IELTS_SKILL_NAMES
+        if values.get(f"ielts_{part}") is not None
+    }
 
     for src in central_sources:
         if not isinstance(src, dict):
             continue
         kind = str(src.get("kind") or "auto").lower()
-        if kind not in ("auto", "english"):
+        if kind not in ("auto", "english", "international", "admissions"):
+            continue
+        compat, dedicated_level = _source_level_compatible(src, level)
+        if not compat:
             continue
         c_url = str(src.get("url") or "").strip()
         c_html = str(src.get("html") or "")
@@ -241,18 +490,34 @@ def verify_central_english(
 
         soup = _clean_soup(c_html)
         full_text = _norm(soup.get_text(" ", strip=True))
-        # Prefer a block that carries both level and IELTS overall (and component bands if present).
+        # Prefer a block that carries level, IELTS overall, and matching component bands.
         best_block = None
+        best_score = (-1, -1)
         for block in _blocks_from_soup(soup):
-            if not _level_matches_text(block, level, awards):
+            if not (dedicated_level or _level_matches_text(block, level, awards)):
                 continue
             if not re.search(r"\bielts\b", block, re.I) or not re.search(ov_pat, block):
                 continue
-            if _exception_blocks_course(block, course_name):
+            blocked = (
+                _named_exception_blocks_course(block, course_name)
+                if course_has_overall
+                else _exception_blocks_course(block, course_name)
+            )
+            if blocked:
                 continue
-            if best_block is None or len(re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", block)) > len(
-                re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", best_block)
-            ):
+            extracted_bands = extract_ielts_subbands_from_text(block, float(ov_val))
+            bands_match = (
+                1
+                if (cand_bands and extracted_bands and all(
+                    part in extracted_bands and abs(extracted_bands[part] - val) < 1e-6
+                    for part, val in cand_bands.items()
+                ))
+                else 0
+            )
+            num_scores = len(re.findall(r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)", block))
+            sc = (bands_match, num_scores)
+            if sc > best_score:
+                best_score = sc
                 best_block = block
         if best_block is not None:
             return (
@@ -267,6 +532,140 @@ def verify_central_english(
                 best_block + " " + full_text,
             )
     return None, ""
+
+
+_GENERAL_SUBBAND_SCOPE_RE = re.compile(
+    r"\b(?:all\s+(?:courses?|programmes?|programs?|degrees?|applicants?|students?)|"
+    r"standard\s+(?:english|entry|ielts|requirement|undergraduate|postgraduate)|"
+    r"minimum\s+(?:english|ielts|component|element|band|skill)|"
+    r"each\s+(?:component|element|band|skill|sub[- ]?(?:score|test))|"
+    r"no\s+(?:individual\s+)?(?:component|element|band|skill|sub[- ]?(?:score|test)))\b",
+    re.I,
+)
+
+
+def _block_belongs_to_other_level(block: str, level: str) -> bool:
+    """True when *block* explicitly scopes to a different degree level than *level*."""
+    if not block or not level:
+        return False
+    tl = block.lower()
+    has_ug = bool(re.search(r"\b(?:undergraduate|bachelor(?:'s|s)?)\b", tl))
+    has_pg = bool(re.search(r"\b(?:postgraduate(?:\s+taught)?|master(?:'s|s)?)\b", tl))
+    has_doc = bool(re.search(r"\b(?:doctorate|doctoral|phd|postgraduate\s+research)\b", tl))
+    if level == "postgraduate" and has_ug and not has_pg:
+        return True
+    if level == "undergraduate" and (has_pg or has_doc) and not has_ug:
+        return True
+    if level == "doctorate" and has_ug and not has_doc:
+        return True
+    return False
+
+
+def verify_central_english_subbands(
+    central_sources: list[dict[str, Any]] | None,
+    home: str,
+    values: dict[str, Any],
+    course_page_text: str,
+) -> tuple[dict[str, Any] | None, dict[str, float], str]:
+    """Pair a course-page IELTS overall score with verified central university UG/PG sub-band floors.
+
+    Called ONLY when the course page already confirms ``ielts_overall`` and does NOT
+    publish course-specific sub-band floors. Preserves named course exceptions and
+    rejects mismatched candidate sub-bands.
+
+    Returns ``(evidence_entry_or_None, resolved_bands_dict, matched_central_text)``.
+    """
+    ov_val = values.get("ielts_overall")
+    if not central_sources or not ov_val:
+        return None, {}, ""
+    ov = float(ov_val)
+    if _course_page_contradicts_english(course_page_text, ov):
+        return None, {}, ""
+
+    level, awards = infer_course_level_and_awards(values)
+    course_name = str(values.get("course_name") or "")
+    ov_pat = rf"(?<![\d.])(?:{re.escape(f'{ov:g}')}|{re.escape(f'{ov:.1f}')})(?![\d.])"
+    cand_bands = {
+        part: float(values[f"ielts_{part}"])
+        for part in _IELTS_SKILL_NAMES
+        if values.get(f"ielts_{part}") is not None
+    }
+
+    best: tuple[int, dict[str, Any], dict[str, float], str] | None = None
+    # Higher tier wins:
+    #   3 = level-matched + exact ov_val + sub-bands
+    #   2 = exact IELTS ov_val bracket + sub-bands (score-bracket table/policy)
+    #   1 = level-matched (or general standard) sub-band floor <= ov_val
+    for src in central_sources:
+        if not isinstance(src, dict):
+            continue
+        kind = str(src.get("kind") or "auto").lower()
+        if kind not in ("auto", "english", "international", "admissions"):
+            continue
+        compat, dedicated_level = _source_level_compatible(src, level)
+        if not compat:
+            continue
+        c_url = str(src.get("url") or "").strip()
+        c_html = str(src.get("html") or "")
+        if not c_html or not _is_official_central_url(c_url, home):
+            continue
+
+        soup = _clean_soup(c_html)
+        full_text = _norm(soup.get_text(" ", strip=True))
+        src_blocks = _blocks_from_soup(soup)
+        # If any level-compatible block on this central page names this course as an
+        # exception (e.g. "except Nursing and Midwifery"), do not fall back to another
+        # generic block on the same page.
+        if any(
+            not _block_belongs_to_other_level(b, level)
+            and _named_exception_blocks_course(b, course_name)
+            for b in src_blocks
+        ):
+            continue
+
+        for block in src_blocks:
+            if not re.search(r"\bielts\b", block, re.I):
+                continue
+            if _block_belongs_to_other_level(block, level):
+                continue
+            if _named_exception_blocks_course(block, course_name):
+                continue
+            extracted_bands = extract_ielts_subbands_from_text(block, ov)
+            if len(extracted_bands) < 4:
+                continue
+            # If the candidate already carries sub-bands, every populated band MUST match.
+            if cand_bands and any(
+                abs(extracted_bands[part] - val) > 1e-6 for part, val in cand_bands.items()
+            ):
+                continue
+
+            lvl_ok = dedicated_level or (bool(level) and _level_matches_text(block, level, awards))
+            has_ov = bool(re.search(ov_pat, block))
+            if lvl_ok and has_ov:
+                tier = 3
+            elif has_ov:
+                tier = 2
+            elif lvl_ok or _GENERAL_SUBBAND_SCOPE_RE.search(block):
+                tier = 1
+            else:
+                continue
+
+            ev = {
+                "value": block,
+                "snippet": block[:400],
+                "source_url": c_url,
+                "promoted": True,
+                "official_central_page": True,
+                "method": "official_central_page:english_subbands",
+            }
+            if best is None or tier > best[0]:
+                best = (tier, ev, extracted_bands, block + " " + full_text)
+                if tier == 3:
+                    return ev, extracted_bands, block + " " + full_text
+
+    if best is not None:
+        return best[1], best[2], best[3]
+    return None, {}, ""
 
 
 def verify_central_international_eligibility(
@@ -348,13 +747,16 @@ def extract_central_english_for_level(
         kind = str(src.get("kind") or "auto").lower()
         if kind not in ("auto", "english", "international", "admissions"):
             continue
+        compat, dedicated_level = _source_level_compatible(src, level)
+        if not compat:
+            continue
         c_url = str(src.get("url") or "").strip()
         c_html = str(src.get("html") or "")
         if not c_html or not _is_official_central_url(c_url, home):
             continue
         soup = _clean_soup(c_html)
         for block in _blocks_from_soup(soup):
-            if not _level_matches_text(block, level, awards):
+            if not (dedicated_level or _level_matches_text(block, level, awards)):
                 continue
             if not re.search(r"\bielts\b", block, re.I):
                 continue
@@ -381,20 +783,9 @@ def extract_central_english_for_level(
                     "method": "official_central_page:english_level_default",
                 },
             }
-            m_band = re.search(
-                r"(?:\bno\s+(?:individual\s+)?(?:element|band|component|skill|section|sub[- ]?(?:score|test))[^.\n]{0,40}?"
-                r"(?:below|less\s+than|lower\s+than|under)\s*"
-                r"|\b(?:minimum(?:\s+score)?(?:\s+of)?|at\s+least|no\s+less\s+than)\s*"
-                r"|\bminimum\s+(?:element|band|component)\s*)"
-                r"(?<![\d.])([4-9](?:\.[05])?)(?!\d|\.\d)",
-                block,
-                re.I,
-            )
-            if m_band:
-                b = float(m_band.group(1))
-                if b <= ov:
-                    for part in ("listening", "reading", "writing", "speaking"):
-                        out[f"ielts_{part}"] = b
+            subbands = extract_ielts_subbands_from_text(block, ov)
+            for part, b_val in subbands.items():
+                out[f"ielts_{part}"] = b_val
             return out
     return None
 
@@ -425,7 +816,15 @@ def verify_central_intakes(
             if not re.search(r"\b(?:intake|start\s+date|entry\s+date|entry\s+point|commence|term\s+date|academic\s+year)\b", block, re.I):
                 continue
             bl = block.casefold()
-            if all(re.search(r"\b" + re.escape(m[:3]) + r"[a-z]*\b", bl) for m in want):
+            def _month_present(m: str) -> bool:
+                if m == "may":
+                    # Avoid matching the English modal verb "may" (e.g. "term dates may vary")
+                    return bool(re.search(
+                        r"\bMay\b(?!\s+(?:be|have|vary|apply|change|differ|require|also|not|need|include|offer)\b)",
+                        block,
+                    ))
+                return bool(re.search(r"\b" + re.escape(m[:3]) + r"[a-z]*\b", bl))
+            if all(_month_present(m) for m in want):
                 return {
                     "value": ", ".join(expected_months),
                     "snippet": block[:400],
