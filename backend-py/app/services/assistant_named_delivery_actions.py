@@ -721,7 +721,8 @@ async def execute_pending_eligibility_audit(
     university_id: int,
     *,
     actor_email: str = "scrape-assistant",
-    delay_s: float = 0.65,
+    delay_s: float = 0.25,
+    concurrency: int = 3,
 ) -> dict[str, Any]:
     """Politely scan all pending rows for `university_id`, checking every page
     (including Key facts and course-option JSON) for:
@@ -757,7 +758,7 @@ async def execute_pending_eligibility_audit(
             for r in rows
         ]
 
-    # Fetch each unique URL politely (sequential + delay + 429 backoff)
+    # Fetch each unique URL with polite bounded concurrency + shared 429 cooldown
     unique_urls: list[str] = []
     seen_u: set[str] = set()
     for t in targets:
@@ -768,16 +769,28 @@ async def execute_pending_eligibility_audit(
 
     html_by_url: dict[str, str] = {}
     fetch_errors: list[dict[str, Any]] = []
+    sem = asyncio.Semaphore(max(1, concurrency))
+    rate_lock = asyncio.Lock()
+    last_req_ts = 0.0
+
+    async def _fetch_one(client: httpx.AsyncClient, url: str) -> None:
+        nonlocal last_req_ts
+        async with sem:
+            async with rate_lock:
+                now = asyncio.get_event_loop().time()
+                wait = (last_req_ts + delay_s) - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                last_req_ts = asyncio.get_event_loop().time()
+            html, status_code = await _fetch_html_polite(client, url)
+            if html:
+                html_by_url[url] = html
+            else:
+                fetch_errors.append({"url": url, "status_code": status_code})
+
     headers = {"User-Agent": "Mozilla/5.0 (compatible; StudyInfoEligibilityAudit/1.0)"}
     async with httpx.AsyncClient(follow_redirects=True, timeout=25.0, headers=headers) as client:
-        for idx, u in enumerate(unique_urls):
-            if idx > 0 and delay_s > 0:
-                await asyncio.sleep(delay_s)
-            html, status_code = await _fetch_html_polite(client, u)
-            if html:
-                html_by_url[u] = html
-            else:
-                fetch_errors.append({"url": u, "status_code": status_code})
+        await asyncio.gather(*(_fetch_one(client, u) for u in unique_urls))
 
     excluded_out: list[dict[str, Any]] = []
     held_out: list[dict[str, Any]] = []
@@ -796,12 +809,12 @@ async def execute_pending_eligibility_audit(
             inelig = detect_international_ineligibility(html, is_html=True) if html else None
             if inelig is not None:
                 old_status = row.status
-                row.status = "excluded"
-                row.exclusion_reason = inelig["reason"]
                 quote = inelig["quote"]
+                row.status = "excluded"
+                row.rejection_reason = f"{inelig['label']}: {quote}"[:500]
                 _resign_application_proof(
                     row,
-                    field_updates={"status": "excluded", "exclusion_reason": inelig["reason"]},
+                    field_updates={"status": "excluded"},
                     evidence_updates={
                         "eligibility": [{
                             "value": inelig["reason"],
@@ -811,6 +824,8 @@ async def execute_pending_eligibility_audit(
                             "promoted": True,
                         }]
                     },
+                    bucket="excluded",
+                    reason_codes=[inelig["reason"]],
                 )
                 await _upsert_selected_evidence(
                     db,
@@ -855,12 +870,11 @@ async def execute_pending_eligibility_audit(
                 reason = partner["reason"]
                 quote = partner["quote"]
                 row.status = "needs_confirmation"
+                row.rejection_reason = reason
                 warnings = list(row.scrape_warnings or [])
                 if reason not in warnings:
                     warnings.append(reason)
                 row.scrape_warnings = warnings
-                if hasattr(row, "eligibility_hold_reason"):
-                    row.eligibility_hold_reason = reason
                 _resign_application_proof(
                     row,
                     field_updates={"status": "needs_confirmation"},
@@ -873,6 +887,8 @@ async def execute_pending_eligibility_audit(
                             "promoted": True,
                         }]
                     },
+                    bucket="held",
+                    reason_codes=[reason],
                 )
                 await _upsert_selected_evidence(
                     db,
