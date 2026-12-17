@@ -69,6 +69,7 @@ async def approve_selected(
         from app.services.scraper.ulaw_qualifications import SelectedQualificationProof
         qualification_proof = SelectedQualificationProof(db)
         original_identity = None
+        row_name = None
         try:
             university_id = (await db.execute(
                 select(ScrapedCourse.university_id).where(ScrapedCourse.id == source_id)
@@ -83,6 +84,7 @@ async def approve_selected(
             )).scalar_one_or_none()
             if row is None:
                 raise ApprovalValidationError("Staged course not found.")
+            row_name = row.course_name
             if row.status == "approved":
                 # Retries never recreate siblings or overwrite the live catalogue.
                 await db.commit()
@@ -152,9 +154,16 @@ async def approve_selected(
                                  and offering_identity(member, member.extraction_method[SCOPE])
                                  == offering_identity(child, child_scope)]
                                 if child_scope else cohort)
-                await approve_scraped_course(db, child, actor=actor, commit=False, offering_cohort=award_cohort,
+                await approve_scraped_course(
+                    db,
+                    child,
+                    actor=actor,
+                    commit=False,
+                    offering_cohort=award_cohort,
                     allow_intake_schedules=True,
-                                             qualification_proof_context=qualification_proof)
+                    qualification_proof_context=qualification_proof,
+                    staff_explicit_approval=True,
+                )
             await db.commit()
             approved_ids.extend(ids)
             split_count += int(did_split)
@@ -163,6 +172,8 @@ async def approve_selected(
             # cannot replace the original private approval error.
             error = str(exc) if isinstance(exc, ApprovalValidationError) else "Course approval failed. Please retry."
             failure = {"id": source_id, "error": error}
+            if row_name:
+                failure["courseName"] = row_name
             if isinstance(exc, ApprovalValidationError) and exc.reason_code:
                 failure["reasonCode"] = exc.reason_code
             if not isinstance(exc, ApprovalValidationError):
@@ -189,5 +200,6 @@ async def approve_selected(
             qualification_proof.close()
     return {
         "approvedIds": approved_ids, "approvedCount": len(approved_ids),
+        "skippedCount": len(failed),
         "splitCount": split_count, "failed": failed, "attempted": len(body.courseIds),
     }

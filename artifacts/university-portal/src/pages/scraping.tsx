@@ -3049,9 +3049,16 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                 const failure = data.failed.find(item => item.id === id);
                 const reasonCode = failure?.reasonCode && Object.hasOwn(QUALIFICATION_APPROVAL_GUIDANCE, failure.reasonCode)
                   ? failure.reasonCode : undefined;
-                failures.push({ id, reasonCode, evidenceKey: stagedCourses.find(course => course.id === id)
-                  ? approvalEvidenceKey(stagedCourses.find(course => course.id === id)!) : undefined, error: reasonCode
-                  ? QUALIFICATION_APPROVAL_GUIDANCE[reasonCode] : "Approval not confirmed. Review staged evidence before retrying." });
+                const serverError = failure?.error?.trim();
+                failures.push({
+                  id,
+                  reasonCode,
+                  evidenceKey: stagedCourses.find(course => course.id === id)
+                    ? approvalEvidenceKey(stagedCourses.find(course => course.id === id)!) : undefined,
+                  error: reasonCode
+                    ? QUALIFICATION_APPROVAL_GUIDANCE[reasonCode]
+                    : (serverError || "Approval not confirmed. Review staged evidence before retrying."),
+                });
               }
             }
           } catch (error) {
@@ -3079,14 +3086,26 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
           title: "Coverage unavailable", description: String(error), variant: "destructive",
         }));
       }
+      const groupedReasons = Array.from(
+        failures.reduce((acc, f) => {
+          const msg = (f.error || "Unknown reason").trim();
+          acc.set(msg, (acc.get(msg) || 0) + 1);
+          return acc;
+        }, new Map<string, number>()).entries()
+      ).map(([msg, count]) => (count > 1 ? `${msg} (${count})` : msg));
+      const skippedTotal = remaining.size;
       toast({
-        title: `${approvedCourseCount} course${approvedCourseCount === 1 ? "" : "s"} approved`,
+        title: skippedTotal > 0
+          ? (approvedCourseCount === 0
+            ? `0 courses approved — ${skippedTotal} skipped`
+            : `${approvedCourseCount} course${approvedCourseCount === 1 ? "" : "s"} approved, ${skippedTotal} skipped`)
+          : `${approvedCourseCount} course${approvedCourseCount === 1 ? "" : "s"} approved`,
         description: [
           skipped.size > 0 ? `${skipped.size} skipped: ${PART_TIME_APPROVAL_REASON} Groups containing a blocked campus remain pending.` : "",
-          remaining.size > 0 ? `${remaining.size} campus review entries remain pending. ${failures.slice(0, 3).map(f => f.error).join(" · ") || "Refresh and review their source data."}` : "",
+          skippedTotal > 0 ? `${skippedTotal} row${skippedTotal === 1 ? "" : "s"} skipped: ${groupedReasons.slice(0, 4).join(" · ") || "Refresh and review their source data."}` : "",
           !refreshed ? "Review could not be refreshed; reload the page to see current rows." : "",
         ].filter(Boolean).join(" ") || "Selected courses were published successfully.",
-        ...((remaining.size > 0 || !refreshed) ? { variant: "destructive" as const } : {}),
+        ...((skippedTotal > 0 || !refreshed) ? { variant: "destructive" as const } : {}),
       });
     } catch (error) {
       toast({ title: "Approval could not finish", description: error instanceof Error ? error.message : "Refresh and try again.", variant: "destructive" });
@@ -4477,7 +4496,7 @@ function ScrapingPage({ initialReviewState }: { initialReviewState?: ScrapingIni
                   }
                   title={
                     accuracyGate !== null && !accuracyGate.canApprove
-                      ? `Accuracy Gate FAIL (${accuracyGate.summary.unresolvedCount} unresolved exception(s)) — pass audit or accept each exception first`
+                      ? `Accuracy Gate FAIL (${accuracyGate.summary?.unresolvedCount ?? 0} unresolved exception(s)) — pass audit or accept each exception first`
                       : "Submit selected courses for approval; review location-specific fee evidence before publishing"
                   }
                 >

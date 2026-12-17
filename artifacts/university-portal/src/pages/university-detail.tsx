@@ -1275,12 +1275,23 @@ export default function UniversityDetail() {
         await queryClient.invalidateQueries({ queryKey: getListCoursesQueryKey({ universityId: id, limit: 500 }) });
         await queryClient.invalidateQueries({ queryKey: getGetUniversityQueryKey(id) });
       }
+      const groupedReasons = Array.from(
+        failures.reduce((acc, f) => {
+          const msg = (f.error || "Unknown reason").trim();
+          acc.set(msg, (acc.get(msg) || 0) + 1);
+          return acc;
+        }, new Map<string, number>()).entries()
+      ).map(([msg, count]) => (count > 1 ? `${msg} (${count})` : msg));
       toast({
-        title: force ? "Force approve complete" : "Bulk approve complete",
+        title: remaining.length > 0
+          ? (approvedCount === 0
+            ? `0 approved — ${remaining.length} skipped`
+            : `${approvedCount} approved, ${remaining.length} skipped`)
+          : (force ? "Force approve complete" : "Bulk approve complete"),
         description: [
           `${approvedCount} approved${force ? " (confidence gate bypassed)" : ""}.`,
           skipped.size > 0 ? `${skipped.size} skipped: ${PART_TIME_APPROVAL_REASON} Groups containing a blocked campus remain pending.` : "",
-          remaining.length > 0 ? `${remaining.length} left pending: ${failures.slice(0, 3).map(failure => failure.error).join(" · ") || "Review their source data."}` : "",
+          remaining.length > 0 ? `${remaining.length} skipped: ${groupedReasons.slice(0, 4).join(" · ") || "Review their source data."}` : "",
         ].filter(Boolean).join(" "),
         ...(remaining.length > 0 ? { variant: "destructive" as const } : {}),
       });
