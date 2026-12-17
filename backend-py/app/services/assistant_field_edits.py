@@ -39,13 +39,18 @@ def evidence_edit_fields(prompt):
         return set()
     patterns = {
         "international_fee": r"\b(?:fees?|tuition)\b",
+        "fee_year": r"\bfee\s+years?\b",
         "ielts_overall": r"\bielts\b",
         "intake_months": r"\b(?:intakes?|start\s+dates?)\b",
         "duration": r"\bdurations?\b",
         "course_location": r"\b(?:locations?|campus)\b",
         "study_mode": r"\b(?:study\s+mode|delivery)\b",
+        "study_load": r"\b(?:study\s+load|full[- ]?time)\b",
     }
-    return {field for field, pattern in patterns.items() if re.search(pattern, positive, re.I)}
+    matched = {field for field, pattern in patterns.items() if re.search(pattern, positive, re.I)}
+    if "international_fee" in matched:
+        matched.add("fee_year")
+    return matched
 
 
 def is_pending_field_repair_request(prompt: str) -> bool:

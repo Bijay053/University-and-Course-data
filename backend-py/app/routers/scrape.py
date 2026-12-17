@@ -3743,15 +3743,41 @@ async def re_extract_staged(
             if getattr(row, field_key) != cleaned:
                 setattr(row, field_key, cleaned)
                 changed_fields.append(field_key)
-        # Never leave a stale fee_year attached to a newly updated international_fee
-        if "international_fee" in changed_fields and "fee_year" not in changed_fields:
-            _fee_ev = selected_evidence_by_field.get("international_fee") or {}
-            _fee_snip = str(_fee_ev.get("snippet") or "")
-            _yr_m = re.findall(r"\b(202[5-9])(?:\s*/\s*(?:20)?\d{2})\b", _fee_snip)
-            if _yr_m:
-                _synced_yr = max(int(y) for y in _yr_m)
-                if getattr(row, "fee_year", None) != _synced_yr:
-                    row.fee_year = _synced_yr
+        # Always ensure fee_year is populated whenever international_fee is set
+        # (including when international_fee already matched an existing value
+        # with fee_year still NULL, or when the source states a single year like
+        # "September 2027" rather than a slash range like "2026/27").
+        _fee_targeted = (
+            targeted_fields is None
+            or "international_fee" in targeted_fields
+            or "fee_year" in targeted_fields
+        )
+        if (
+            _fee_targeted
+            and getattr(row, "international_fee", None) is not None
+            and (
+                ("international_fee" in changed_fields and "fee_year" not in changed_fields)
+                or getattr(row, "fee_year", None) is None
+            )
+        ):
+            _synced_yr = None
+            _payload_yr = payload.get("fee_year")
+            if _payload_yr is not None:
+                try:
+                    _cand_yr = int(str(_payload_yr).strip().removesuffix(".0"))
+                    if 2024 <= _cand_yr <= 2035:
+                        _synced_yr = _cand_yr
+                except (TypeError, ValueError):
+                    pass
+            if _synced_yr is None:
+                _fee_ev = selected_evidence_by_field.get("international_fee") or {}
+                _fee_snip = str(_fee_ev.get("snippet") or "")
+                _yr_m = re.findall(r"\b(202[4-9]|203[0-5])(?:\s*/\s*(?:20)?\d{2})?\b", _fee_snip)
+                if _yr_m:
+                    _synced_yr = max(int(y) for y in _yr_m)
+            if _synced_yr is not None and getattr(row, "fee_year", None) != _synced_yr:
+                row.fee_year = _synced_yr
+                if "fee_year" not in changed_fields:
                     changed_fields.append("fee_year")
 
         current_payload = {

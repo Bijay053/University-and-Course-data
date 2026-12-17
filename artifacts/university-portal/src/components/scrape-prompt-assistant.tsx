@@ -59,7 +59,7 @@ export type AssistantAction = {
   courseResults?: { id?: number; url: string; status: string; message: string }[];
   jobId?: string;
   error?: string;
-  progress?: { current: number; total: number; status: string };
+  progress?: { current: number; total: number; status: string; stalled?: boolean; stalledWarning?: string };
   /** recover_catalogue only: server-owned not-recorded candidates (eligibility unverified). */
   courses?: { url: string; title: string }[];
   courseScope?: RepairCourseScope[];
@@ -149,9 +149,12 @@ export function validateDocument(file: File): string | null {
 export const AUTO_CORRECTABLE_FIELDS = ["international_fee", "ielts_overall", "duration", "course_location"] as const;
 const FIELD_LABELS: Record<string, string> = {
   international_fee: "International fee",
+  fee_year: "Fee year",
   ielts_overall: "IELTS overall and bands",
   duration: "Duration",
   course_location: "Course location",
+  study_mode: "Study mode",
+  study_load: "Study load",
 };
 const fieldLabel = (f: string) => FIELD_LABELS[f] ?? f.replace(/_/g, " ");
 const EXAMPLES = [
@@ -636,6 +639,11 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
                     <div className="h-full origin-left bg-amber-500 motion-safe:transition-transform" style={{ transform: `scaleX(${a.progress.total ? a.progress.current / a.progress.total : 0})` }} />
                   </div>
                   <p className="mt-1 font-mono text-[11px] text-amber-800">{a.progress.current}/{a.progress.total} · {a.progress.status}</p>
+                  {a.progress.stalled && (
+                    <p role="alert" className="mt-1 text-[11.5px] font-medium text-red-700" data-testid={`stalled-warning-${a.id}`}>
+                      {a.progress.stalledWarning || "Job appears stalled — waiting for worker auto-resume."}
+                    </p>
+                  )}
                 </div>
               )}
               <Button

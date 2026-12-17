@@ -289,7 +289,40 @@ async def response(thread, db, job_id=None):
                     }
                 changed = True
             elif target is not None:
-                action["progress"] = {"current": target.current or 0, "total": target.total_found or action["courseCount"], "status": target.status}
+                _progress = {
+                    "current": target.current or 0,
+                    "total": target.total_found or action["courseCount"],
+                    "status": target.status,
+                }
+                if target.status in {"queued", "running"}:
+                    _last_ts = (
+                        target.heartbeat_at
+                        or target.claimed_at
+                        or target.started_at
+                        or target.updated_at
+                        or target.created_at
+                    )
+                    if _last_ts is not None:
+                        _idle_s = (service.now() - _last_ts).total_seconds()
+                        if target.status == "queued" and _idle_s >= 180:
+                            _mins = max(1, int(_idle_s // 60))
+                            _progress["stalled"] = True
+                            _progress["stalledWarning"] = (
+                                f"Queued for {_mins} min without a worker — auto-resume is re-dispatching the existing job (no duplicate created)."
+                            )
+                            if target.job_type == "bulk_fix":
+                                try:
+                                    from app.tasks.scrape_tasks import _immediate_requeue_hook
+                                    _immediate_requeue_hook()
+                                except Exception:
+                                    pass
+                        elif target.status == "running" and _idle_s >= 300:
+                            _mins = max(1, int(_idle_s // 60))
+                            _progress["stalled"] = True
+                            _progress["stalledWarning"] = (
+                                f"No worker heartbeat for {_mins} min — the job may have stalled during a deploy/restart and will auto-resume."
+                            )
+                action["progress"] = _progress
                 if action["kind"] in {"review_courses", "recover_catalogue"} and target.status not in {"queued", "running", "awaiting_approval"}:
                     from app.services.assistant_recovery_results import review_course_results, recovery_completion
                     results, complete, summary = await review_course_results(

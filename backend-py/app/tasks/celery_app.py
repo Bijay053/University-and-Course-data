@@ -236,6 +236,17 @@ _FINALIZE_STAGED_SQL = (
     "AND (COALESCE(j.total_found, 0) = 0 OR (COALESCE(j.imported, 0) + COALESCE(j.skipped, 0) + COALESCE(j.errors, 0)) >= j.total_found)"
 )
 
+_REQUEUE_STALE_BULK_FIX_SQL = (
+    "UPDATE scrape_runtime_jobs "
+    "SET status = 'queued', "
+    "    updated_at = now(), "
+    "    error_message = 'Worker restarted mid-fix — auto-resuming remaining courses' "
+    "WHERE status = 'running' AND job_type = 'bulk_fix' "
+    "AND NOT (COALESCE(request_payload, '{}'::jsonb) ? 'autonomousVerification') "
+    "AND NOT (COALESCE(request_payload, '{}'::jsonb) ? 'aiRepairWorkflow') "
+    "AND COALESCE(heartbeat_at, claimed_at, started_at, updated_at) < now() - interval '2 minutes'"
+)
+
 _RESET_SQL = (
     "UPDATE scrape_runtime_jobs "
     "SET status = 'failed', "
@@ -262,10 +273,11 @@ async def _reset_via_asyncpg(url: str) -> int:
         _Session = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
         async with _Session() as db:
             requeued = await db.execute(text(_REQUEUE_INCOMPLETE_SQL))
+            requeued_fix = await db.execute(text(_REQUEUE_STALE_BULK_FIX_SQL))
             finalized = await db.execute(text(_FINALIZE_STAGED_SQL))
             result = await db.execute(text(_RESET_SQL))
             await db.commit()
-            return int(requeued.rowcount or 0) + int(finalized.rowcount or 0) + int(result.rowcount or 0)
+            return int(requeued.rowcount or 0) + int(requeued_fix.rowcount or 0) + int(finalized.rowcount or 0) + int(result.rowcount or 0)
 
 
 async def _reset_ghost_running_jobs() -> int:

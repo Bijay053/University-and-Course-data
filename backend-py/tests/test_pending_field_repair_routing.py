@@ -31,9 +31,21 @@ WEST_LONDON_PROMPT = (
 
 
 def test_pending_field_repair_detected_and_resolves_all_pending_rows():
+    from app.services.scrape_assistant import action_proposal
+
     assert is_pending_field_repair_request(WEST_LONDON_PROMPT) is True
     fields = evidence_edit_fields(WEST_LONDON_PROMPT)
-    assert {"international_fee", "ielts_overall", "course_location", "study_mode"} <= fields
+    assert {
+        "international_fee",
+        "fee_year",
+        "ielts_overall",
+        "course_location",
+        "study_mode",
+        "study_load",
+    } <= fields
+    proposal = action_proposal({"kind": "fix_fields", "fields": sorted(fields)}, [1, 2])
+    assert proposal is not None
+    assert {"international_fee", "fee_year", "study_load"} <= set(proposal["fields"])
 
     samples = [
         {"id": 1, "name": "BSc Adult Nursing", "url": "https://www.uwl.ac.uk/course/adult-nursing", "status": "pending"},

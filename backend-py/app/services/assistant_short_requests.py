@@ -9,6 +9,7 @@ ALTERNATIVE_ENGLISH_FIELDS = frozenset({
 EXTRA_FIELDS = frozenset({
     "english_requirements", "academic_level", "academic_score", "other_requirement",
     "description", "course_name", "degree_level", "category", "course_website",
+    "study_load", "fee_year",
 }) | ALTERNATIVE_ENGLISH_FIELDS
 ALL_FIELDS = (EXTRA_FIELDS - ALTERNATIVE_ENGLISH_FIELDS) | {
     "international_fee", "duration", "course_location", "study_mode", "intake_months",
@@ -17,7 +18,9 @@ _SUBJECTS = (
     (r"(?:course\s+)?location\s+and\s+study\s+mode", {"course_location", "study_mode"}),
     (r"(?:course\s+)?(?:locations?|campus(?:es)?)(?:\s+details)?", {"course_location"}),
     (r"(?:study|delivery)\s+mode", {"study_mode"}),
-    (r"(?:(?:international|tuition|course)\s+)*fees?", {"international_fee"}),
+    (r"study\s+load", {"study_load"}),
+    (r"fee\s+year", {"fee_year"}),
+    (r"(?:(?:international|tuition|course)\s+)*fees?", {"international_fee", "fee_year"}),
     (r"(?:course\s+)?duration", {"duration"}),
     (r"(?:available\s+)?intakes?", {"intake_months"}),
     (r"(?:academic|entry)\s+requirements?", {"academic_level", "academic_score", "other_requirement"}),
