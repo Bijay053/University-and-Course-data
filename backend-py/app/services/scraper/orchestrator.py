@@ -9973,17 +9973,6 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 log.warning("[SELECTIVE_RETRY] parent reconcile failed for %s: %s", runtime_job_id, _reconcile_exc)
             return {"ok": job.status == "completed", **summary}
 
-        # When a non-retry run finishes with failed pages, automatically queue
-        # one bounded polite retry so failed pages do not sit unretried.
-        if job.status in {"completed_with_warnings", "completed_with_errors"} and (job.errors or 0) > 0:
-            try:
-                from app.services.selective_retry import queue_auto_retry_if_needed
-                _auto_child = await queue_auto_retry_if_needed(db, job)
-                if _auto_child:
-                    log.info("[AUTO_RETRY] queued %s for parent %s (%d errors)", _auto_child.runtime_job_id, runtime_job_id, job.errors or 0)
-            except Exception as _auto_exc:  # noqa: BLE001
-                log.warning("[AUTO_RETRY] queue failed for %s: %s", runtime_job_id, _auto_exc)
-
         if _full_review:
             persist_review_policy(
                 job, outcome=job.status, counters=dict(summary),
@@ -10015,6 +10004,18 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
             )
             await db.commit()
             return {"ok": job.status == "completed", **summary}
+
+        # When a non-retry, non-verification run finishes with failed pages,
+        # automatically queue one bounded polite retry so failed pages do not
+        # sit unretried.
+        if job.status in {"completed_with_warnings", "completed_with_errors"} and (job.errors or 0) > 0:
+            try:
+                from app.services.selective_retry import queue_auto_retry_if_needed
+                _auto_child = await queue_auto_retry_if_needed(db, job)
+                if _auto_child:
+                    log.info("[AUTO_RETRY] queued %s for parent %s (%d errors)", _auto_child.runtime_job_id, runtime_job_id, job.errors or 0)
+            except Exception as _auto_exc:  # noqa: BLE001
+                log.warning("[AUTO_RETRY] queue failed for %s: %s", runtime_job_id, _auto_exc)
 
         # ── Priority 5: metrics + alerts ──────────────────────────────────
         # Run only when the job completed cleanly and the university is known.

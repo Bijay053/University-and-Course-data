@@ -1022,6 +1022,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     setJobStatus(null);
     setLogs([]);
     setResultSummary(null);
+    setFailedUrls([]);
+    setAutoRetryDiagnosis(null);
     setCompletedSkipReasons(undefined);
     pendingReviewCountJobRef.current = null;
     setPendingReviewCount(null);
@@ -2147,6 +2149,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
     setLogs([]);
     setProgress(null);
     setResultSummary(null);
+    setFailedUrls([]);
+    setAutoRetryDiagnosis(null);
     setCompletedSkipReasons(undefined);
     setBrowserRescueAttempted(false);
     setIsContinuationJob(false);
@@ -2362,6 +2366,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
       setActiveJobId(data.jobId);
       setCompletedJobId(null);
       setResultSummary(null);
+    setFailedUrls([]);
+    setAutoRetryDiagnosis(null);
       setCompletedSkipReasons(undefined);
       pendingReviewCountJobRef.current = null;
       setPendingReviewCount(null);

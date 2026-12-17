@@ -1031,9 +1031,16 @@ def _evaluate(
             is_html=False,
         )
         if _partner_res and _partner_res.get("hold"):
-            reasons.append(_partner_res["reason"])
-            evidence.setdefault("student_market", []).append({
-                "value": _partner_res["reason"],
+            _home_only_partner = bool(
+                re.search(r"\b(?:home|domestic|uk(?:\s*/\s*eu)?)\s+(?:tuition\s+)?fees?\b", _full_scan_txt, re.I)
+                and not re.search(r"\binternational\s+(?:tuition\s+)?(?:fees?|students?|applicants?)\b", _full_scan_txt, re.I)
+            )
+            if _home_only_partner:
+                excluded.append("domestic_only")
+            else:
+                reasons.append(_partner_res["reason"])
+                evidence.setdefault("student_market", []).append({
+                    "value": _partner_res["reason"],
                 "snippet": _partner_res["quote"],
                 "source_url": url,
                 "source": "course",

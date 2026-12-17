@@ -1246,7 +1246,7 @@ async def get_status(
     if (job.errors or 0) > 0 or job.status in {"completed_with_warnings", "completed_with_errors"}:
         try:
             from app.services.selective_retry import failed_urls_summary
-            _failed_urls = await failed_urls_summary(db, job.runtime_job_id)
+            _failed_urls = await failed_urls_summary(db, job.runtime_job_id, read_only=True)
         except Exception:
             _failed_urls = []
     _auto_retry_diag = (job.discovered_config or {}).get("auto_retry_diagnosis") if isinstance(job.discovered_config, dict) else None

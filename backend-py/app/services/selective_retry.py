@@ -172,7 +172,7 @@ async def released_capacity(db, child):
     return unstarted
 
 
-async def inventory(db, source_id):
+async def inventory(db, source_id, *, read_only: bool = False):
     from app.routers.scrape import _unresolved_history_entries
     source = await db.get(ScrapeRuntimeJob, source_id)
     if not source or not source.university_id:
@@ -181,7 +181,7 @@ async def inventory(db, source_id):
     if source.status in ACTIVE or not source.completed_at:
         raise ValueError("This scrape has not settled. Its worker may still recover these URLs; no retry was queued.")
     from app.services.worker_fencing import current_owner
-    if current_owner.get() is None:
+    if not read_only and current_owner.get() is None:
         # Match queue's provider -> source -> claim lock order, including when
         # the selected source is itself a retry child receiving a release.
         await db.execute(text("SELECT pg_advisory_xact_lock(:uid)"),
@@ -214,16 +214,17 @@ async def inventory(db, source_id):
         if url:
             failures.pop(url_key(url), None)
     spent = {}
-    for child in children:
-        released = await released_capacity(db, child)
-        policy = (child.request_payload or {}).get("selectiveRetry") or {}
-        budgets = policy.get("budgets") or {}
-        # An older continuation has no trustworthy attempt ledger. Conservatively
-        # reserve the entire cap rather than silently offering unlimited retries.
-        for url in dict.fromkeys([*budgets, *((child.request_payload or {}).get("courseUrls") or [])]):
-            key = url_key(url)
-            spent[key] = spent.get(key, 0) + max(
-                0, int(budgets.get(key, MAX_ATTEMPTS)) - released.get(key, 0))
+    if not read_only:
+        for child in children:
+            released = await released_capacity(db, child)
+            policy = (child.request_payload or {}).get("selectiveRetry") or {}
+            budgets = policy.get("budgets") or {}
+            # An older continuation has no trustworthy attempt ledger. Conservatively
+            # reserve the entire cap rather than silently offering unlimited retries.
+            for url in dict.fromkeys([*budgets, *((child.request_payload or {}).get("courseUrls") or [])]):
+                key = url_key(url)
+                spent[key] = spent.get(key, 0) + max(
+                    0, int(budgets.get(key, MAX_ATTEMPTS)) - released.get(key, 0))
     return source, failures, spent, children
 
 
@@ -381,15 +382,19 @@ async def validate_before_run(db, job):
     policy = (job.request_payload or {}).get("selectiveRetry")
     if not policy:
         return
-    from app.models import User
-    from app.permissions import user_has_permission
-    from app.routers.auth import _payload_for, _perm_keys
-    actor = await db.get(User, policy["actorId"])
-    if not actor or not actor.is_active or not user_has_permission(
-        _payload_for(actor, _perm_keys(actor)), "scraping.trigger"):
-        raise ValueError("Selective retry permission was revoked.")
-    source, failures, _, _ = await inventory(db, policy["sourceJobId"])
     uni = await db.get(University, job.university_id)
+    from app.services.assistant_import_pause import is_paused, PAUSE_REASON
+    if is_paused(uni):
+        raise ValueError(PAUSE_REASON)
+    if policy.get("source") != "auto-retry-failed-pages":
+        from app.models import User
+        from app.permissions import user_has_permission
+        from app.routers.auth import _payload_for, _perm_keys
+        actor = await db.get(User, policy["actorId"])
+        if not actor or not actor.is_active or not user_has_permission(
+            _payload_for(actor, _perm_keys(actor)), "scraping.trigger"):
+            raise ValueError("Selective retry permission was revoked.")
+    source, failures, _, _ = await inventory(db, policy["sourceJobId"])
     if source.university_id != job.university_id or owner_proof(source) != policy["sourceOwner"]:
         raise ValueError("Selective retry source ownership changed.")
     if await effective_config(db, uni) != policy["configHash"]:
@@ -485,10 +490,10 @@ async def outcomes(db, child):
     return list(states.values())
 
 
-async def failed_urls_summary(db, job_id: str) -> list[dict]:
+async def failed_urls_summary(db, job_id: str, *, read_only: bool = False) -> list[dict]:
     """Return each unresolved failed URL + reason/detail for a settled job."""
     try:
-        _, failures, _, _ = await inventory(db, job_id)
+        _, failures, _, _ = await inventory(db, job_id, read_only=read_only)
     except ValueError:
         return []
     out = []
@@ -550,6 +555,12 @@ async def queue_auto_retry_if_needed(db, parent: ScrapeRuntimeJob, *, max_urls: 
         return None
     if parent.status not in {"completed_with_warnings", "completed_with_errors"} or (parent.errors or 0) <= 0:
         return None
+    uni = await db.get(University, parent.university_id)
+    if not uni:
+        return None
+    from app.services.assistant_import_pause import is_paused
+    if is_paused(uni):
+        return None
     existing_auto = (await db.execute(select(ScrapeRuntimeJob.runtime_job_id).where(
         ScrapeRuntimeJob.university_id == parent.university_id,
         ScrapeRuntimeJob.request_payload["selectiveRetry"]["sourceJobId"].astext == parent.runtime_job_id,
@@ -573,8 +584,12 @@ async def queue_auto_retry_if_needed(db, parent: ScrapeRuntimeJob, *, max_urls: 
     budgets = {u: 1 for u in urls}
     child_id = "job-" + uuid4().hex
     policy = {
+        "actorId": None,
         "sourceJobId": parent.runtime_job_id,
         "rootJobId": parent.runtime_job_id,
+        "sourceOwner": owner_proof(parent),
+        "configHash": await effective_config(db, uni),
+        "capacityAccounting": 1,
         "budgets": budgets,
         "maxAttempts": 1,
         "backoffSeconds": backoff,
@@ -601,15 +616,10 @@ async def queue_auto_retry_if_needed(db, parent: ScrapeRuntimeJob, *, max_urls: 
     db.add(child)
     await db.commit()
     try:
-        from app.tasks.scrape_tasks import run_scrape_task
-        run_scrape_task.delay(
-            runtime_job_id=child_id,
-            url=parent.url,
-            university_id=parent.university_id,
-            university_name=parent.university_name,
-            course_urls=urls,
-            retry_source_job_id=parent.runtime_job_id,
-        )
-    except Exception:
-        pass
+        from app.tasks.scrape_tasks import scrape_university, set_initial_dispatch_lock
+        scrape_university.delay(child_id)
+        set_initial_dispatch_lock(child_id)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("[AUTO_RETRY] Celery dispatch failed for %s: %s", child_id, exc)
     return child
