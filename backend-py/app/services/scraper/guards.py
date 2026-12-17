@@ -1481,6 +1481,12 @@ _BLOCK_URL_SUBSTRINGS: tuple[tuple[str, str], ...] = (
     ("/library/",               "campus_page"),
     # Open day / marketing funnels
     ("/open-day",               "marketing_page"),
+    ("-open-day",               "marketing_page"),
+    ("/prospectus",             "marketing_page"),
+    ("/whats-on",               "events_page"),
+    ("/help-funding",           "fee_page"),
+    ("/funding-bursaries",      "fee_page"),
+    ("/tuition-fees",           "fee_page"),
     ("/info-night",             "marketing_page"),
     ("/why-",                   "marketing_page"),
     # Phase A.5 — pre-extraction reinforcements (user-reported leaks):
@@ -1703,6 +1709,12 @@ _BLOCK_URL_LAST_SEGMENTS: dict[str, str] = {
     "compare":                  "ui_page",
     "webinars":                 "marketing_page",
     "webinar":                  "marketing_page",
+    "prospectus":               "marketing_page",
+    "whats-on":                 "events_page",
+    "help-funding":             "fee_page",
+    "tuition-fees":             "fee_page",
+    "undergraduate-tuition-fees": "fee_page",
+    "postgraduate-tuition-fees":  "fee_page",
     "stat":                     "info_page",
 }
 
@@ -1714,6 +1726,16 @@ _BLOCK_TITLE_PREFIXES: tuple[tuple[str, str], ...] = (
     ("how to apply",                    "apply_page"),
     ("application",                     "apply_page"),
     ("fees and ",                       "fee_page"),
+    ("tuition fees",                    "fee_page"),
+    ("your tuition fees",               "fee_page"),
+    ("undergraduate tuition fees",      "fee_page"),
+    ("postgraduate tuition fees",       "fee_page"),
+    ("help with ",                      "info_page"),
+    ("book your place",                 "marketing_page"),
+    ("book an open day",                "marketing_page"),
+    ("undergraduate prospectus",        "marketing_page"),
+    ("postgraduate prospectus",         "marketing_page"),
+    ("prospectus",                      "marketing_page"),
     ("scholarships",                    "scholarship_page"),
     ("key dates",                       "key_dates_page"),
     ("important dates",                 "key_dates_page"),
@@ -1977,6 +1999,12 @@ def is_blocked_page(url: str | None, title: str | None = None) -> tuple[bool, st
         for pfx, reason in _BLOCK_TITLE_PREFIXES:
             if norm_title.startswith(pfx):
                 return (True, reason)
+        # Pass 5: non-degree navigation/marketing/fee titles (e.g. "UWL open day or campus tour")
+        if not _name_has_degree_qualifier(norm_title) and re.search(
+            r"\b(?:open\s+days?|campus\s+tours?|tuition\s+fees?)\b",
+            norm_title,
+        ):
+            return (True, "info_page")
 
     return (False, "")
 

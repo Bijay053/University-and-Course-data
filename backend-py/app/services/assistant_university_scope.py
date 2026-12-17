@@ -28,7 +28,7 @@ def existing_course_scope(prompt, samples, *, university_name="", home=""):
     aliases = {alias for alias in aliases if len(alias) >= 3}
     pattern = re.compile(
         r"\b(all|every|each)\s+"
-        r"((?:(?:the|existing|remaining|selected|pending|current)\s+)*)"
+        r"((?:(?:the|\d+|existing|remaining|selected|pending|current)\s+)*)"
         r"([\w &'’-]{2,100}?)\s+(courses?|records?|rows?|programmes?|programs?|degrees?)\b",
         re.I,
     )

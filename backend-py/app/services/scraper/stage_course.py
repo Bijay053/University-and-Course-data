@@ -505,7 +505,9 @@ async def stage_course(
     if is_generic_course_category_name(name):
         return StageResult(False, "rejected: generic category page")
     if source_url and not skip_url_block:
-        blocked, block_reason = is_blocked_page(source_url, payload.get("page_title"))
+        blocked, block_reason = is_blocked_page(source_url, payload.get("page_title") or name)
+        if not blocked and payload.get("page_title"):
+            blocked, block_reason = is_blocked_page(None, name)
         if blocked:
             log.info("blocked_page rejected %r: %s (%s)", name, block_reason, source_url)
             return StageResult(False, f"rejected: blocked_page:{block_reason}")

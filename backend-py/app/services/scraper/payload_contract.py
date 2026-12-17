@@ -87,6 +87,8 @@ TRANSIENT_PIPELINE_PAYLOAD_FIELDS: frozenset[str] = frozenset({
     *GUARD_ONLY_PIPELINE_PAYLOAD_FIELDS,
     "domestic_only",
     "duration_text",
+    "eligibility_exclusion_quote",
+    "eligibility_exclusion_reason",
     "english_test",
     "fee_currency",
     "fee_table_confirmed_no_international",

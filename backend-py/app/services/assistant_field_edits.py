@@ -48,6 +48,25 @@ def evidence_edit_fields(prompt):
     return {field for field, pattern in patterns.items() if re.search(pattern, positive, re.I)}
 
 
+def is_pending_field_repair_request(prompt: str) -> bool:
+    """True when staff explicitly ask to repair/fill fields on pending rows.
+
+    Used to prevent held-row recheck or code-repair short-circuits from hijacking
+    a pending-rows field repair request (e.g. when the prompt also asks to report
+    excluded/held courses or mentions IELTS bands).
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return False
+    targets_pending = bool(re.search(
+        r"\bpending\b(?:\s+[\w&'’-]+){0,6}\s+\b(?:rows?|courses?|records?|items?|programmes?|programs?|degrees?)\b"
+        r"|\bfield\s+repair\b[^\n.!?]{0,80}\bpending\b",
+        text,
+        re.I,
+    ))
+    return targets_pending and bool(evidence_edit_fields(text))
+
+
 def _current_review_request(prompt):
     """Recognise a generic field directive, never an unmatched named course."""
     directive = re.split(r"[.;!?\n]", prompt, maxsplit=1)[0]
