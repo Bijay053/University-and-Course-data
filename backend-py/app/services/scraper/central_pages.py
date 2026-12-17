@@ -250,6 +250,33 @@ def _infer_per_term(text: str) -> str | None:
     return None
 
 
+def _compact_central_html(html: str, max_chars: int = 120_000) -> str:
+    """Strip scripts/styles/svgs from central-page HTML before DB caching."""
+    if not html:
+        return ""
+    cleaned = re.sub(r"<(script|style|svg|noscript)\b[^>]*>.*?</\1>", "", html, flags=re.I | re.S)
+    return cleaned[:max_chars]
+
+
+def _append_central_source(
+    result: dict[str, Any],
+    *,
+    kind: str,
+    url: str,
+    html: str,
+    level: str | None = None,
+) -> None:
+    if not url or not html or len(html) < 200:
+        return
+    sources = result.setdefault("central_sources", [])
+    if any(s.get("url") == url and s.get("kind") == kind for s in sources):
+        return
+    entry: dict[str, Any] = {"kind": kind, "url": url, "html": html}
+    if level:
+        entry["level"] = level
+    sources.append(entry)
+
+
 def _programme_bucket(name: str) -> str:
     """Map a program name to 'postgraduate' | 'undergraduate' | 'unknown'."""
     low = name.lower()
@@ -1834,7 +1861,7 @@ async def _fetch_with_browser_fallback(url: str) -> str | None:
 #                             english_by_level + english_by_program
 
 _CACHE_TTL_DAYS = 30
-_ENGLISH_CACHE_SCHEMA_VERSION = 13
+_ENGLISH_CACHE_SCHEMA_VERSION = 14
 _FEE_CACHE_SCHEMA_VERSION = 2
 
 
@@ -2404,6 +2431,14 @@ async def prefetch_central_pages(
                         _split_by_program.extend(
                             _sc.get("english_by_program") or []
                         )
+                        if _sc.get("central_source_html"):
+                            _append_central_source(
+                                result,
+                                kind="english",
+                                url=_split_url,
+                                html=_sc["central_source_html"],
+                                level=_split_bucket,
+                            )
                         if emit:
                             _cs = ", ".join(f"{k}={v}" for k, v in sorted(_slots.items())) or "no values"
                             await emit(
@@ -2467,6 +2502,7 @@ async def prefetch_central_pages(
                             timeout=75,
                         )
                         if _br_html:
+                            _split_html = _br_html
                             _split_slots = _parse_londonmet_undergraduate_english(
                                 _br_html, _split_url
                             )
@@ -2485,6 +2521,14 @@ async def prefetch_central_pages(
                             _split_bucket, _split_url, _br_exc,
                         )
 
+                _append_central_source(
+                    result,
+                    kind="english",
+                    url=_split_url,
+                    html=_split_html,
+                    level=_split_bucket,
+                )
+
                 if _split_slots:
                     _split_by_level[_split_bucket] = _split_slots
                     _split_by_program.extend(_split_profiles)
@@ -2496,6 +2540,7 @@ async def prefetch_central_pages(
                             "english_by_level": {
                                 _split_bucket: _split_slots
                             },
+                            "central_source_html": _compact_central_html(_split_html),
                         }
                         if _split_profiles:
                             _split_cache_payload["english_by_program"] = (
@@ -2604,6 +2649,13 @@ async def prefetch_central_pages(
                     result["english_by_level"] = _eng_cached["english_by_level"]
                 if "english_by_program" in _eng_cached:
                     result["english_by_program"] = _eng_cached["english_by_program"]
+                if _eng_cached.get("central_source_html"):
+                    _append_central_source(
+                        result,
+                        kind="english",
+                        url=english_url,
+                        html=_eng_cached["central_source_html"],
+                    )
                 if emit:
                     _cached_slots = ", ".join(
                         f"{k}={v}"
@@ -2846,12 +2898,21 @@ async def prefetch_central_pages(
                             english_url,
                         )
 
+                    # Expose fetched central English HTML to application_source verification.
+                    _append_central_source(
+                        result,
+                        kind="english",
+                        url=english_url,
+                        html=eng_html,
+                    )
+
                     # Store in cache
                     if university_id is not None:
                         _to_cache: dict[str, Any] = {
                             "_parser_version": _ENGLISH_CACHE_SCHEMA_VERSION,
                             "english": english_vals,
                             "english_page_url": english_url,
+                            "central_source_html": _compact_central_html(eng_html),
                         }
                         if by_level:
                             _to_cache["english_by_level"] = by_level
@@ -3214,6 +3275,249 @@ async def discover_fee_url_from_course_pages(
     log.info(
         "central_pages: auto-discovered fee URL '%s' (votes=%d from %d pages, specificity=%d)",
         winner, votes[winner], len(sample), _fee_url_specificity(winner),
+    )
+    return winner
+
+
+# ---------------------------------------------------------------------------
+# Auto-discovery: find a central English language requirements URL from course pages
+# ---------------------------------------------------------------------------
+
+_ENGLISH_URL_PATHS = (
+    "/english-language-requirements",
+    "/english-requirements",
+    "/english-language-entry-requirements",
+    "/english-entry-requirements",
+    "/language-requirements",
+    "/international/english-language",
+    "/international/english-requirements",
+    "/international-entry-requirements",
+    "/international/entry-requirements",
+)
+
+_ENGLISH_ANCHOR_TEXT = (
+    "english language requirements",
+    "english requirements",
+    "english language entry requirements",
+    "english entry requirements",
+    "ielts requirements",
+    "english language proficiency",
+)
+
+_NON_ENGLISH_CENTRAL_SEGMENTS = (
+    "pre-sessional",
+    "presessional",
+    "course-structure",
+    "/courses/",
+    "/course/",
+    "english-literature",
+    "creative-writing",
+    "tesol",
+    "scholarship",
+    "accommodation",
+    "news",
+    "events",
+    "blog",
+    "staff-directory",
+    "student-stories",
+)
+
+
+def _english_url_specificity(url: str) -> int:
+    """Tiebreaker score: higher = more likely to be the central English requirements page."""
+    path = urlparse(url).path.lower()
+    score = 0
+    if "english-language-requirements" in path or "english-language-entry-requirements" in path:
+        score += 25
+    elif "english-requirements" in path or "english-entry-requirements" in path:
+        score += 20
+    elif "english" in path and ("requirement" in path or "entry" in path or "language" in path):
+        score += 15
+    elif "language-requirements" in path:
+        score += 12
+    elif "entry-requirements" in path:
+        score += 6
+    if "international" in path or "how-to-apply" in path or "/apply" in path:
+        score += 5
+    if any(seg in path for seg in _NON_ENGLISH_CENTRAL_SEGMENTS):
+        score -= 50
+    if path.endswith(".pdf"):
+        score -= 30
+    return score
+
+
+def _extract_english_link_candidates(html: str, base_domain: str) -> list[str]:
+    """Extract same-domain anchor hrefs from *html* that point to a central English requirements page."""
+    try:
+        from bs4 import BeautifulSoup
+        from urllib.parse import urljoin, urlparse as _urlparse
+    except ImportError:
+        return []
+
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return []
+
+    base_host = (_urlparse(base_domain).netloc or "").lower().removeprefix("www.")
+    if not base_host:
+        return []
+
+    candidates: list[str] = []
+    for a in soup.find_all("a", href=True):
+        href: str = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        abs_url = urljoin(base_domain, href)
+        parsed = _urlparse(abs_url)
+        host = (parsed.netloc or "").lower().removeprefix("www.")
+        if host != base_host:
+            continue
+        path = parsed.path.lower()
+        if path.endswith(".pdf") or any(seg in path for seg in _NON_ENGLISH_CENTRAL_SEGMENTS):
+            continue
+        anchor_text = a.get_text(" ", strip=True).lower()
+        if "pre-sessional" in anchor_text or "presessional" in anchor_text:
+            continue
+
+        path_match = any(frag in path for frag in _ENGLISH_URL_PATHS)
+        text_match = any(tok in anchor_text for tok in _ENGLISH_ANCHOR_TEXT)
+        if path_match or text_match:
+            clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            candidates.append(clean)
+
+    return candidates
+
+
+_DATES_URL_PATHS = (
+    "term-dates",
+    "term_dates",
+    "semester-and-term-dates",
+    "semester-dates",
+    "academic-calendar",
+    "academic_calendar",
+    "key-dates",
+    "key_dates",
+    "start-dates",
+    "start_dates",
+    "intake-dates",
+    "intakes",
+)
+_DATES_ANCHOR_TEXT = (
+    "term dates",
+    "semester and term dates",
+    "semester dates",
+    "academic calendar",
+    "start dates",
+    "key dates",
+    "intake dates",
+)
+_NON_DATES_CENTRAL_SEGMENTS = (
+    "open-day",
+    "openday",
+    "news",
+    "events",
+    "blog",
+    "graduation",
+    "alumni",
+    "careers",
+    "vacancies",
+    "jobs",
+)
+
+
+def _dates_url_specificity(url: str) -> int:
+    """Tiebreaker score: higher = more likely to be the central academic calendar / term-dates page."""
+    path = urlparse(url).path.lower()
+    score = 0
+    if "semester-and-term-dates" in path or "term-dates" in path or "term_dates" in path:
+        score += 25
+    elif "academic-calendar" in path or "academic_calendar" in path:
+        score += 22
+    elif "start-dates" in path or "intake-dates" in path or "semester-dates" in path:
+        score += 20
+    elif "key-dates" in path or "intakes" in path:
+        score += 12
+    if any(seg in path for seg in _NON_DATES_CENTRAL_SEGMENTS):
+        score -= 50
+    if path.endswith(".pdf"):
+        score -= 30
+    return score
+
+
+def _extract_dates_link_candidates(html: str, base_domain: str) -> list[str]:
+    """Extract same-domain anchor hrefs from *html* pointing to a central term-dates / academic-calendar page."""
+    try:
+        from bs4 import BeautifulSoup
+        from urllib.parse import urljoin, urlparse as _urlparse
+    except ImportError:
+        return []
+
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return []
+
+    base_host = (_urlparse(base_domain).netloc or "").lower().removeprefix("www.")
+    if not base_host:
+        return []
+
+    candidates: list[str] = []
+    for a in soup.find_all("a", href=True):
+        href: str = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        abs_url = urljoin(base_domain, href)
+        parsed = _urlparse(abs_url)
+        host = (parsed.netloc or "").lower().removeprefix("www.")
+        if host != base_host:
+            continue
+        path = parsed.path.lower()
+        if path.endswith(".pdf") or any(seg in path for seg in _NON_DATES_CENTRAL_SEGMENTS):
+            continue
+        anchor_text = a.get_text(" ", strip=True).lower()
+        if "open day" in anchor_text or "graduation" in anchor_text:
+            continue
+
+        path_match = any(frag in path for frag in _DATES_URL_PATHS)
+        text_match = any(tok in anchor_text for tok in _DATES_ANCHOR_TEXT)
+        if path_match or text_match:
+            clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            candidates.append(clean)
+
+    return candidates
+
+
+async def discover_english_url_from_course_pages(
+    course_urls: list[str],
+    base_domain: str,
+    *,
+    max_pages: int = 5,
+) -> str | None:
+    """Sample up to *max_pages* course pages and vote for the university's central English requirements URL."""
+    from collections import Counter
+
+    votes: Counter[str] = Counter()
+    sample = course_urls[:max_pages]
+
+    for url in sample:
+        try:
+            html = await fetch_html(url)
+            if html:
+                found = _extract_english_link_candidates(html, base_domain)
+                votes.update(set(found))
+        except Exception as exc:
+            log.debug("discover_english_url: fetch failed for %s: %s", url, exc)
+
+    if not votes:
+        return None
+
+    winner = max(votes.keys(), key=lambda u: (votes[u], _english_url_specificity(u)))
+    if _english_url_specificity(winner) < 0:
+        return None
+    log.info(
+        "central_pages: auto-discovered english URL '%s' (votes=%d from %d pages, specificity=%d)",
+        winner, votes[winner], len(sample), _english_url_specificity(winner),
     )
     return winner
 

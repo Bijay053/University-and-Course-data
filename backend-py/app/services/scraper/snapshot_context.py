@@ -54,6 +54,12 @@ def current_source_scope():
         _source_capture.reset(token)
 
 
+def get_current_source_capture() -> dict[str, Any] | None:
+    """Return a copy of the latest captured transport source in this scope, if any."""
+    source = _source_capture.get()
+    return dict(source) if source else None
+
+
 def is_current_source(url: str, html: str) -> bool:
     source = _source_capture.get() or {}
     return (
