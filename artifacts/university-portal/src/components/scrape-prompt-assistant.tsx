@@ -546,7 +546,10 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
   };
 
   const runAction = async (action: AssistantAction) => {
-    if (!viewKey) return;
+    if (!viewKey) {
+      setSubmitError("Sign in again before running this action.");
+      return;
+    }
     setActionBusy(true);
     setSubmitError(null);
     const ctrl = new AbortController();
@@ -762,13 +765,33 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
             );
           })()}
           {a.state === "proposed" && !a.automaticPending && (
-            <Button size="sm" variant="outline" className="mt-2 h-8 border-amber-300 text-[12px]"
-              disabled={disabled || actionBusy || (isImport(a) && importsBlocked) || (a.kind === "confirm_held" && selectedConfirmIds(a).length === 0)}
-              onClick={() => actionNeedsConfirmation(a) ? openConfirm(a) : void runAction(a)} data-testid={`button-run-action-${a.id}`}>
-              {isImport(a) && importsBlocked ? "Imports paused or status unavailable"
-                : a.kind === "confirm_held" ? `Confirm selected (${selectedConfirmIds(a).length})`
-                : a.kind === "undo_staff_location" ? "Undo locations" : "Run now"}
-            </Button>
+            <div className="mt-2 space-y-2">
+              <Button type="button" size="sm" variant="outline" className="h-8 border-amber-300 text-[12px]"
+                disabled={disabled || actionBusy || (isImport(a) && importsBlocked) || (a.kind === "confirm_held" && selectedConfirmIds(a).length === 0)}
+                onClick={() => actionNeedsConfirmation(a) ? openConfirm(a) : void runAction(a)} data-testid={`button-run-action-${a.id}`}>
+                {actionBusy && confirming?.id === a.id && <Loader2 className="mr-1 h-3 w-3 motion-safe:animate-spin" aria-hidden />}
+                {isImport(a) && importsBlocked ? "Imports paused or status unavailable"
+                  : a.kind === "confirm_held" ? `Confirm selected (${selectedConfirmIds(a).length})`
+                  : a.kind === "undo_staff_location" ? "Undo locations" : "Run now"}
+              </Button>
+              {confirming?.id === a.id && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-white px-2.5 py-2 text-[12px] text-amber-950" data-testid={`inline-confirm-${a.id}`}>
+                  <span className="flex-1">Confirm running &ldquo;{a.label}&rdquo; ({a.courseCount} course{a.courseCount === 1 ? "" : "s"}, review only — nothing published)?</span>
+                  <Button type="button" size="sm" className="h-7 text-[11.5px]" disabled={actionBusy}
+                    onClick={() => void runAction(a)} data-testid={`button-inline-confirm-${a.id}`}>
+                    {actionBusy && <Loader2 className="mr-1 h-3 w-3 motion-safe:animate-spin" aria-hidden />}
+                    Confirm and start
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" className="h-7 text-[11.5px]" disabled={actionBusy}
+                    onClick={() => setConfirming(null)}>
+                    Cancel
+                  </Button>
+                </div>
+              )}
+              {submitError && (
+                <p role="alert" className="text-[12px] text-red-700">{submitError}</p>
+              )}
+            </div>
           )}
         </div>
       ))}

@@ -483,3 +483,133 @@ async def outcomes(db, child):
     for key in policy.get("skippedResolvedUrls", []):
         states[key] = {"url": key, "status": "skipped", "message": "Resolved before retry execution; not fetched again."}
     return list(states.values())
+
+
+async def failed_urls_summary(db, job_id: str) -> list[dict]:
+    """Return each unresolved failed URL + reason/detail for a settled job."""
+    try:
+        _, failures, _, _ = await inventory(db, job_id)
+    except ValueError:
+        return []
+    out = []
+    for url, entry in failures.items():
+        if not isinstance(entry, dict):
+            continue
+        out.append({
+            "url": url,
+            "reason": str(entry.get("reason") or entry.get("kind") or "extraction_error"),
+            "detail": str(entry.get("detail") or entry.get("message") or "")[:300],
+            "courseName": entry.get("courseName"),
+        })
+    return out
+
+
+async def reconcile_parent_after_retry(db, child: ScrapeRuntimeJob) -> dict | None:
+    """After a selective-retry or auto-retry child settles, recompute the parent
+    job's remaining unresolved failures. Promotes parent status to 'completed' when
+    0 failures remain, or records a concise Scrape Assistant diagnosis when errors
+    genuinely persist."""
+    policy = (child.request_payload or {}).get("selectiveRetry") or {}
+    parent_id = policy.get("rootJobId") or policy.get("sourceJobId") or (child.request_payload or {}).get("retrySourceJobId")
+    if not parent_id:
+        return None
+    parent = await db.get(ScrapeRuntimeJob, parent_id)
+    if not parent:
+        return None
+    remaining = await failed_urls_summary(db, parent_id)
+    parent.errors = len(remaining)
+    cfg = dict(parent.discovered_config or {})
+    if not remaining:
+        if parent.status in {"completed_with_warnings", "completed_with_errors"}:
+            parent.status = "completed"
+        cfg.pop("auto_retry_diagnosis", None)
+        cfg["auto_retry_resolved_at"] = datetime.now(timezone.utc).isoformat()
+    else:
+        by_reason: dict[str, int] = {}
+        for item in remaining:
+            r = item["reason"]
+            by_reason[r] = by_reason.get(r, 0) + 1
+        top_reasons = ", ".join(f"{k} ({v})" for k, v in sorted(by_reason.items(), key=lambda kv: -kv[1]))
+        cfg["auto_retry_diagnosis"] = {
+            "checkedAt": datetime.now(timezone.utc).isoformat(),
+            "childJobId": child.runtime_job_id,
+            "remainingCount": len(remaining),
+            "summary": f"{len(remaining)} URL(s) still failing after retry: {top_reasons}.",
+            "byReason": by_reason,
+            "failedUrls": remaining[:50],
+        }
+    parent.discovered_config = cfg
+    await db.commit()
+    return {"parentJobId": parent_id, "remainingCount": len(remaining), "parentStatus": parent.status}
+
+
+async def queue_auto_retry_if_needed(db, parent: ScrapeRuntimeJob, *, max_urls: int = 50, backoff: int = 15) -> ScrapeRuntimeJob | None:
+    """When a non-retry scrape finishes with failed pages, automatically queue ONE
+    bounded polite retry child job so failed pages never sit unretried."""
+    if (parent.request_payload or {}).get("selectiveRetry"):
+        return None
+    if parent.status not in {"completed_with_warnings", "completed_with_errors"} or (parent.errors or 0) <= 0:
+        return None
+    existing_auto = (await db.execute(select(ScrapeRuntimeJob.runtime_job_id).where(
+        ScrapeRuntimeJob.university_id == parent.university_id,
+        ScrapeRuntimeJob.request_payload["selectiveRetry"]["sourceJobId"].astext == parent.runtime_job_id,
+        ScrapeRuntimeJob.request_payload["selectiveRetry"]["source"].astext == "auto-retry-failed-pages",
+    ))).first()
+    if existing_auto:
+        return None
+    overlap = (await db.execute(select(ScrapeRuntimeJob.runtime_job_id).where(
+        ScrapeRuntimeJob.university_id == parent.university_id,
+        ScrapeRuntimeJob.status.in_(ACTIVE),
+    ))).first()
+    if overlap:
+        return None
+    remaining = await failed_urls_summary(db, parent.runtime_job_id)
+    if not remaining:
+        parent.errors = 0
+        parent.status = "completed"
+        await db.commit()
+        return None
+    urls = [item["url"] for item in remaining[:max_urls]]
+    budgets = {u: 1 for u in urls}
+    child_id = "job-" + uuid4().hex
+    policy = {
+        "sourceJobId": parent.runtime_job_id,
+        "rootJobId": parent.runtime_job_id,
+        "budgets": budgets,
+        "maxAttempts": 1,
+        "backoffSeconds": backoff,
+        "source": "auto-retry-failed-pages",
+        "queuedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    child = ScrapeRuntimeJob(
+        runtime_job_id=child_id,
+        job_type="scrape",
+        university_id=parent.university_id,
+        university_name=parent.university_name,
+        url=parent.url,
+        status="queued",
+        fast_mode=False,
+        request_payload={
+            "url": parent.url,
+            "universityId": parent.university_id,
+            "courseUrls": urls,
+            "course_urls": urls,
+            "retrySourceJobId": parent.runtime_job_id,
+            "selectiveRetry": policy,
+        },
+    )
+    db.add(child)
+    await db.commit()
+    try:
+        from app.tasks.scrape_tasks import run_scrape_task
+        run_scrape_task.delay(
+            runtime_job_id=child_id,
+            url=parent.url,
+            university_id=parent.university_id,
+            university_name=parent.university_name,
+            course_urls=urls,
+            retry_source_job_id=parent.runtime_job_id,
+        )
+    except Exception:
+        pass
+    return child

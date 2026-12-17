@@ -1242,6 +1242,15 @@ async def get_status(
         except Exception:
             university_summary = None
 
+    _failed_urls: list[dict] = []
+    if (job.errors or 0) > 0 or job.status in {"completed_with_warnings", "completed_with_errors"}:
+        try:
+            from app.services.selective_retry import failed_urls_summary
+            _failed_urls = await failed_urls_summary(db, job.runtime_job_id)
+        except Exception:
+            _failed_urls = []
+    _auto_retry_diag = (job.discovered_config or {}).get("auto_retry_diagnosis") if isinstance(job.discovered_config, dict) else None
+
     return {
         "provider_failure": provider_failure,
         "universitySummary": university_summary,
@@ -1249,6 +1258,8 @@ async def get_status(
         "runtimeJobId": job.runtime_job_id,
         "jobId": job.runtime_job_id,
         "status": job.status,
+        "failedUrls": _failed_urls,
+        "autoRetryDiagnosis": _auto_retry_diag,
         **_job_quality_report(job.status, job.errors),
         "progress": {
             "current": job.current or 0,

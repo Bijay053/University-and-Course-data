@@ -688,6 +688,8 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
   const extractionStartRef = useRef<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [resultSummary, setResultSummary] = useState<{ imported: number; skipped: number; errors: number } | null>(null);
+  const [failedUrls, setFailedUrls] = useState<Array<{ url: string; reason: string; detail?: string; courseName?: string }>>([]);
+  const [autoRetryDiagnosis, setAutoRetryDiagnosis] = useState<{ summary: string; remainingCount: number } | null>(null);
   type UniversitySummary = {
     catalogueTotal: number;
     found: number;
@@ -1870,7 +1872,7 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
             setResultSummary({
               imported: doneLog.imported ?? 0,
               skipped: doneLog.skipped ?? 0,
-              errors: doneLog.errors ?? 0,
+              errors: typeof data.errors === "number" ? data.errors : (doneLog.errors ?? 0),
             });
             setCompletedSkipReasons(doneLog.skip_reasons);
             // Capture granular category-landing rejection breakdown if present
@@ -2003,6 +2005,13 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
             setUrlFilterWarning((prev) => (prev?.kind === "category_pages" ? null : prev));
           }
         }
+
+        const rawFailedUrls = (data as { failedUrls?: Array<{ url: string; reason: string; detail?: string; courseName?: string }> }).failedUrls;
+        if (Array.isArray(rawFailedUrls)) {
+          setFailedUrls(rawFailedUrls);
+        }
+        const rawAutoDiag = (data as { autoRetryDiagnosis?: { summary: string; remainingCount: number } | null }).autoRetryDiagnosis;
+        setAutoRetryDiagnosis(rawAutoDiag ?? null);
 
         if (typeof data.reviewableCount === "number") {
           setResultSummary((previous) => ({
@@ -3280,17 +3289,41 @@ export function ScrapeJobCard({ slotId, slotIndex, universities, defaultUniversi
             )}
 
             {completedWithExtractionErrors && resultSummary && (
-              <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3">
+              <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 space-y-2" data-testid="banner-completed-with-errors">
                 <div className="flex items-start gap-2">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                  <div className="text-xs text-amber-900">
+                  <div className="text-xs text-amber-900 min-w-0 flex-1">
                     <p className="font-semibold">Completed with extraction errors — quality is not all clear</p>
                     <p className="mt-0.5 text-amber-800">
                       {resultSummary.errors} candidate{resultSummary.errors === 1 ? "" : "s"} failed extraction.
-                      Review the errors and staged course quality before treating this run as successful.
+                      Review the failed URLs below and staged course quality before treating this run as successful.
                     </p>
+                    {autoRetryDiagnosis?.summary && (
+                      <p className="mt-1 text-[11px] font-medium text-amber-900">
+                        Auto-retry diagnosis: {autoRetryDiagnosis.summary}
+                      </p>
+                    )}
                   </div>
                 </div>
+                {failedUrls.length > 0 && (
+                  <details className="rounded border border-amber-200 bg-white/80 px-2.5 py-1.5 text-[11px] text-amber-950" open={failedUrls.length <= 10}>
+                    <summary className="cursor-pointer font-medium select-none">
+                      Failed URLs ({failedUrls.length}) — click to inspect each URL and reason
+                    </summary>
+                    <ul className="mt-1.5 max-h-48 space-y-1 overflow-y-auto pr-1">
+                      {failedUrls.map((item) => (
+                        <li key={item.url} className="border-t border-amber-100 pt-1 first:border-t-0 first:pt-0">
+                          <a href={item.url} target="_blank" rel="noopener noreferrer" className="block break-all font-mono text-[10.5px] text-amber-900 underline">
+                            {item.url}
+                          </a>
+                          <span className="text-[10.5px] text-amber-800">
+                            {item.reason}{item.detail ? ` — ${item.detail}` : ""}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
             )}
 

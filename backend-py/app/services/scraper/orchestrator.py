@@ -316,7 +316,8 @@ async def stage_runtime_extraction(db, *, scrape_job_id: str, university_id: int
                                    course_name: str, source_url: str,
                                    extracted: dict, recipe: dict,
                                    targeted_retry: bool = False,
-                                   preserve_existing: bool = False):
+                                   preserve_existing: bool = False,
+                                   central_sources: list[dict] | None = None):
     """Single production boundary for normal and recovery staging."""
     payload = dict(extracted.get("payload") or {})
     evidence = apply_runtime_recipe(payload, recipe, extracted.get("evidence"))
@@ -337,6 +338,7 @@ async def stage_runtime_extraction(db, *, scrape_job_id: str, university_id: int
         preserve_existing=preserve_existing,
         reuse_pending=reuse_pending,
         fetched_html=extracted.get("_fetched_html"),
+        central_sources=central_sources,
     )
 
 _PER_COURSE_EXTRACTION_TIMEOUT_SECONDS = float(
@@ -1347,12 +1349,16 @@ def _reconciled_imported(
     *,
     actual_same_job_rows: int | None,
     same_job_resumed_staged: int = 0,
+    in_place_staged: int = 0,
 ) -> int:
     """Return the authoritative reviewable count without double-counting rows.
 
     A normal resume reuses rows from older jobs, so those rows must be added to
     the current job's DB row count. Verification recovery instead reuses rows
     already owned by this same job; they are already present in that DB count.
+    In-place reused/promoted rows (from prior jobs confirmed during this run)
+    keep their original scrape_job_id, so they are passed in ``in_place_staged``
+    after DB verification so a healthy re-scrape never collapses to 0 staged.
     """
     if actual_same_job_rows is None:
         return _cumulative_imported(summary, resumed_staged)
@@ -1360,7 +1366,7 @@ def _reconciled_imported(
         0,
         int(resumed_staged or 0) - max(0, int(same_job_resumed_staged or 0)),
     )
-    return max(0, int(actual_same_job_rows or 0)) + cross_job_resumed
+    return max(0, int(actual_same_job_rows or 0)) + max(0, int(in_place_staged or 0)) + cross_job_resumed
 def _attempted_course_count(summary: dict[str, Any], resumed: int) -> int:
     """Courses this worker invocation actually settled, including skips/errors."""
     discovered = int(summary.get("discovered", 0) or 0)
@@ -1799,13 +1805,25 @@ async def _extract_only(
             if isinstance(out, dict) and not out.get("_fetched_html"):
                 out["_fetched_html"] = current_html
         else:
-            from app.services.scraper.snapshot_context import current_source_scope
+            from app.services.scraper.snapshot_context import (
+                current_source_scope,
+                get_current_source_capture,
+            )
+            captured_source = None
             with current_source_scope():
                 out = await fresh_extraction()
+                captured_source = get_current_source_capture()
             if source is not None and not out.get("_result_cache_hit"):
                 await result_reuse.remember(*source, scope, out)
-            if source is not None and isinstance(out, dict) and not out.get("_fetched_html"):
-                out["_fetched_html"] = source[1]
+            if isinstance(out, dict) and not out.get("_fetched_html") and not out.get("error"):
+                if source is not None and source[1]:
+                    out["_fetched_html"] = source[1]
+                elif isinstance(captured_source, dict):
+                    _cap_html = captured_source.get("content")
+                    if isinstance(_cap_html, str) and len(_cap_html.strip()) >= 200:
+                        from app.services.scraper.challenge_shell import is_challenge_shell
+                        if not is_challenge_shell(_cap_html):
+                            out["_fetched_html"] = _cap_html
         if out.get("_result_cache_hit") and emit:
             await emit("status", "Reused matching current-source extraction evidence",
                        kind="selective_retry_cache_hit", url=url)
@@ -5310,6 +5328,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         central_data: dict | None = None
         try:
             from app.services.scraper.central_pages import (
+                discover_english_url_from_course_pages,
                 discover_fee_url_from_course_pages,
                 prefetch_central_pages,
             )
@@ -5517,14 +5536,59 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
 
             # A validated audience recipe may point at the official English
             # requirements page without an admin_config uniPages entry. Feed
-            # that URL through the same bounded central prefetch path; never
-            # fetch an unvalidated arbitrary recipe URL.
+            # that URL through the same bounded central prefetch path BEFORE
+            # auto-discovery so recipe URLs are not bypassed by a discovery pass.
             effective_config = recipe_central_prefetch_config(
                 effective_config,
                 uni_scrape_config,
                 scrape_url,
                 getattr(_uni_cfg.discovery, "allowed_extra_hostnames", ()),
             )
+
+            # Auto-discover central English language requirements page from sampled
+            # course pages when none is configured in uniPages or recipe.
+            _eng_pages = effective_config.get("uniPages") or {}
+            _has_eng_page = bool(
+                _eng_pages.get("entryPage")
+                or _eng_pages.get("requirementsPage")
+                or _eng_pages.get("entryPageUG")
+                or _eng_pages.get("entryPagePG")
+            )
+            if not _has_eng_page and discovered_links:
+                _eng_sample = [
+                    lnk["url"] for lnk in discovered_links[:5] if lnk.get("url")
+                ]
+                _eng_base = (
+                    f"{urlparse(uni.website or uni.scrape_url).scheme}://"
+                    f"{urlparse(uni.website or uni.scrape_url).netloc}"
+                    if (uni.website or uni.scrape_url)
+                    else ""
+                )
+                if not _eng_base and _eng_sample:
+                    _ep = urlparse(_eng_sample[0])
+                    if _ep.scheme and _ep.netloc:
+                        _eng_base = f"{_ep.scheme}://{_ep.netloc}"
+                if _eng_base and _eng_sample:
+                    try:
+                        _discovered_eng = await asyncio.wait_for(
+                            discover_english_url_from_course_pages(_eng_sample, _eng_base),
+                            timeout=60,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning(
+                            "discover_english_url_from_course_pages timed out after 60s for %s — skipping",
+                            _eng_base,
+                        )
+                        _discovered_eng = None
+                    if _discovered_eng:
+                        effective_config.setdefault("uniPages", {})["requirementsPage"] = _discovered_eng
+                        await emit(
+                            "status",
+                            f"[CENTRAL] auto-discovered english page: {_discovered_eng}",
+                            phase="discover",
+                            kind="central_english_discovered",
+                            url=_discovered_eng,
+                        )
 
             central_data = await prefetch_central_pages(
                 effective_config, emit=emit, university_id=uni.id
@@ -7379,6 +7443,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         # check that runs after staging (it reads payloads, not the DB).
         _all_staged_dicts: list[dict] = []
         _reused_pending_ids: set[int] = set()
+        _in_place_staged_ids: set[int] = set()
         # T04 recovery sweep: retryable fetch/extraction failures from the
         # main batch pass.  The sequential replay lets transient provider
         # contention clear while preserving the primary pass's concurrency and
@@ -8310,6 +8375,15 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                                 _selected_staging_failures, res, source_url=r.get("url"),
                             )
                         _reused_pending_ids.update(res.extra.get("reused_course_ids", []))
+                        if res.saved and (
+                            res.extra.get("reused_pending")
+                            or res.extra.get("promoted_from_hold")
+                            or res.extra.get("preserved_confirmed_pending")
+                        ):
+                            _ip_ids = res.extra.get("reused_course_ids") or (
+                                [res.scraped_course_id] if res.scraped_course_id else []
+                            )
+                            _in_place_staged_ids.update(int(i) for i in _ip_ids if i)
                         await checkpoint_report_urls(db, job, _verification, [r.get("url")])
                         _record_staged_quality_payload(
                             _all_staged_dicts,
@@ -8669,16 +8743,22 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                                 next_action="operator review",
                             )
                             break
+                        _sw_effective_url = (_sw_r.get("url") or _sweep_url or "").strip() or _sweep_url
+                        _sw_skip_url_block = bool(
+                            _gate_detail_pats
+                            and any(p.search(_sw_effective_url) for p in _gate_detail_pats)
+                        )
                         async with AsyncSessionLocal() as _sw_stage_db:
                             _sw_res = await asyncio.wait_for(
                                 stage_course(
                                     _sw_stage_db,
                                     scrape_job_id=runtime_job_id,
                                     university_id=uni_id,
-                                    course_name=_sw_r["name"],
+                                    course_name=_resolve_stage_course_name(_sw_r, _sw_payload),
                                     payload=_sw_payload,
                                     evidence=_sw_evidence,
-                                    source_url=_sweep_url,
+                                    source_url=_sw_effective_url,
+                                    skip_url_block=_sw_skip_url_block,
                                     targeted_retry=_targeted_retry,
                                     preserve_existing=_preserve_review,
                                     reuse_pending=not bool(_verification) and (_full_review or _targeted_retry),
@@ -8689,9 +8769,18 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                             )
                         if _targeted_retry:
                             _record_selected_staging_outcome(
-                                _selected_staging_failures, _sw_res, source_url=_sweep_url,
+                                _selected_staging_failures, _sw_res, source_url=_sw_effective_url,
                             )
                         _reused_pending_ids.update(_sw_res.extra.get("reused_course_ids", []))
+                        if _sw_res.saved and (
+                            _sw_res.extra.get("reused_pending")
+                            or _sw_res.extra.get("promoted_from_hold")
+                            or _sw_res.extra.get("preserved_confirmed_pending")
+                        ):
+                            _sw_ip_ids = _sw_res.extra.get("reused_course_ids") or (
+                                [_sw_res.scraped_course_id] if _sw_res.scraped_course_id else []
+                            )
+                            _in_place_staged_ids.update(int(i) for i in _sw_ip_ids if i)
                         _record_staged_quality_payload(
                             _all_staged_dicts,
                             _sw_payload,
@@ -9396,6 +9485,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         # surface immediately instead of silently lying. Best-effort: a
         # transient SELECT failure must never block the job from finalizing.
         from sqlalchemy import text as _row_count_text
+        actual_in_place = 0
         try:
             actual_staged = (await db.execute(
                 _row_count_text(
@@ -9404,6 +9494,15 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                 ),
                 {"rid": runtime_job_id},
             )).scalar() or 0
+            if _in_place_staged_ids:
+                actual_in_place = (await db.execute(
+                    _row_count_text(
+                        "SELECT COUNT(*) FROM scraped_courses "
+                        "WHERE id = ANY(:ids) AND scrape_job_id != :rid "
+                        "AND status IN ('pending', 'review', 'review_ready')"
+                    ),
+                    {"ids": sorted(_in_place_staged_ids), "rid": runtime_job_id},
+                )).scalar() or 0
         except Exception as exc:  # noqa: BLE001
             # Rollback is mandatory — see comment in _dq_exc handler above.
             try:
@@ -9425,6 +9524,7 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
             _resume_already_staged,
             actual_same_job_rows=actual_staged,
             same_job_resumed_staged=_same_job_resume_staged,
+            in_place_staged=actual_in_place,
         )
         if (
             actual_staged is not None
@@ -9863,9 +9963,26 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
         )
 
         # Selected recovery owns only its explicit URL set. Never dispatch
-        # catalogue-wide learning/repair/publication hooks after it settles.
+        # catalogue-wide learning/repair/publication hooks after it settles,
+        # but DO reconcile the parent job's remaining error count/status.
         if (job.request_payload or {}).get("selectiveRetry"):
+            try:
+                from app.services.selective_retry import reconcile_parent_after_retry
+                await reconcile_parent_after_retry(db, job)
+            except Exception as _reconcile_exc:  # noqa: BLE001
+                log.warning("[SELECTIVE_RETRY] parent reconcile failed for %s: %s", runtime_job_id, _reconcile_exc)
             return {"ok": job.status == "completed", **summary}
+
+        # When a non-retry run finishes with failed pages, automatically queue
+        # one bounded polite retry so failed pages do not sit unretried.
+        if job.status in {"completed_with_warnings", "completed_with_errors"} and (job.errors or 0) > 0:
+            try:
+                from app.services.selective_retry import queue_auto_retry_if_needed
+                _auto_child = await queue_auto_retry_if_needed(db, job)
+                if _auto_child:
+                    log.info("[AUTO_RETRY] queued %s for parent %s (%d errors)", _auto_child.runtime_job_id, runtime_job_id, job.errors or 0)
+            except Exception as _auto_exc:  # noqa: BLE001
+                log.warning("[AUTO_RETRY] queue failed for %s: %s", runtime_job_id, _auto_exc)
 
         if _full_review:
             persist_review_policy(
