@@ -862,7 +862,8 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
         ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
         originals = {r["id"]: r for r in action["_undo"]}
         if len(records) != len(originals) or any(
-            r.status != "rejected" or service.row_version(r) != originals[r.id]["excludedVersion"]
+            r.status != originals[r.id].get("excludedStatus", "rejected")
+            or service.row_version(r) != originals[r.id]["excludedVersion"]
             or r.rejection_reason != originals[r.id]["excludedReason"]
             or not r.reviewed_at or r.reviewed_at.isoformat() != originals[r.id]["excludedAt"]
             for r in records
@@ -873,11 +874,19 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
             feedback = (await db.execute(select(ScrapeFeedback).where(
                 ScrapeFeedback.scraped_course_id == row.id,
                 ScrapeFeedback.reason == old["excludedReason"],
-                ScrapeFeedback.issue_type == "manual_reject",
+                ScrapeFeedback.issue_type.in_(("manual_reject", "manual_hold")),
             ))).scalars().all()
             for item in feedback:
                 item.status = "resolved"
             row.status, row.rejection_reason = old["status"], old["reason"]
+            if "eligibilityStatus" in old:
+                row.eligibility_status = old["eligibilityStatus"]
+            if "eligibilityReason" in old:
+                row.eligibility_reason = old["eligibilityReason"]
+            if "pubDecision" in old:
+                row.pub_decision = old["pubDecision"]
+            if "pubDecisionReason" in old:
+                row.pub_decision_reason = old["pubDecisionReason"]
             row.reviewed_at = datetime.fromisoformat(old["reviewedAt"]) if old["reviewedAt"] else None
             db.add(ScrapeFeedback(university_id=job.university_id, scraped_course_id=row.id,
                                  course_name=row.course_name, issue_type="assistant_undo",

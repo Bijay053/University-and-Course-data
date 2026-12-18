@@ -585,6 +585,7 @@ _VARIANT_INTL_FEE_KEYS = (
 )
 _VARIANT_STUDY_OPT_KEYS = (
     "field_p_cv_study_options",
+    "field_p_cv_study_option",
     "study_options",
     "studyOptions",
     "study_option",
@@ -765,6 +766,7 @@ def extract_structured_variant_fee(
 
         label_parts = [p for p in (study_opt or "Full-time", start_label) if p]
         snippet = f"Structured course variant ({', '.join(label_parts)}): {currency} {amount:,.0f} ({fee_term})"
+        variant_study_load = "Full Time" if (study_opt and re.search(r"\bfull[- ]?time\b", study_opt, re.I)) else None
         candidates.append((
             fee_year,
             idx,
@@ -773,6 +775,7 @@ def extract_structured_variant_fee(
                 "currency": currency,
                 "fee_term": fee_term,
                 "fee_year": fee_year or None,
+                "study_load": variant_study_load,
                 "source_url": url,
                 "snippet": snippet,
                 "source": "course",

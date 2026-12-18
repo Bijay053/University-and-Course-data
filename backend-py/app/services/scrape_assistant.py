@@ -427,7 +427,9 @@ async def investigate(thread_id: str, turn_id: str):
             # reverify / staff_confirmation_required from either the live slot or
             # Scrape History reaches these actions directly.
             from app.services.assistant_field_edits import is_pending_field_repair_request as _is_pending_field_repair
+            from app.services.assistant_pending_removal import requested as _is_pending_removal_or_hold
             _pending_field_repair = _is_pending_field_repair(requested["content"] or "")
+            _pending_removal_or_hold = _is_pending_removal_or_hold(requested["content"] or "")
             _wants_staff_confirm = bool(re.search(
                 r"\b(?:staff[_ ]confirmation(?:[_ ]required)?|"
                 r"confirm\s+(?:selected|held|ready|courses?|rows?)|"
@@ -444,7 +446,7 @@ async def investigate(thread_id: str, turn_id: str):
                 requested["content"] or "",
                 re.I,
             ))
-            if (_wants_staff_confirm or _wants_held_recheck) and not _pending_field_repair:
+            if (_wants_staff_confirm or _wants_held_recheck) and not _pending_field_repair and not _pending_removal_or_hold:
                 from collections import Counter
                 ctx = await context(claimed_thread.job_id)
                 uni_id = ctx["university_id"]

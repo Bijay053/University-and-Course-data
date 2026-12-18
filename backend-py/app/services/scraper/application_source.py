@@ -1427,6 +1427,17 @@ def _evaluate(
             resolved_updates["fee_term"] = _sv_fee["fee_term"]
             if _sv_fee.get("fee_year"):
                 resolved_updates["fee_year"] = _sv_fee["fee_year"]
+            if _sv_fee.get("study_load") and not values.get("study_load"):
+                resolved_updates["study_load"] = _sv_fee["study_load"]
+                evidence["study_load"] = [{
+                    "value": _sv_fee["study_load"],
+                    "snippet": _sv_fee["snippet"],
+                    "source_url": _sv_fee["source_url"],
+                    "source": _sv_fee["source"],
+                    "method": _sv_fee["method"],
+                    "promoted": True,
+                }]
+                promoted.add("study_load")
             evidence["international_fee"] = [{
                 "value": str(_sv_fee["international_fee"]),
                 "snippet": _sv_fee["snippet"],
@@ -2408,6 +2419,28 @@ async def _verify_current_source(
         _fp_2027 = extract_latest_international_fee(
             _course_txt, url, course_name=_cname, degree_level=_dlevel, raw_html=html or ""
         ) if (_course_txt or html) else None
+        if (
+            _fp_2027 is not None
+            and _fp_2027.get("study_load")
+            and not (resolved_out or {}).get("study_load")
+            and not payload.get("study_load")
+            and not getattr(row, "study_load", None)
+        ):
+            if resolved_out is not None:
+                resolved_out["study_load"] = _fp_2027["study_load"]
+            _pv_sl = dict(proof.get("values") or {})
+            _pv_sl["study_load"] = _fp_2027["study_load"]
+            proof["values"] = _pv_sl
+            _ev_sl = dict(proof.get("evidence") or {})
+            _ev_sl["study_load"] = [{
+                "value": _fp_2027["study_load"],
+                "snippet": _fp_2027["snippet"],
+                "source_url": _fp_2027["source_url"],
+                "source": _fp_2027["source"],
+                "method": _fp_2027["method"],
+                "promoted": True,
+            }]
+            proof["evidence"] = _ev_sl
         if _fp_2027 is not None and int(_fp_2027.get("fee_year") or 0) >= 2027:
             if _eff_fee is None or abs(float(_eff_fee) - float(_fp_2027["international_fee"])) > 1.0 or _eff_yr < 2027:
                 _promoted_fee = _fp_2027
