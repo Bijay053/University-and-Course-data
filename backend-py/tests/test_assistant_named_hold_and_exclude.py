@@ -114,3 +114,22 @@ def test_structured_variant_fee_exposes_full_time_study_load():
     assert res["fee_year"] == 2027
     assert res["currency"] == "GBP"
     assert res["study_load"] == "Full Time"
+
+
+def test_apply_policy_preserves_explicit_staff_hold():
+    from app.services.scraper.application_policy import apply_policy
+    row = SimpleNamespace(
+        status="needs_confirmation",
+        rejection_reason="staff_requested_hold: international eligibility / fee unconfirmed",
+        extraction_method={
+            "staff_hold": {
+                "active": True,
+                "reason": "staff_requested_hold: international eligibility / fee unconfirmed",
+            }
+        },
+    )
+    decision = apply_policy(row)
+    assert decision["bucket"] == "held"
+    assert decision["reason_codes"] == ["staff_requested_hold"]
+    assert row.status == "needs_confirmation"
+

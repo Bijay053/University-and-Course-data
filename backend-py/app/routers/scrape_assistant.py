@@ -887,6 +887,13 @@ async def confirm_action(job_id: str, action_id: str, body: ConfirmBody, db: Dat
                 row.pub_decision = old["pubDecision"]
             if "pubDecisionReason" in old:
                 row.pub_decision_reason = old["pubDecisionReason"]
+            if "previousStaffHold" in old and isinstance(row.extraction_method, dict):
+                _em_restore = dict(row.extraction_method)
+                if old["previousStaffHold"] is None:
+                    _em_restore.pop("staff_hold", None)
+                else:
+                    _em_restore["staff_hold"] = old["previousStaffHold"]
+                row.extraction_method = _em_restore
             row.reviewed_at = datetime.fromisoformat(old["reviewedAt"]) if old["reviewedAt"] else None
             db.add(ScrapeFeedback(university_id=job.university_id, scraped_course_id=row.id,
                                  course_name=row.course_name, issue_type="assistant_undo",

@@ -221,6 +221,15 @@ def apply_policy(row, *, recheck_failed: bool = False):
     """
     if getattr(row, "status", None) in {"approved", "published"}:
         return assess(row)
+    _em_in = getattr(row, "extraction_method", None)
+    if (
+        getattr(row, "status", None) == HOLD
+        and isinstance(_em_in, dict)
+        and isinstance(_em_in.get("staff_hold"), dict)
+        and _em_in["staff_hold"].get("active")
+    ):
+        _sh_reason = str(_em_in["staff_hold"].get("reason") or getattr(row, "rejection_reason", None) or "staff_requested_hold")
+        return {"bucket": "held", "reason_codes": ["staff_requested_hold"], "evidence": {"staff_hold": _sh_reason}}
     if recheck_failed and getattr(row, "status", None) in REVIEW:
         methods = dict(getattr(row, "extraction_method", None) or {})
         methods["recheck_deferred"] = {

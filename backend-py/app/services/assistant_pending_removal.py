@@ -394,6 +394,15 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt):
                     "pubDecisionReason": row.pub_decision_reason,
                 }
                 if is_hold:
+                    _em_next = dict(row.extraction_method or {}) if isinstance(row.extraction_method, dict) else {}
+                    original["previousStaffHold"] = _em_next.get("staff_hold")
+                    _em_next["staff_hold"] = {
+                        "active": True,
+                        "reason": hold_reason,
+                        "actor": str(thread.actor_id),
+                        "at": service.now().isoformat(),
+                    }
+                    row.extraction_method = _em_next
                     row.status = "needs_confirmation"
                     row.rejection_reason = hold_reason
                     row.eligibility_status = "needs_confirmation"
