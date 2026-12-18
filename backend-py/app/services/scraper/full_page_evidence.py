@@ -69,7 +69,8 @@ _IELTS_OVERALL_PATTERNS = (
         r"(?:\s+(?:overall|total))?(?:\s+(?:score|band|level|requirement))?"
         r"(?:\s+for\s+international\s+(?:students?|applicants?))?"
         r"(?:\s+(?:of|is|at\s+least|minimum(?:\s+of)?|required|normally))?\s*[:=\-]?\s*"
-        + _IELTS_SCORE_NUM,
+        + _IELTS_SCORE_NUM
+        + r"(?!\s+(?:or\s+(?:above|higher|more)\s+)?(?:in|for)\s+(?:each|every|all|any)\b)",
         re.I,
     ),
     re.compile(
@@ -96,8 +97,9 @@ _IELTS_ALL_BAND_FLOOR_PATTERNS = (
         re.I,
     ),
     re.compile(
-        r"\b(?:minimum(?:\s+(?:score\s+)?of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s*" + _IELTS_SCORE_NUM
-        + r"\s+in\s+(?:(?:each|every|all(?:\s+four)?|any)\s+)?(?:individual\s+)?"
+        r"\b(?:minimum(?:\s+(?:score\s+)?of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s*"
+        r"(?:IELTS\s+)?" + _IELTS_SCORE_NUM + r"(?:\s+or\s+(?:above|higher|more))?"
+        r"\s+(?:in|for)\s+(?:(?:each|every|all(?:\s+(?:four|4))?|any)\s+(?:of\s+the\s+(?:four|4)\s+)?)?(?:individual\s+)?"
         r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section|area)s?\b",
         re.I,
     ),
@@ -108,7 +110,8 @@ _IELTS_ALL_BAND_FLOOR_PATTERNS = (
         re.I,
     ),
     re.compile(
-        r"\bwith\s+" + _IELTS_SCORE_NUM + r"\s+in\s+(?:each|all(?:\s+four)?|every|any)\s+"
+        r"\bwith\s+(?:IELTS\s+)?" + _IELTS_SCORE_NUM + r"(?:\s+or\s+(?:above|higher|more))?"
+        r"\s+(?:in|for)\s+(?:each|all(?:\s+(?:four|4))?|every|any)\s+(?:of\s+the\s+(?:four|4)\s+)?(?:individual\s+)?"
         r"(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section)s?\b",
         re.I,
     ),

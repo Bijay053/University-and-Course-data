@@ -241,7 +241,7 @@ def _component_evidence_matches(field: str, value: Any, snippet: str) -> bool:
         rf"(?:(?:less|lower)\s+than|below)\s+{score}(?!\.?\d)"
         rf"|\bnothing\s+(?:less|lower)\s+than\s+(?:ielts\s+)?{score}(?!\.?\d)\s+(?:in|for)\s+any\s+of\s+the\s+(?:four|4)\s+"
         rf"(?:individual\s+)?(?:elements|components|skills|bands|sections)\b"
-        rf"|\b(?:at\s+least|minimum(?:\s+of)?)\s+(?:ielts\s+)?{score}(?!\.?\d)\s+(?:in|for)\s+(?:each|all|any)\s+of\s+the\s+(?:four|4)\s+"
+        rf"|\b(?:at\s+least|minimum(?:\s+of)?|with)\s+(?:ielts\s+)?{score}(?!\.?\d)(?:\s+or\s+(?:above|higher|more))?\s+(?:in|for)\s+(?:each|all|any)\s+of\s+the\s+(?:four|4)\s+"
         rf"(?:individual\s+)?(?:elements|components|skills|bands|sections)\b",
         text, re.I,
     )

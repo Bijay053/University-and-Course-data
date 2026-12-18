@@ -114,6 +114,28 @@ def test_ielts_for_each_of_the_four_individual_components_verifies():
     assert status_ug["englishComponents"]["state"] == "verified"
     assert status_ug["englishComponents"]["source"] == "course"
 
+    from app.services.scraper.full_page_evidence import extract_verified_ielts
+    for text in (
+        "6.5 IELTS or above You need to meet our English language requirement - "
+        "a minimum of IELTS 6.5 or above, with 6.0 or above for each of the 4 individual components (Reading, Writing, Speaking and Listening).",
+        "6.5 IELTS or above You need to meet our English language requirement - "
+        "a minimum of IELTS 6.0 for each of the 4 individual components (Reading, Writing, Speaking and Listening).",
+    ):
+        ext = extract_verified_ielts(text, "https://www.uwl.ac.uk/course/undergraduate/english-creative-writing-and-film")
+        assert ext is not None
+        assert ext["ielts_overall"] == 6.5
+        assert ext["ielts_listening"] == 6.0
+        assert ext["ielts_reading"] == 6.0
+        assert ext["ielts_writing"] == 6.0
+        assert ext["ielts_speaking"] == 6.0
+        row_6 = SimpleNamespace(**{**row.__dict__, "ielts_overall": 6.5, "ielts_listening": 6.0, "ielts_reading": 6.0, "ielts_writing": 6.0, "ielts_speaking": 6.0})
+        st_6 = build_requirement_status(
+            row_6,
+            evidence=[{"field_key": "ielts_overall", "source_url": "https://www.uwl.ac.uk/course/undergraduate/english-creative-writing-and-film", "method": "regex", "snippet": text}],
+            source_url="https://www.uwl.ac.uk/course/undergraduate/english-creative-writing-and-film",
+        )
+        assert st_6["englishComponents"]["state"] == "verified"
+
 
 def test_structured_variant_fee_exposes_full_time_study_load():
     html = """
