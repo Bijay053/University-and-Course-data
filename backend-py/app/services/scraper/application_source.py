@@ -1413,57 +1413,83 @@ def _evaluate(
     # and fee_term="TBC by university".
     tbc_fee_confirmed = False
     if amount is None and not staff_fee_confirmed:
-        _tgt_fy = values.get("fee_year")
-        tbc_snippet = fee if (is_tbc_fee_text(fee, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(fee or "")) else ""
-        if not tbc_snippet and intl_ft_row is not None:
-            _r_label, _r_cell, _r_amt, _, _ = intl_ft_row
-            if _r_amt is None and not _NO_INTL_OFFERING_CELL_RE.match(_r_cell) and (
-                is_tbc_fee_text(_r_cell, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(_r_cell)
-            ):
-                tbc_snippet = f"{_r_label} {_r_cell}".strip()
-        if not tbc_snippet:
-            for tr in root.find_all("tr"):
-                cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
-                if len(cells) >= 2 and re.search(r"\b(?:international|overseas)\b", cells[0], re.I):
-                    cell_cand = cells[1]
-                    if is_tbc_fee_text(cell_cand, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(cell_cand):
-                        tbc_snippet = f"{cells[0]} {cell_cand}".strip()
-                        break
-        _fee_term_tbc = str(values.get("fee_term") or "").strip().lower() == "tbc by university"
-        _eligible_intl_ft_campus = (
-            not excluded
-            and "eligibility_unconfirmed" not in reasons
-            and _key(values.get("study_mode")) not in ("online", "distance", "online only")
-            and _key(values.get("study_load")) not in ("part time", "part-time", "part time only")
-        )
-        _intl_cell_not_closed = not (
-            intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1])
-        )
-        _has_published_intl_fee_on_page = bool(
-            (intl_ft_row is not None and intl_ft_row[2] is not None)
-            or has_international_fee_table(root)
-            or re.search(
-                r"\b(?:international|overseas)\b[^.\n]{0,80}(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*\d[\d,]{3,6}",
-                page_text, re.I,
-            )
-        )
-        if (tbc_snippet and _fee_term_tbc) or (
-            _eligible_intl_ft_campus
-            and _intl_cell_not_closed
-            and (bool(tbc_snippet) or not _has_published_intl_fee_on_page)
-        ):
-            tbc_fee_confirmed = True
-            tbc_fields.append("fee")
-            if str(values.get("fee_term") or "").strip().lower() != "tbc by university":
-                resolved_updates["fee_term"] = "TBC by university"
-            if not evidence.get("international_fee"):
-                evidence["international_fee"] = [{
-                    "value": "TBC by university",
-                    "snippet": tbc_snippet or "International tuition fee TBC / not yet published by university",
-                    "source_url": url,
-                    "promoted": True,
-                }]
+        # First check structured course-options / variants_data JSON embedded in raw_html
+        # (e.g. Drupal drupalSettings variants_data) before declaring the fee TBC.
+        from .full_page_evidence import extract_structured_variant_fee
+        _sv_fee = extract_structured_variant_fee(
+            raw_html, url,
+            course_name=str(values.get("course_name") or name or title_name or ""),
+            degree_level=str(values.get("degree_level") or ""),
+        ) if raw_html else None
+        if _sv_fee is not None:
+            resolved_updates["international_fee"] = _sv_fee["international_fee"]
+            resolved_updates["currency"] = _sv_fee["currency"]
+            resolved_updates["fee_term"] = _sv_fee["fee_term"]
+            if _sv_fee.get("fee_year"):
+                resolved_updates["fee_year"] = _sv_fee["fee_year"]
+            evidence["international_fee"] = [{
+                "value": str(_sv_fee["international_fee"]),
+                "snippet": _sv_fee["snippet"],
+                "source_url": _sv_fee["source_url"],
+                "source": _sv_fee["source"],
+                "method": _sv_fee["method"],
+                "promoted": True,
+            }]
             promoted.add("international_fee")
+            amount = _sv_fee["international_fee"]
+            fee = _sv_fee["snippet"]
+        else:
+            _tgt_fy = values.get("fee_year")
+            tbc_snippet = fee if (is_tbc_fee_text(fee, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(fee or "")) else ""
+            if not tbc_snippet and intl_ft_row is not None:
+                _r_label, _r_cell, _r_amt, _, _ = intl_ft_row
+                if _r_amt is None and not _NO_INTL_OFFERING_CELL_RE.match(_r_cell) and (
+                    is_tbc_fee_text(_r_cell, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(_r_cell)
+                ):
+                    tbc_snippet = f"{_r_label} {_r_cell}".strip()
+            if not tbc_snippet:
+                for tr in root.find_all("tr"):
+                    cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+                    if len(cells) >= 2 and re.search(r"\b(?:international|overseas)\b", cells[0], re.I):
+                        cell_cand = cells[1]
+                        if is_tbc_fee_text(cell_cand, target_year=_tgt_fy) or _UNPUBLISHED_FEE_RE.search(cell_cand):
+                            tbc_snippet = f"{cells[0]} {cell_cand}".strip()
+                            break
+            _fee_term_tbc = str(values.get("fee_term") or "").strip().lower() == "tbc by university"
+            _eligible_intl_ft_campus = (
+                not excluded
+                and "eligibility_unconfirmed" not in reasons
+                and _key(values.get("study_mode")) not in ("online", "distance", "online only")
+                and _key(values.get("study_load")) not in ("part time", "part-time", "part time only")
+            )
+            _intl_cell_not_closed = not (
+                intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1])
+            )
+            _has_published_intl_fee_on_page = bool(
+                (intl_ft_row is not None and intl_ft_row[2] is not None)
+                or has_international_fee_table(root)
+                or re.search(
+                    r"\b(?:international|overseas)\b[^.\n]{0,80}(?:GBP|AUD|USD|CAD|NZD|EUR|MYR|£|€|\$)\s*\d[\d,]{3,6}",
+                    page_text, re.I,
+                )
+            )
+            if (tbc_snippet and _fee_term_tbc) or (
+                _eligible_intl_ft_campus
+                and _intl_cell_not_closed
+                and (bool(tbc_snippet) or not _has_published_intl_fee_on_page)
+            ):
+                tbc_fee_confirmed = True
+                tbc_fields.append("fee")
+                if str(values.get("fee_term") or "").strip().lower() != "tbc by university":
+                    resolved_updates["fee_term"] = "TBC by university"
+                if not evidence.get("international_fee"):
+                    evidence["international_fee"] = [{
+                        "value": "TBC by university",
+                        "snippet": tbc_snippet or "International tuition fee TBC / not yet published by university",
+                        "source_url": url,
+                        "promoted": True,
+                    }]
+                promoted.add("international_fee")
 
     if not tbc_fee_confirmed and not staff_fee_confirmed:
         numbers = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", fee)]
@@ -1775,6 +1801,7 @@ def _evaluate(
                     page_text, url,
                     course_name=str(values.get("course_name") or name or ""),
                     degree_level=str(values.get("degree_level") or ""),
+                    raw_html=raw_html,
                 )
                 if _fp_fee is not None:
                     reasons = [r for r in reasons if r != "fee_unconfirmed"]
@@ -1788,9 +1815,12 @@ def _evaluate(
                         "snippet": _fp_fee["snippet"],
                         "source_url": _fp_fee["source_url"],
                         "source": _fp_fee["source"],
+                        "method": _fp_fee.get("method"),
                         "promoted": True,
                     }]
-                else:
+                elif values.get("international_fee") is None:
+                    # Only mark TBC / leave fee NULL when no existing verified fee is present.
+                    # Never wipe an existing non-null international_fee to NULL during repair.
                     reasons = [r for r in reasons if r != "fee_unconfirmed"]
                     tbc_fields.append("fee")
                     resolved_updates["international_fee"] = None
@@ -1801,15 +1831,18 @@ def _evaluate(
                         "source_url": url,
                         "promoted": True,
                     }]
+                else:
+                    reasons = [r for r in reasons if r != "fee_unconfirmed"]
         else:
             # Even when an initial fee was extracted, upgrade it if the decoded full page
-            # publishes a newer/disagreeing academic-year full-time international fee, or if
-            # the initial value is suspiciously low (<3000 per-module/part-time) or <= UK/home fee.
+            # or structured variant JSON publishes a newer/disagreeing academic-year full-time
+            # international fee, or if the initial value is suspiciously low or <= UK/home fee.
             from .full_page_evidence import extract_latest_international_fee, _HOME_AMOUNT_RE
             _fp_fee = extract_latest_international_fee(
                 page_text, url,
                 course_name=str(values.get("course_name") or name or ""),
                 degree_level=str(values.get("degree_level") or ""),
+                raw_html=raw_html,
             )
             if _fp_fee is not None:
                 _cur_amt = values.get("international_fee")
@@ -2372,7 +2405,9 @@ async def _verify_current_source(
         _dlevel = str(payload.get("degree_level") or row.degree_level or "")
         _promoted_fee = None
         _course_txt = extract_full_page_text(html) if html else ""
-        _fp_2027 = extract_latest_international_fee(_course_txt, url, course_name=_cname, degree_level=_dlevel) if _course_txt else None
+        _fp_2027 = extract_latest_international_fee(
+            _course_txt, url, course_name=_cname, degree_level=_dlevel, raw_html=html or ""
+        ) if (_course_txt or html) else None
         if _fp_2027 is not None and int(_fp_2027.get("fee_year") or 0) >= 2027:
             if _eff_fee is None or abs(float(_eff_fee) - float(_fp_2027["international_fee"])) > 1.0 or _eff_yr < 2027:
                 _promoted_fee = _fp_2027

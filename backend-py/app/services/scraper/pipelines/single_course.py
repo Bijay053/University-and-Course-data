@@ -8637,27 +8637,33 @@ async def extract_course(
         # (staged to DB and read by the review UI) are corrected so neither
         # the data-quality check nor the review table shows the wrong symbol.
         try:
+            from app.services.scraper.extractors.ai_fallback import _provider_currency
             _af_fees_cfg = getattr(
                 getattr(get_uni_config(), "extraction", None), "fees", None
             )
             _af_yaml_cur: str = (
                 getattr(_af_fees_cfg, "default_currency", "AUD") or "AUD"
             )
-            if _af_yaml_cur != "AUD":
-                _ai_set_cur = payload.get("fee_currency") or "AUD"
-                if _ai_set_cur == "AUD":
+            _site_cur = (
+                _af_yaml_cur if _af_yaml_cur != "AUD"
+                else _provider_currency(country, url)
+            )
+            if _site_cur:
+                _ai_set_cur = (payload.get("fee_currency") or "").strip().upper()
+                if _ai_set_cur and _ai_set_cur != _site_cur and ai_filled.get("fee_currency"):
+                    payload["fee_currency"] = _site_cur
+                    ai_filled["fee_currency"] = _site_cur
+                    if (payload.get("currency") or _ai_set_cur).upper() == _ai_set_cur:
+                        payload["currency"] = _site_cur
+                    log.debug(
+                        "[CURRENCY-FIX] %s: fee_currency/currency %s → %s "
+                        "(site country/TLD/YAML override after AI fallback)",
+                        url, _ai_set_cur, _site_cur,
+                    )
+                elif _af_yaml_cur != "AUD" and (payload.get("fee_currency") or "AUD") == "AUD":
                     payload["fee_currency"] = _af_yaml_cur
-                    # Also sync the "currency" key — this is what the review
-                    # table reads (c.currency) and what the degree_level_defaults
-                    # block later uses via setdefault().  Without this sync the
-                    # review table still shows "A$" even when fee_currency=MYR.
                     if (payload.get("currency") or "AUD") == "AUD":
                         payload["currency"] = _af_yaml_cur
-                    log.debug(
-                        "[CURRENCY-FIX] %s: fee_currency/currency AUD → %s "
-                        "(YAML default_currency override after AI fallback)",
-                        url, _af_yaml_cur,
-                    )
         except Exception:  # noqa: BLE001
             pass  # never break extraction on config-access error
 

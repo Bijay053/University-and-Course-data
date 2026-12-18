@@ -3740,7 +3740,13 @@ async def re_extract_staged(
             if not hasattr(ScrapedCourse, field_key):
                 continue
             cleaned = _clean(val)
-            if getattr(row, field_key) != cleaned:
+            existing_val = getattr(row, field_key)
+            # Never replace an existing non-null value with NULL during repair
+            # (except explicit intake_clear_requested for invalid period labels).
+            if cleaned is None and existing_val is not None:
+                if not (field_key == "intake_months" and intake_clear_requested):
+                    continue
+            if existing_val != cleaned:
                 setattr(row, field_key, cleaned)
                 changed_fields.append(field_key)
         # Always ensure fee_year is populated whenever international_fee is set

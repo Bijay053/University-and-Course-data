@@ -3531,17 +3531,22 @@ async def extract(
         return []
     if _uwl_result is not None:
         _uwl_amount, _uwl_ctx = _uwl_result  # type: ignore[misc]
+        from app.services.scraper.full_page_evidence import extract_structured_variant_fee
+        _sv = extract_structured_variant_fee(html, url)
+        _uwl_norm: dict[str, Any] = {
+            "international_fee": _sv["international_fee"] if _sv else _uwl_amount,
+            "currency": _sv["currency"] if _sv else "GBP",
+            "fee_term": _sv["fee_term"] if _sv else "Annual",
+        }
+        if _sv and _sv.get("fee_year"):
+            _uwl_norm["fee_year"] = _sv["fee_year"]
         return [
             ExtractionResult(
                 field_key="international_fee",
-                value=_uwl_amount,
-                normalized={
-                    "international_fee": _uwl_amount,
-                    "currency": "GBP",
-                    "fee_term": "Annual",
-                },
+                value=_uwl_norm["international_fee"],
+                normalized=_uwl_norm,
                 confidence=0.97,
-                snippet=_uwl_ctx[:120],
+                snippet=(_sv["snippet"] if _sv else _uwl_ctx)[:160],
                 method="fee.uwl_nationality_select",
             )
         ]

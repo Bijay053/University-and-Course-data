@@ -384,15 +384,11 @@ async def fill_missing(
     for f in missing:
         coerced = _coerce(f, data.get(f))
         if f == "fee_currency":
-            # Prefer an already-resolved currency on the payload, or the
-            # provider's country/TLD currency when the AI hallucinated a
-            # conflicting code (e.g. AUD for a UK .ac.uk university).
+            # Never set currency from AI fallback against the site's country/TLD
+            # (e.g. AI returning "AUD" for a UK .ac.uk university).
             if payload.get("currency"):
                 coerced = str(payload["currency"]).strip().upper()
-            elif provider_ccy and coerced and coerced.upper() != provider_ccy:
-                if not re.search(rf"\b{re.escape(coerced.upper())}\b", text):
-                    coerced = provider_ccy
-            elif provider_ccy and not coerced:
+            elif provider_ccy:
                 coerced = provider_ccy
         if coerced is not None:
             out[f] = coerced

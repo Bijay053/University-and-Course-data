@@ -589,6 +589,9 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
             for k, v in decl_payload.items():
                 if k == "course_name" and not v:
                     continue
+                if v is None and getattr(row, k, None) is not None:
+                    # Never replace an existing non-null value with NULL during repair.
+                    continue
                 if hasattr(row, k):
                     setattr(row, k, v)
             if "ielts_overall" in decl_payload and decl_payload.get("ielts_overall") is not None:

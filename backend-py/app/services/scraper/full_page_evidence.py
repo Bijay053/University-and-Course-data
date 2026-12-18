@@ -566,6 +566,232 @@ def _award_compatible(sentence: str, course_name: str, degree_level: str) -> boo
     return True
 
 
+_VARIANT_CONTAINER_KEYS = (
+    "variants_data",
+    "course_variants",
+    "courseVariants",
+    "course_options",
+    "courseOptions",
+    "variants",
+)
+_VARIANT_INTL_FEE_KEYS = (
+    "field_p_cv_int_main_fee",
+    "international_fee",
+    "internationalFee",
+    "int_main_fee",
+    "int_fee",
+    "overseas_fee",
+    "overseasFee",
+)
+_VARIANT_STUDY_OPT_KEYS = (
+    "field_p_cv_study_options",
+    "study_options",
+    "studyOptions",
+    "study_option",
+    "studyOption",
+    "study_load",
+    "studyLoad",
+    "attendance",
+    "mode",
+)
+_VARIANT_YEAR_KEYS = (
+    "field_p_cv_start_year_month",
+    "start_year_month",
+    "startYearMonth",
+    "academic_year",
+    "academicYear",
+    "fee_year",
+    "feeYear",
+    "start_date",
+    "startDate",
+    "intake",
+)
+
+
+def _unwrap_variant_scalar(val: Any) -> str:
+    """Extract a human-readable string from a scalar, {name/value/amount} dict, or list of them."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        for k in ("name", "value", "amount", "label", "title"):
+            sub = val.get(k)
+            if sub not in (None, False, ""):
+                return str(sub).strip()
+        return ""
+    if isinstance(val, list):
+        parts = [_unwrap_variant_scalar(item) for item in val]
+        return ", ".join(p for p in parts if p)
+    return ""
+
+
+def _walk_variant_dicts(obj: Any, out: list[dict[str, Any]], depth: int = 0) -> None:
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        for k in _VARIANT_CONTAINER_KEYS:
+            container = obj.get(k)
+            if isinstance(container, dict):
+                for v in container.values():
+                    if isinstance(v, dict):
+                        out.append(v)
+            elif isinstance(container, list):
+                for v in container:
+                    if isinstance(v, dict):
+                        out.append(v)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _walk_variant_dicts(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _walk_variant_dicts(item, out, depth + 1)
+
+
+def extract_structured_variant_fee(
+    raw_html: str,
+    url: str,
+    *,
+    course_name: str = "",
+    degree_level: str = "",
+) -> dict[str, Any] | None:
+    """Extract full-time international tuition fee, year, term, and currency from
+    structured course-options / ``variants_data`` JSON embedded in ``<script>`` tags
+    (e.g. Drupal ``drupalSettings``, Next.js ``__NEXT_DATA__``, or inline JSON)."""
+    if not raw_html or not url:
+        return None
+    if not any(k in raw_html for k in _VARIANT_CONTAINER_KEYS):
+        return None
+
+    import json as _json
+    from .currency_utils import infer_currency_from_url
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    variant_records: list[dict[str, Any]] = []
+    for sc in soup.find_all("script"):
+        raw = (sc.string or sc.get_text() or "").strip()
+        if not raw or not any(k in raw for k in _VARIANT_CONTAINER_KEYS):
+            continue
+        parsed: Any = None
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                parsed = _json.loads(raw)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            # Handle inline assignments like `window.__DATA__ = {...};` or `"variants_data":{...}`
+            for key in _VARIANT_CONTAINER_KEYS:
+                m = re.search(rf'"{re.escape(key)}"\s*:\s*(\{{|\[)', raw)
+                if not m:
+                    continue
+                try:
+                    val, _ = _json.JSONDecoder().raw_decode(raw, m.start(1))
+                    parsed = {key: val}
+                    break
+                except Exception:
+                    continue
+        if parsed is not None:
+            _walk_variant_dicts(parsed, variant_records)
+
+    if not variant_records:
+        return None
+
+    url_currency = infer_currency_from_url(url) or "GBP"
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, rec in enumerate(variant_records):
+        # Study load / attendance check: skip explicitly part-time-only variants
+        study_opt = ""
+        for sk in _VARIANT_STUDY_OPT_KEYS:
+            if sk in rec:
+                study_opt = _unwrap_variant_scalar(rec.get(sk))
+                if study_opt:
+                    break
+        if study_opt and re.search(r"\bpart[- ]?time\b", study_opt, re.I) and not re.search(r"\bfull[- ]?time\b", study_opt, re.I):
+            continue
+
+        # International fee amount
+        fee_raw = ""
+        for fk in _VARIANT_INTL_FEE_KEYS:
+            if fk in rec:
+                fee_raw = _unwrap_variant_scalar(rec.get(fk))
+                if fee_raw:
+                    break
+        if not fee_raw:
+            continue
+        num_m = re.search(r"(\d[\d,]*(?:\.\d{1,2})?)", fee_raw)
+        if not num_m:
+            continue
+        try:
+            amount = float(num_m.group(1).replace(",", ""))
+        except ValueError:
+            continue
+
+        # Currency: explicit field/symbol in variant, else URL TLD currency
+        currency = url_currency
+        cur_raw = _unwrap_variant_scalar(rec.get("currency") or rec.get("fee_currency") or "")
+        if cur_raw and re.fullmatch(r"[A-Za-z]{3}", cur_raw):
+            currency = cur_raw.upper()
+        else:
+            sym_m = _AMOUNT_RE.search(fee_raw)
+            if sym_m:
+                mapped = _CURRENCY_MAP.get(sym_m.group(1).lower())
+                if mapped:
+                    currency = mapped
+
+        min_annual = 3000.0 if currency in {"GBP", "AUD", "USD", "EUR", "NZD", "CAD"} else 500.0
+        if not (min_annual <= amount <= 300000.0):
+            continue
+
+        # Fee year from start_year_month / academic_year / fee_year
+        start_label = ""
+        for yk in _VARIANT_YEAR_KEYS:
+            if yk in rec:
+                start_label = _unwrap_variant_scalar(rec.get(yk))
+                if start_label:
+                    break
+        yr_hits = re.findall(r"\b(202[4-9]|203[0-5])\b", start_label)
+        fee_year = max((int(y) for y in yr_hits), default=0)
+
+        # Fee term
+        fee_term = "Annual"
+        per_yr = rec.get("field_p_cv_fee_per_year")
+        if per_yr is True:
+            fee_term = "Annual"
+        elif isinstance(rec.get("fee_term"), str) and "full" in rec["fee_term"].lower():
+            fee_term = "Full Course"
+
+        label_parts = [p for p in (study_opt or "Full-time", start_label) if p]
+        snippet = f"Structured course variant ({', '.join(label_parts)}): {currency} {amount:,.0f} ({fee_term})"
+        candidates.append((
+            fee_year,
+            idx,
+            {
+                "international_fee": amount,
+                "currency": currency,
+                "fee_term": fee_term,
+                "fee_year": fee_year or None,
+                "source_url": url,
+                "snippet": snippet,
+                "source": "course",
+                "method": "full_page_evidence:structured_variants_json",
+            },
+        ))
+
+    if not candidates:
+        return None
+    max_year = max(c[0] for c in candidates)
+    best = [c for c in candidates if c[0] == max_year]
+    # Research pages sometimes include a generic lower placeholder before the full-time rate
+    if "/course/research/" in (url or "").lower():
+        best.sort(key=lambda c: (-c[2]["international_fee"], c[1]))
+    else:
+        best.sort(key=lambda c: c[1])
+    return best[0][2]
+
+
 def extract_latest_international_fee(
     page_text: str,
     url: str,
@@ -573,11 +799,21 @@ def extract_latest_international_fee(
     course_name: str = "",
     degree_level: str = "",
     is_central: bool = False,
+    raw_html: str = "",
 ) -> dict[str, Any] | None:
-    """Find all explicit full-time international tuition fees in decoded page text
-    and return the latest academic-year figure with exact source URL + snippet."""
-    if not page_text or not url:
+    """Find all explicit full-time international tuition fees in structured variant JSON
+    and decoded page text, returning the latest academic-year figure with exact source URL + snippet."""
+    if not url:
         return None
+    structured_cand = (
+        extract_structured_variant_fee(
+            raw_html, url, course_name=course_name, degree_level=degree_level
+        )
+        if raw_html and not is_central
+        else None
+    )
+    if not page_text:
+        return structured_cand
     home_fee: float | None = None
     for hm in _HOME_AMOUNT_RE.finditer(page_text):
         try:
@@ -654,7 +890,7 @@ def extract_latest_international_fee(
             ))
 
     if not candidates:
-        return None
+        return structured_cand
     # Pick the latest academic year (tie-break: earliest matching sentence in that year)
     max_year = max(c[0] for c in candidates)
     best_year_cands = [c for c in candidates if c[0] == max_year]
@@ -663,7 +899,13 @@ def extract_latest_international_fee(
     if is_central and len(distinct_amounts) > 1:
         return None
     best_year_cands.sort(key=lambda c: c[1])
-    return best_year_cands[0][2]
+    text_best = best_year_cands[0][2]
+    if structured_cand is not None:
+        s_yr = int(structured_cand.get("fee_year") or 0)
+        t_yr = int(text_best.get("fee_year") or 0)
+        if s_yr >= t_yr:
+            return structured_cand
+    return text_best
 
 
 def extract_verified_ielts(
