@@ -239,9 +239,9 @@ def _component_evidence_matches(field: str, value: Any, snippet: str) -> bool:
     four_floor = re.search(
         rf"\bno\s+individual\s+(?:score|band|component|skill|element)s?\s+(?:being\s+)?"
         rf"(?:(?:less|lower)\s+than|below)\s+{score}(?!\.?\d)"
-        rf"|\bnothing\s+(?:less|lower)\s+than\s+{score}(?!\.?\d)\s+(?:in|for)\s+any\s+of\s+the\s+(?:four|4)\s+"
+        rf"|\bnothing\s+(?:less|lower)\s+than\s+(?:ielts\s+)?{score}(?!\.?\d)\s+(?:in|for)\s+any\s+of\s+the\s+(?:four|4)\s+"
         rf"(?:individual\s+)?(?:elements|components|skills|bands|sections)\b"
-        rf"|\b(?:at\s+least|minimum(?:\s+of)?)\s+{score}(?!\.?\d)\s+(?:in|for)\s+(?:each|all|any)\s+of\s+the\s+(?:four|4)\s+"
+        rf"|\b(?:at\s+least|minimum(?:\s+of)?)\s+(?:ielts\s+)?{score}(?!\.?\d)\s+(?:in|for)\s+(?:each|all|any)\s+of\s+the\s+(?:four|4)\s+"
         rf"(?:individual\s+)?(?:elements|components|skills|bands|sections)\b",
         text, re.I,
     )

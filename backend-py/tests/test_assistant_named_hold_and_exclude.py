@@ -96,6 +96,24 @@ def test_ielts_for_each_of_the_four_individual_components_verifies():
     assert status["englishComponents"]["state"] == "verified"
     assert status["englishComponents"]["source"] == "course"
 
+    ev_ug = [{
+        "field_key": "ielts_overall",
+        "source_url": "https://www.uwl.ac.uk/course/undergraduate/composition",
+        "method": "regex",
+        "snippet": (
+            "6.0 IELTS or above You need to meet our English language requirement – "
+            "a minimum of IELTS 5.5 for each of the four individual components (Reading, Writing, Speaking and Listening)."
+        ),
+    }]
+    row_ug = SimpleNamespace(**{**row.__dict__, "ielts_overall": 6.0})
+    status_ug = build_requirement_status(
+        row_ug,
+        evidence=ev_ug,
+        source_url="https://www.uwl.ac.uk/course/undergraduate/composition",
+    )
+    assert status_ug["englishComponents"]["state"] == "verified"
+    assert status_ug["englishComponents"]["source"] == "course"
+
 
 def test_structured_variant_fee_exposes_full_time_study_load():
     html = """
