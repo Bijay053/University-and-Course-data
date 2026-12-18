@@ -1274,6 +1274,25 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             )
         ]
 
+      # Embedded structured course-variant JSON (e.g. Drupal variants_data,
+      # Next.js __NEXT_DATA__) owns the current course's full-time duration even
+      # when the static HTML only renders sibling-option links like
+      # "With Foundation Year Duration: 4 years".
+      from app.services.scraper.full_page_evidence import extract_structured_variant_facts
+      _sv_facts = extract_structured_variant_facts(html, url)
+      if _sv_facts and _sv_facts.get("duration") and _sv_facts.get("duration_term"):
+          amount, unit = _convert_weeks(float(_sv_facts["duration"]), str(_sv_facts["duration_term"]))
+          return [
+              ExtractionResult(
+                  field_key="duration",
+                  value=amount,
+                  normalized={"duration": amount, "duration_term": unit},
+                  confidence=0.97,
+                  snippet=str(_sv_facts.get("duration_snippet") or ""),
+                  method="duration.structured_variants_json",
+              )
+          ]
+
     # INTI's top facts bar is authoritative for the current programme. Read it
     # before generic text processing so sibling recommendation cards and body
     # copy cannot win the duration tournament.
@@ -1296,6 +1315,34 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
     # study-mode extraction already exclude sibling-course widgets for the same
     # reason; duration must not let those cards participate either.
     html = _strip_related_course_sections(html)
+      # Strip sibling Foundation Year / non-Foundation Year option durations
+      # ("With Foundation Year Duration: 4 years" on standard pages; "Without
+      # Foundation Year Duration: 3 years" on Foundation Year pages).
+      _title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+      _h1_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.I | re.S)
+      _course_ident = " ".join(
+          re.sub(r"<[^>]+>", " ", s or "")
+          for s in (
+              _title_m.group(1) if _title_m else "",
+              _h1_m.group(1) if _h1_m else "",
+              url or "",
+          )
+      )
+      _is_foundation_course = bool(re.search(r"\bfoundation(?:\s+year)?\b", _course_ident, re.I))
+      if _is_foundation_course:
+          html = re.sub(
+              r"\bwithout\s+foundation(?:\s+year)?\b[^<\n.;]{0,60}?\b\d+(?:\.\d+)?\s*(?:years?|yrs?|months?|mos?|semesters?|weeks?)\b",
+              " ",
+              html,
+              flags=re.I,
+          )
+      else:
+          html = re.sub(
+              r"\bwith\s+foundation(?:\s+year)?\b[^<\n.;]{0,60}?\b\d+(?:\.\d+)?\s*(?:years?|yrs?|months?|mos?|semesters?|weeks?)\b",
+              " ",
+              html,
+              flags=re.I,
+          )
 
     # QUT structural pre-pass — see _from_qut_quickbox above.  Runs BEFORE
     # the generic structural/regex cascade because QUT pages have no

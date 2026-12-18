@@ -259,8 +259,12 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         prompt or "", re.I,
     ))
     _has_db_service = hasattr(service, "AsyncSessionLocal") and bool(ctx.get("university_id"))
-    if (_has_db_service and requested_fields and requested_fields <= independent.FIELDS
-            and independent_execution(prompt)):
+    _is_bulk_reextract = bool(re.search(r"\bre-?extract\b", prompt or "", re.I)) and not _independent_explicit
+    import importlib.util as _importlib_util
+    _has_independent_repair = _importlib_util.find_spec("app.services.assistant_independent_repair") is not None
+    if (_has_db_service and _has_independent_repair and not _is_bulk_reextract
+            and requested_fields and requested_fields <= independent.FIELDS
+            and independent_execution(prompt) and (len(rows) <= 10 or _independent_explicit)):
         independent_rows = rows if _independent_explicit else [
             r for r in rows if (independent.flagged_fields(r) & requested_fields)
         ]
@@ -418,9 +422,10 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             if placeholder_rows is not None else
             "No existing pending course matched this field edit. Give the current row number or exact course name; no course was fetched or created."
         )
-    elif field not in {"intake", "intakes"}:
+    elif field not in {"intake", "intakes"} or len(requested_fields) > 1 or not intake_months(prompt):
         field_map = {"fee": "international_fee", "fees": "international_fee", "tuition": "international_fee",
-                     "ielts": "ielts_overall", "duration": "duration", "location": "course_location", "campus": "course_location"}
+                     "ielts": "ielts_overall", "duration": "duration", "intake": "intake_months",
+                     "intakes": "intake_months", "location": "course_location", "campus": "course_location"}
         if field in field_map or requested_fields:
             selected_fields = sorted(requested_fields) if requested_fields else [field_map[field]]
             action = service.action_proposal({"kind": "fix_fields", "fields": selected_fields}, [r["id"] for r in rows])

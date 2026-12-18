@@ -1311,6 +1311,25 @@ async def extract(html: str, url: str) -> list[ExtractionResult]:
             )
         ]
 
+      # Embedded structured course-variant JSON (e.g. Drupal variants_data,
+      # Next.js __NEXT_DATA__) publishes authoritative full-time start dates even
+      # when the static HTML template has unrendered placeholders like
+      # "Start date: {{ startYearMonth.name }}".
+      from app.services.scraper.full_page_evidence import extract_structured_variant_facts
+      _sv_facts = extract_structured_variant_facts(html, url)
+      if _sv_facts and _sv_facts.get("intake_months"):
+          _sv_months = list(_sv_facts["intake_months"])
+          return [
+              ExtractionResult(
+                  field_key="intake_months",
+                  value=_sv_months,
+                  normalized={"intake_months": _sv_months, "intake_days": None},
+                  confidence=0.96,
+                  snippet=str(_sv_facts.get("intake_snippet") or ""),
+                  method="intake.structured_variants_json",
+              )
+          ]
+
     # UQ's Drupal settings value backs the visible "Start semester" course
     # fact and is authoritative for the selected year + international audience.
     # Never let generic regex scanning replace it with unrelated page dates.

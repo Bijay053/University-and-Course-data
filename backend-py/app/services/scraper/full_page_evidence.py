@@ -610,6 +610,58 @@ _VARIANT_YEAR_KEYS = (
     "startDate",
     "intake",
 )
+_VARIANT_DURATION_KEYS = (
+    "field_p_cv_duration",
+    "duration_name",
+    "durationName",
+    "course_duration",
+    "courseDuration",
+    "study_duration",
+    "studyDuration",
+    "duration",
+)
+_VARIANT_INTAKE_KEYS = (
+    "field_p_cv_start_year_month",
+    "possible_start_year_months",
+    "start_year_month",
+    "startYearMonth",
+    "start_dates",
+    "startDates",
+    "start_date",
+    "startDate",
+    "intake_months",
+    "intakeMonths",
+    "intakes",
+    "intake",
+)
+_CANONICAL_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_MONTH_LOOKUP = {
+    "jan": "January", "january": "January",
+    "feb": "February", "february": "February",
+    "mar": "March", "march": "March",
+    "apr": "April", "april": "April",
+    "may": "May",
+    "jun": "June", "june": "June",
+    "jul": "July", "july": "July",
+    "aug": "August", "august": "August",
+    "sep": "September", "sept": "September", "september": "September",
+    "oct": "October", "october": "October",
+    "nov": "November", "november": "November",
+    "dec": "December", "december": "December",
+}
+_VARIANT_DUR_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(years?|yrs?|months?|mos?|weeks?|wks?|semesters?|trimesters?)\b",
+    re.I,
+)
+_VARIANT_MONTH_RE = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b",
+    re.I,
+)
+
 
 
 def _unwrap_variant_scalar(val: Any) -> str:
@@ -796,6 +848,153 @@ def extract_structured_variant_fee(
     else:
         best.sort(key=lambda c: c[1])
     return best[0][2]
+
+def _collect_variant_records(raw_html: str) -> list[dict[str, Any]]:
+    if not raw_html or not any(k in raw_html for k in _VARIANT_CONTAINER_KEYS):
+        return []
+    import json as _json
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    variant_records: list[dict[str, Any]] = []
+    for sc in soup.find_all("script"):
+        raw = (sc.string or sc.get_text() or "").strip()
+        if not raw or not any(k in raw for k in _VARIANT_CONTAINER_KEYS):
+            continue
+        parsed: Any = None
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                parsed = _json.loads(raw)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            for key in _VARIANT_CONTAINER_KEYS:
+                m = re.search(rf'"{re.escape(key)}"\s*:\s*(\{{|\[)', raw)
+                if not m:
+                    continue
+                try:
+                    val, _ = _json.JSONDecoder().raw_decode(raw, m.start(1))
+                    parsed = {key: val}
+                    break
+                except Exception:
+                    continue
+        if parsed is not None:
+            _walk_variant_dicts(parsed, variant_records)
+    return variant_records
+
+
+def _parse_variant_duration(raw: str) -> tuple[float, str] | None:
+    m = _VARIANT_DUR_RE.search(raw or "")
+    if not m:
+        return None
+    try:
+        amt = float(m.group(1))
+    except ValueError:
+        return None
+    if amt <= 0 or amt > 60:
+        return None
+    unit_raw = m.group(2).lower()
+    if unit_raw.startswith(("yr", "year")):
+        return amt, "Year"
+    if unit_raw.startswith(("mo", "month")):
+        return amt, "Month"
+    if unit_raw.startswith(("wk", "week")):
+        return amt, "Week"
+    if unit_raw.startswith("sem"):
+        return amt, "Semester"
+    if unit_raw.startswith("tri"):
+        return amt, "Trimester"
+    return None
+
+
+def extract_structured_variant_facts(
+    raw_html: str,
+    url: str,
+) -> dict[str, Any] | None:
+    """Extract authoritative full-time duration and intake months from embedded
+    structured course-variant JSON (e.g. Drupal ``variants_data``, Next.js
+    ``__NEXT_DATA__``, or inline course-options JSON).
+
+    Skipping part-time-only variants and sibling-option links ensures unrendered
+    SPA/Vue templates still yield the current course's own duration and intakes.
+    """
+    if not raw_html or not url:
+        return None
+    records = _collect_variant_records(raw_html)
+    if not records:
+        return None
+
+    dur_candidates: list[tuple[int, int, float, str, str]] = []
+    intake_months_seen: list[str] = []
+    intake_labels: list[str] = []
+
+    for idx, rec in enumerate(records):
+        study_opt = ""
+        for sk in _VARIANT_STUDY_OPT_KEYS:
+            if sk in rec:
+                study_opt = _unwrap_variant_scalar(rec.get(sk))
+                if study_opt:
+                    break
+        if (
+            study_opt
+            and re.search(r"\bpart[- ]?time\b", study_opt, re.I)
+            and not re.search(r"\bfull[- ]?time\b", study_opt, re.I)
+        ):
+            continue
+
+        start_label = ""
+        for yk in _VARIANT_YEAR_KEYS:
+            if yk in rec:
+                start_label = _unwrap_variant_scalar(rec.get(yk))
+                if start_label:
+                    break
+        yr_hits = re.findall(r"\b(202[4-9]|203[0-5])\b", start_label)
+        year_num = max((int(y) for y in yr_hits), default=0)
+
+        for dk in _VARIANT_DURATION_KEYS:
+            if dk in rec:
+                dur_raw = _unwrap_variant_scalar(rec.get(dk))
+                parsed_dur = _parse_variant_duration(dur_raw)
+                if parsed_dur is not None:
+                    amt, unit = parsed_dur
+                    lbl = ", ".join(p for p in (study_opt or "Full-time", start_label) if p)
+                    snip = f"Structured course variant ({lbl}): {dur_raw}"
+                    dur_candidates.append((year_num, idx, amt, unit, snip))
+                    break
+
+        for ik in _VARIANT_INTAKE_KEYS:
+            if ik not in rec:
+                continue
+            raw_iv = _unwrap_variant_scalar(rec.get(ik))
+            if not raw_iv:
+                continue
+            found_any = False
+            for mm in _VARIANT_MONTH_RE.finditer(raw_iv):
+                canon = _MONTH_LOOKUP.get(mm.group(1).lower())
+                if canon:
+                    found_any = True
+                    if canon not in intake_months_seen:
+                        intake_months_seen.append(canon)
+            if found_any and raw_iv not in intake_labels and len(intake_labels) < 6:
+                intake_labels.append(raw_iv)
+
+    if not dur_candidates and not intake_months_seen:
+        return None
+
+    out: dict[str, Any] = {"source_url": url}
+    if dur_candidates:
+        max_yr = max(c[0] for c in dur_candidates)
+        best_d = [c for c in dur_candidates if c[0] == max_yr]
+        best_d.sort(key=lambda c: c[1])
+        _, _, amt, unit, snip = best_d[0]
+        out["duration"] = amt
+        out["duration_term"] = unit
+        out["duration_snippet"] = snip
+    if intake_months_seen:
+        ordered_months = [m for m in _CANONICAL_MONTHS if m in set(intake_months_seen)]
+        out["intake_months"] = ordered_months
+        out["intake_snippet"] = f"Structured course variant start date(s): {', '.join(intake_labels)}"
+    return out
+
 
 
 def extract_latest_international_fee(

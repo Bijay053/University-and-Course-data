@@ -173,3 +173,62 @@ def test_apply_policy_preserves_explicit_staff_hold():
     assert decision["reason_codes"] == ["staff_requested_hold"]
     assert row.status == "needs_confirmation"
 
+
+@pytest.mark.asyncio
+async def test_foundation_pair_structured_variant_duration_and_intake():
+    from app.services.scraper.extractors import duration as dur_ext
+    from app.services.scraper.extractors import intake as intake_ext
+
+    std_html = """
+    <html><head><title>BMus (Hons) Popular Music Performance | UWL</title>
+    <script type="application/json">
+    {"variants_data":{"117610":{"id":117610,"field_p_cv_study_options":[{"name":"Full-time"}],
+      "field_p_cv_start_year_month":{"name":"September 2027"},"field_p_cv_duration":{"name":"3 years"},
+      "field_p_cv_int_main_fee":{"name":"17250"}}}}
+    </script></head><body>
+    <h1>BMus (Hons) Popular Music Performance</h1>
+    <p>Duration: {{ studyOption.duration_name }} With Foundation Year Duration: 4 years Start date: {{ startYearMonth.name }}</p>
+    </body></html>
+    """
+    fy_html = """
+    <html><head><title>BMus (Hons) Popular Music Performance with Foundation Year | UWL</title>
+    <script type="application/json">
+    {"variants_data":{"117607":{"id":117607,"field_p_cv_study_options":[{"name":"Full-time"}],
+      "field_p_cv_start_year_month":{"name":"September 2027"},"field_p_cv_duration":{"name":"4 years"},
+      "field_p_cv_int_main_fee":{"name":"17250"}}}}
+    </script></head><body>
+    <h1>BMus (Hons) Popular Music Performance with Foundation Year</h1>
+    <p>Duration: {{ studyOption.duration_name }} Without Foundation Year Duration: 3 years Start date: {{ startYearMonth.name }}</p>
+    </body></html>
+    """
+    std_dur = await dur_ext.extract(std_html, "https://www.uwl.ac.uk/course/undergraduate/popular-music-performance")
+    fy_dur = await dur_ext.extract(fy_html, "https://www.uwl.ac.uk/course/undergraduate/popular-music-performance-foundation-year")
+    assert std_dur[0].normalized == {"duration": 3.0, "duration_term": "Year"}
+    assert fy_dur[0].normalized == {"duration": 4.0, "duration_term": "Year"}
+
+    std_int = await intake_ext.extract(std_html, "https://www.uwl.ac.uk/course/undergraduate/popular-music-performance")
+    fy_int = await intake_ext.extract(fy_html, "https://www.uwl.ac.uk/course/undergraduate/popular-music-performance-foundation-year")
+    assert std_int[0].normalized["intake_months"] == ["September"]
+    assert fy_int[0].normalized["intake_months"] == ["September"]
+
+    # Plain static HTML without JSON must also ignore the opposite Foundation Year option
+    plain_std = """
+    <html><head><title>BSc (Hons) Example</title></head><body>
+    <h1>BSc (Hons) Example</h1>
+    <p>With Foundation Year Duration: 4 years</p>
+    <p>Duration: 3 years full-time</p>
+    </body></html>
+    """
+    plain_fy = """
+    <html><head><title>BSc (Hons) Example with Foundation Year</title></head><body>
+    <h1>BSc (Hons) Example with Foundation Year</h1>
+    <p>Without Foundation Year Duration: 3 years</p>
+    <p>Duration: 4 years full-time</p>
+    </body></html>
+    """
+    p_std = await dur_ext.extract(plain_std, "https://example.ac.uk/courses/example")
+    p_fy = await dur_ext.extract(plain_fy, "https://example.ac.uk/courses/example-foundation-year")
+    assert p_std[0].normalized == {"duration": 3.0, "duration_term": "Year"}
+    assert p_fy[0].normalized == {"duration": 4.0, "duration_term": "Year"}
+
+
