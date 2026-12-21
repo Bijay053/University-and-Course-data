@@ -2725,7 +2725,7 @@ async def _verify_current_source(
                 proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
     except Exception:
         pass
-        return proof
+    return proof
 
 
 _CENTRAL_ENGLISH_CACHE: dict[str, tuple[float, list[tuple[str, str]]]] = {}
