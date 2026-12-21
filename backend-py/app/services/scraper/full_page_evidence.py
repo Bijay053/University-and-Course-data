@@ -734,7 +734,7 @@ def extract_structured_variant_fee(
         parsed: Any = None
         if raw.startswith("{") or raw.startswith("["):
             try:
-                parsed = _json.loads(raw)
+                parsed = _json.loads(raw, strict=False)
             except Exception:
                 parsed = None
         if parsed is None:
@@ -744,7 +744,7 @@ def extract_structured_variant_fee(
                 if not m:
                     continue
                 try:
-                    val, _ = _json.JSONDecoder().raw_decode(raw, m.start(1))
+                    val, _ = _json.JSONDecoder(strict=False).raw_decode(raw, m.start(1))
                     parsed = {key: val}
                     break
                 except Exception:
@@ -863,7 +863,7 @@ def _collect_variant_records(raw_html: str) -> list[dict[str, Any]]:
         parsed: Any = None
         if raw.startswith("{") or raw.startswith("["):
             try:
-                parsed = _json.loads(raw)
+                parsed = _json.loads(raw, strict=False)
             except Exception:
                 parsed = None
         if parsed is None:
@@ -872,7 +872,7 @@ def _collect_variant_records(raw_html: str) -> list[dict[str, Any]]:
                 if not m:
                     continue
                 try:
-                    val, _ = _json.JSONDecoder().raw_decode(raw, m.start(1))
+                    val, _ = _json.JSONDecoder(strict=False).raw_decode(raw, m.start(1))
                     parsed = {key: val}
                     break
                 except Exception:
@@ -926,6 +926,10 @@ def extract_structured_variant_facts(
     dur_candidates: list[tuple[int, int, float, str, str]] = []
     intake_months_seen: list[str] = []
     intake_labels: list[str] = []
+    has_full_time = False
+    has_non_pt_option = False
+    saw_part_time = False
+    ft_labels: list[str] = []
 
     for idx, rec in enumerate(records):
         study_opt = ""
@@ -939,7 +943,14 @@ def extract_structured_variant_facts(
             and re.search(r"\bpart[- ]?time\b", study_opt, re.I)
             and not re.search(r"\bfull[- ]?time\b", study_opt, re.I)
         ):
+            saw_part_time = True
             continue
+        if study_opt:
+            has_non_pt_option = True
+            if re.search(r"\bfull[- ]?time\b", study_opt, re.I):
+                has_full_time = True
+                if study_opt not in ft_labels and len(ft_labels) < 4:
+                    ft_labels.append(study_opt)
 
         start_label = ""
         for yk in _VARIANT_YEAR_KEYS:
@@ -977,10 +988,17 @@ def extract_structured_variant_facts(
             if found_any and raw_iv not in intake_labels and len(intake_labels) < 6:
                 intake_labels.append(raw_iv)
 
-    if not dur_candidates and not intake_months_seen:
+    if not dur_candidates and not intake_months_seen and not has_full_time and not (saw_part_time and not has_non_pt_option):
         return None
 
     out: dict[str, Any] = {"source_url": url}
+    if saw_part_time and not has_non_pt_option:
+        out["part_time_only"] = True
+        out["study_load"] = "Part Time"
+        out["study_load_snippet"] = "Structured course variants offer Part-time only (no Full-time option)"
+    elif has_full_time:
+        out["study_load"] = "Full Time"
+        out["study_load_snippet"] = f"Structured course variant study option(s): {', '.join(ft_labels)}"
     if dur_candidates:
         max_yr = max(c[0] for c in dur_candidates)
         best_d = [c for c in dur_candidates if c[0] == max_yr]

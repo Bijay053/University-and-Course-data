@@ -57,6 +57,9 @@ _MONTH_ABBR = {
 
 _DOMESTIC_ONLY_RE = re.compile(
     r"\b(?:home|domestic|uk(?:\s*/\s*eu)?)\s+(?:students?|applicants?)?\s*only\b"
+    r"|\b(?:home|uk)\s*\(\s*(?:uk|home)\s*\)\s+students?\s+only\b"
+    r"|\b(?:to\s+be\s+)?classified\s+as\s+(?:a\s+)?(?:home|uk|domestic)(?:\s*[/(\s]\s*(?:uk|home)\s*\)?)?\s*(?:fee\s+|status\s+)?students?\b"
+    r"|\bmust\s+be\s+(?:a\s+)?(?:home|uk|domestic)(?:\s*[/(\s]\s*(?:uk|home)\s*\)?)?\s*(?:fee\s+|status\s+)?students?\b"
     r"|\bonly\s+(?:available|open)\s+(?:to|for)\s+(?:uk\s+)?(?:home|domestic|uk(?:\s*/\s*eu)?)\s+(?:students?|applicants?)\b"
     r"|\bnot\s+(?:available|open|eligible)\s+(?:to|for)\s+international\b"
     r"|\binternational\s+(?:students?|applicants?)?\s*(?:are\s+)?(?:not\s+eligible|not\s+accepted|not\s+available|not\s+open|ineligible|cannot\s+apply)\b"
@@ -947,6 +950,72 @@ def _evaluate(
     has_oc_anywhere = bool(re.search(r"\bon[ -]*campus\b|\bin[ -]*person\b", mode or course_specific_text, re.I))
     _title_and_url = f"{values.get('course_name') or ''} {name or ''} {title_name or ''} {url or ''}"
 
+    if raw_html:
+        from .full_page_evidence import extract_structured_variant_facts
+        _sv_facts = extract_structured_variant_facts(raw_html, url)
+        if _sv_facts:
+            if _sv_facts.get("part_time_only"):
+                if "part_time_only" not in excluded:
+                    excluded.append("part_time_only")
+                evidence["study_load"] = [{
+                    "value": "Part Time",
+                    "snippet": _sv_facts.get("study_load_snippet") or "Structured course variants are Part-time only",
+                    "source_url": url,
+                    "source": "course",
+                    "method": "full_page_evidence:structured_variants_json",
+                    "promoted": True,
+                }]
+            else:
+                if _sv_facts.get("study_load"):
+                    _sv_sl = str(_sv_facts["study_load"])
+                    if _sv_sl == "Full Time":
+                        has_ft_anywhere = True
+                    if not values.get("study_load") or values.get("study_load") != _sv_sl:
+                        values = {**values, "study_load": _sv_sl}
+                        resolved_updates["study_load"] = _sv_sl
+                        evidence["study_load"] = [{
+                            "value": _sv_sl,
+                            "snippet": _sv_facts.get("study_load_snippet") or _sv_sl,
+                            "source_url": url,
+                            "source": "course",
+                            "method": "full_page_evidence:structured_variants_json",
+                            "promoted": True,
+                        }]
+                        promoted.add("study_load")
+                        load = _sv_facts.get("study_load_snippet") or _sv_sl
+                if _sv_facts.get("duration") and _sv_facts.get("duration_term"):
+                    _sv_d = float(_sv_facts["duration"])
+                    _sv_dt = str(_sv_facts["duration_term"])
+                    _cur_d = float(values["duration"]) if values.get("duration") is not None else None
+                    _cur_dt = str(values.get("duration_term") or "")
+                    if _cur_d is None or abs(_cur_d - _sv_d) > 0.01 or _cur_dt.lower() != _sv_dt.lower():
+                        values = {**values, "duration": _sv_d, "duration_term": _sv_dt}
+                        resolved_updates["duration"] = _sv_d
+                        resolved_updates["duration_term"] = _sv_dt
+                    evidence["duration"] = [{
+                        "value": f"{_sv_d:g} {_sv_dt}",
+                        "snippet": _sv_facts.get("duration_snippet") or f"{_sv_d:g} {_sv_dt}",
+                        "source_url": url,
+                        "source": "course",
+                        "method": "full_page_evidence:structured_variants_json",
+                        "promoted": True,
+                    }]
+                    promoted.add("duration")
+                if _sv_facts.get("intake_months"):
+                    _sv_im = list(_sv_facts["intake_months"])
+                    if not values.get("intake_months") or list(values.get("intake_months") or []) != _sv_im:
+                        values = {**values, "intake_months": _sv_im}
+                        resolved_updates["intake_months"] = _sv_im
+                    evidence["intake_months"] = [{
+                        "value": ", ".join(_sv_im),
+                        "snippet": _sv_facts.get("intake_snippet") or ", ".join(_sv_im),
+                        "source_url": url,
+                        "source": "course",
+                        "method": "full_page_evidence:structured_variants_json",
+                        "promoted": True,
+                    }]
+                    promoted.add("intake_months")
+
     if _WORKPLACE_APPRENTICESHIP_TITLE_RE.search(_title_and_url):
         excluded.append("workplace_based")
     elif re.search(
@@ -1660,6 +1729,12 @@ def _evaluate(
         if _course_has_overall
         else {}
     )
+    if _course_subbands:
+        for _part, _bval in _course_subbands.items():
+            _cur_b = values.get(f"ielts_{_part}")
+            if _cur_b is None or abs(float(_cur_b) - float(_bval)) > 0.01:
+                resolved_updates[f"ielts_{_part}"] = _bval
+                values = {**values, f"ielts_{_part}": _bval}
     _central_subbands_verified: dict[str, float] = {}
     if ov_val and central_sources:
         if _course_has_overall and not _course_subbands:
