@@ -7880,14 +7880,42 @@ async def _run_claimed_scrape(db: AsyncSession, job, _verification=None) -> dict
                         and len(set(_slugs)) == len(_slugs)
                     ):
                         # All members have distinct, non-empty-or-distinguishably-
-                        # rooted slugs → distinct courses.  Disambiguate names.
+                        # rooted slugs → distinct courses.  Disambiguate names:
+                        # 1. Prefer cleaned <title> when it already disambiguates.
+                        # 2. Never append a bare numeric URL slug like "(0)".
+                        def _clean_page_title(res_item: dict) -> str:
+                            raw_html = str(res_item.get("_fetched_html") or "")
+                            if not raw_html:
+                                return ""
+                            m_t = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw_html, re.I)
+                            if not m_t:
+                                return ""
+                            import html as _html_unesc
+                            t = _html_unesc.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
+                            t = re.split(r"\s*[|•]\s*", t, maxsplit=1)[0].strip()
+                            return t
+
+                        _titles = [_clean_page_title(_r) for _r in _bucket]
                         _suffixes = _strip_common_prefix_tokens(_slugs)
-                        for _r, _suffix in zip(_bucket, _suffixes):
+                        for _r, _suffix, _pg_title in zip(_bucket, _suffixes, _titles):
                             _pl = _r.get("payload") or {}
                             _orig = (_pl.get("course_name") or "").strip()
+                            if (
+                                _pg_title
+                                and _orig
+                                and _orig.lower() in _pg_title.lower()
+                                and len(_pg_title) > len(_orig)
+                                and len(_pg_title) <= len(_orig) + 60
+                                and _titles.count(_pg_title) == 1
+                            ):
+                                _pl["course_name"] = _pg_title
+                                continue
                             if not _suffix:
-                                # Root URL of the program (e.g. /bits) — keep the
-                                # original course_name unchanged.
+                                continue
+                            if re.fullmatch(r"\d+", _suffix.strip()):
+                                _loc = str(_pl.get("course_location") or "").split(",")[0].strip()
+                                if _loc and _loc.lower() not in _orig.lower():
+                                    _pl["course_name"] = f"{_orig} - {_loc}" if _orig else _loc
                                 continue
                             _hint = _suffix.replace("-", " ").replace("_", " ").strip().title()
                             if _hint and _hint.lower() not in _orig.lower():

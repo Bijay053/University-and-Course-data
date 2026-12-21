@@ -11,11 +11,13 @@ from sqlalchemy import select
 _PENDING_ONLY_STATUSES = {None, "pending", "review", "review_ready"}
 
 _HOLD_CMD_RE = re.compile(
-    r"\b(?:do\s+hold|put\b[^.!?\n]{0,80}\bon\s+hold|move\b[^.!?\n]{0,80}\bto\s+held"
+    r"\b(?:do\s+hold|(?:put|place|set|keep)\b[^.!?\n]{0,120}\bon\s+hold"
+    r"|move\b[^.!?\n]{0,80}\bto\s+held"
     r"|mark\b[^.!?\n]{0,80}\bas\s+held"
     r"|(?:^|[.!?\n,]\s*)(?:please\s+)?hold\s+(?:the\s+|these\s+|those\s+|all\s+)?(?:\d+\s+)?"
     r"(?:(?:pending|named|[a-z]+\s+){0,4})(?:rows?|courses?|entries|records?)\b"
-    r"|(?:^|[.!?\n,]\s*)(?:please\s+)?hold\s+#\d{4,})",
+    r"|(?:^|[.!?\n,]\s*)(?:please\s+)?hold\s+(?:#\d{4,}|it\b|this\b|that\b|them\b|"
+    r"(?:b\.?sc|m\.?sc|b\.?a|m\.?a|b\.?eng|m\.?eng|ll\.?b|ll\.?m|mba|pgdip|pgcert|fdsc|fda|bachelor|master|diploma|certificate|doctor)))",
     re.I,
 )
 
@@ -283,6 +285,18 @@ def plan_actions(prompt, samples, messages):
                 r for r in pending
                 if r.get("fee") is None and r["id"] not in protected_ids
             ]
+        elif messages:
+            prior = next((m for m in reversed(messages[:-1]) if m.get("role") == "assistant"), {})
+            prior_urls = {_url(item["url"]) for item in (prior.get("resolvedCourses") or []) if item.get("url")}
+            if prior_urls:
+                hold_rows = [
+                    r for r in pending
+                    if r.get("url") and _url(r["url"]) in prior_urls and r["id"] not in protected_ids
+                ]
+            if not hold_rows and prior.get("content"):
+                p_rows, p_exp = _references(prior["content"], pending, allow_partial=False)
+                if p_exp and len(p_rows) == 1 and p_rows[0]["id"] not in protected_ids:
+                    hold_rows = p_rows
         return {
             "exclude": [],
             "hold": hold_rows,
