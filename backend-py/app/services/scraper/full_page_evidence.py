@@ -906,16 +906,52 @@ def _parse_variant_duration(raw: str) -> tuple[float, str] | None:
     return None
 
 
+_VARIANT_NON_FT_RE = re.compile(
+    r"\b(?:part[- ]?time|day[- ]?release|block[- ]?release|work[- ]?based|evening\s+only|weekend\s+only)\b",
+    re.I,
+)
+_VARIANT_ONLINE_RE = re.compile(
+    r"\b(?:online(?:\s+delivery|\s+learning|\s+only)?|distance\s+learning|e-?learning)\b",
+    re.I,
+)
+_VARIANT_NON_STANDARD_RE = re.compile(
+    r"\b(?:extended\s+master'?s?|enhanced\s+extended|extended\s+practice|with\s+internship|with\s+placement|online(?:\s+delivery|\s+learning)?|distance\s+learning|e-?learning)\b",
+    re.I,
+)
+_VARIANT_INTL_FEE_KEYS = (
+    "field_p_cv_int_main_fee", "international_fee", "int_main_fee", "int_fee", "overseas_fee",
+)
+_VARIANT_FEE_PER_YEAR_KEYS = (
+    "field_p_cv_fee_per_year", "fee_per_year", "per_year",
+)
+
+
+def _parse_variant_fee(raw: str) -> float | None:
+    if not raw:
+        return None
+    s = str(raw).strip().replace(",", "")
+    m = re.search(r"(?:£|\$|€|GBP|AUD|USD|NZD|CAD|EUR)?\s*(\d{4,6}(?:\.\d{1,2})?)", s, re.I)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return val if 1000.0 <= val <= 250000.0 else None
+
+
 def extract_structured_variant_facts(
     raw_html: str,
     url: str,
 ) -> dict[str, Any] | None:
-    """Extract authoritative full-time duration and intake months from embedded
-    structured course-variant JSON (e.g. Drupal ``variants_data``, Next.js
-    ``__NEXT_DATA__``, or inline course-options JSON).
+    """Extract authoritative full-time on-campus duration, intake months, and
+    international fee from embedded structured course-variant JSON (e.g. Drupal
+    ``variants_data``, Next.js ``__NEXT_DATA__``, or inline course-options JSON).
 
-    Skipping part-time-only variants and sibling-option links ensures unrendered
-    SPA/Vue templates still yield the current course's own duration and intakes.
+    Skipping part-time/day-release/work-based variants and prioritizing standard
+    Full-time On-campus variants over Extended Masters / Online / Placement
+    variants ensures unrendered SPA/Vue templates yield the normal full-time
+    on-campus offering across all universities.
     """
     if not raw_html or not url:
         return None
@@ -923,9 +959,21 @@ def extract_structured_variant_facts(
     if not records:
         return None
 
-    dur_candidates: list[tuple[bool, int, int, float, str, str]] = []
-    intake_candidates: list[tuple[bool, int, str, str]] = []
+    # Only allow Extended Masters / Online variants to win if the course title/URL itself is explicitly one.
+    _h1_m = re.search(r"<h1[^>]*>(.*?)</h1>", raw_html, re.I | re.S)
+    _page_title_lc = re.sub(r"<[^>]+>", " ", (_h1_m.group(1) if _h1_m else "") + " " + (url or "")).lower()
+    _course_is_extended = bool(re.search(r"\bextended\s+master'?s?\b", _page_title_lc))
+
+    # Tuple format: (tier, year_num, idx, ...)
+    # tier 3 = explicit Full-time & standard on-campus (not Online/Extended/Placement)
+    # tier 2 = standard on-campus (not Online/Extended/Placement)
+    # tier 1 = explicit Full-time & not Online (e.g. Extended Masters only if no standard FT exists)
+    # tier 0 = other non-part-time variant
+    dur_candidates: list[tuple[int, int, int, float, str, str]] = []
+    intake_candidates: list[tuple[int, int, str, str]] = []
+    fee_candidates: list[tuple[int, int, int, float, str, str]] = []
     has_full_time = False
+    has_standard_on_campus = False
     has_non_pt_option = False
     saw_part_time = False
     ft_labels: list[str] = []
@@ -939,19 +987,35 @@ def extract_structured_variant_facts(
                     break
         if (
             study_opt
-            and re.search(r"\bpart[- ]?time\b", study_opt, re.I)
+            and _VARIANT_NON_FT_RE.search(study_opt)
             and not re.search(r"\bfull[- ]?time\b", study_opt, re.I)
         ):
             saw_part_time = True
             continue
         is_explicit_ft = False
+        is_online_opt = bool(study_opt and _VARIANT_ONLINE_RE.search(study_opt))
+        is_non_std = bool(
+            study_opt
+            and _VARIANT_NON_STANDARD_RE.search(study_opt)
+            and not (_course_is_extended and re.search(r"\bextended\s+master'?s?\b", study_opt, re.I))
+        )
         if study_opt:
             has_non_pt_option = True
             if re.search(r"\bfull[- ]?time\b", study_opt, re.I):
                 is_explicit_ft = True
-                has_full_time = True
-                if study_opt not in ft_labels and len(ft_labels) < 4:
-                    ft_labels.append(study_opt)
+                if not is_online_opt:
+                    has_full_time = True
+                    if study_opt not in ft_labels and len(ft_labels) < 4:
+                        ft_labels.append(study_opt)
+            if not is_online_opt and not is_non_std:
+                has_standard_on_campus = True
+
+        tier = (
+            3 if (is_explicit_ft and not is_non_std and not is_online_opt)
+            else 2 if (not is_non_std and not is_online_opt)
+            else 1 if (is_explicit_ft and not is_online_opt)
+            else 0
+        )
 
         start_label = ""
         for yk in _VARIANT_YEAR_KEYS:
@@ -970,7 +1034,7 @@ def extract_structured_variant_facts(
                     amt, unit = parsed_dur
                     lbl = ", ".join(p for p in (study_opt or "Full-time", start_label) if p)
                     snip = f"Structured course variant ({lbl}): {dur_raw}"
-                    dur_candidates.append((is_explicit_ft, year_num, idx, amt, unit, snip))
+                    dur_candidates.append((tier, year_num, idx, amt, unit, snip))
                     break
 
         for ik in _VARIANT_INTAKE_KEYS:
@@ -982,22 +1046,42 @@ def extract_structured_variant_facts(
             for mm in _VARIANT_MONTH_RE.finditer(raw_iv):
                 canon = _MONTH_LOOKUP.get(mm.group(1).lower())
                 if canon:
-                    intake_candidates.append((is_explicit_ft, year_num, canon, raw_iv))
+                    intake_candidates.append((tier, year_num, canon, raw_iv))
 
-    if not dur_candidates and not intake_candidates and not has_full_time and not (saw_part_time and not has_non_pt_option):
+        for fk in _VARIANT_INTL_FEE_KEYS:
+            if fk not in rec:
+                continue
+            raw_fv = _unwrap_variant_scalar(rec.get(fk))
+            parsed_fee = _parse_variant_fee(raw_fv)
+            if parsed_fee is not None:
+                fee_term = "Annual"
+                for pk in _VARIANT_FEE_PER_YEAR_KEYS:
+                    if pk in rec:
+                        pv = rec.get(pk)
+                        if pv is False or str(pv).strip().lower() in ("false", "0", "no"):
+                            fee_term = "Full Course"
+                        break
+                lbl = ", ".join(p for p in (study_opt or "Full-time", start_label) if p)
+                snip = f"Structured course variant international fee ({lbl}): {parsed_fee:g} ({fee_term})"
+                fee_candidates.append((tier, year_num, idx, parsed_fee, fee_term, snip))
+                break
+
+    if not dur_candidates and not intake_candidates and not fee_candidates and not has_full_time and not (saw_part_time and not has_non_pt_option):
         return None
 
     out: dict[str, Any] = {"source_url": url}
     if saw_part_time and not has_non_pt_option:
         out["part_time_only"] = True
         out["study_load"] = "Part Time"
-        out["study_load_snippet"] = "Structured course variants offer Part-time only (no Full-time option)"
+        out["study_load_snippet"] = "Structured course variants offer Part-time / Day-release / Work-based only (no Full-time option)"
     elif has_full_time:
         out["study_load"] = "Full Time"
         out["study_load_snippet"] = f"Structured course variant study option(s): {', '.join(ft_labels)}"
+    if has_standard_on_campus:
+        out["on_campus_standard_available"] = True
     if dur_candidates:
-        ft_durs = [c for c in dur_candidates if c[0]]
-        pool_d = ft_durs if ft_durs else dur_candidates
+        max_tier_d = max(c[0] for c in dur_candidates)
+        pool_d = [c for c in dur_candidates if c[0] == max_tier_d]
         max_yr = max(c[1] for c in pool_d)
         best_d = [c for c in pool_d if c[1] == max_yr]
         best_d.sort(key=lambda c: c[2])
@@ -1006,8 +1090,8 @@ def extract_structured_variant_facts(
         out["duration_term"] = unit
         out["duration_snippet"] = snip
     if intake_candidates:
-        ft_ints = [c for c in intake_candidates if c[0]]
-        pool_i = ft_ints if ft_ints else intake_candidates
+        max_tier_i = max(c[0] for c in intake_candidates)
+        pool_i = [c for c in intake_candidates if c[0] == max_tier_i]
         max_iyr = max(c[1] for c in pool_i)
         newest_i = [c for c in pool_i if c[1] == max_iyr] if max_iyr > 0 else pool_i
         intake_months_seen = list(dict.fromkeys(c[2] for c in newest_i))
@@ -1015,6 +1099,18 @@ def extract_structured_variant_facts(
         ordered_months = [m for m in _CANONICAL_MONTHS if m in set(intake_months_seen)]
         out["intake_months"] = ordered_months
         out["intake_snippet"] = f"Structured course variant start date(s): {', '.join(intake_labels)}"
+    if fee_candidates:
+        max_tier_f = max(c[0] for c in fee_candidates)
+        pool_f = [c for c in fee_candidates if c[0] == max_tier_f]
+        max_fyr = max(c[1] for c in pool_f)
+        best_f = [c for c in pool_f if c[1] == max_fyr]
+        best_f.sort(key=lambda c: c[2])
+        _, fyr, _, fval, fterm, fsnip = best_f[0]
+        out["international_fee"] = fval
+        out["fee_term"] = fterm
+        if fyr >= 2024:
+            out["fee_year"] = fyr
+        out["fee_snippet"] = fsnip
     return out
 
 

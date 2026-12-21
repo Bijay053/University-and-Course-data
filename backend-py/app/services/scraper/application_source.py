@@ -1029,6 +1029,33 @@ def _evaluate(
                         "promoted": True,
                     }]
                     promoted.add("intake_months")
+                if _sv_facts.get("international_fee"):
+                    _sv_f = float(_sv_facts["international_fee"])
+                    _sv_ft = str(_sv_facts.get("fee_term") or "Annual")
+                    _sv_fy = _sv_facts.get("fee_year")
+                    _cur_f = float(values["international_fee"]) if values.get("international_fee") is not None else None
+                    if _cur_f is None or abs(_cur_f - _sv_f) > 1.0:
+                        values = {**values, "international_fee": _sv_f, "fee_term": _sv_ft}
+                        resolved_updates["international_fee"] = _sv_f
+                        resolved_updates["fee_term"] = _sv_ft
+                        if _sv_fy:
+                            values["fee_year"] = int(_sv_fy)
+                            resolved_updates["fee_year"] = int(_sv_fy)
+                    evidence["international_fee"] = [{
+                        "value": _sv_f,
+                        "snippet": _sv_facts.get("fee_snippet") or f"{_sv_f:g} ({_sv_ft})",
+                        "source_url": url,
+                        "source": "course",
+                        "method": "full_page_evidence:structured_variants_json",
+                        "promoted": True,
+                    }]
+                    promoted.add("international_fee")
+                if _sv_facts.get("on_campus_standard_available") and str(values.get("study_mode") or "").lower() == "blended":
+                    values = {**values, "study_mode": "On Campus"}
+                    resolved_updates["study_mode"] = "On Campus"
+    if re.search(r"\b(?:work[- ]?based\s+day[- ]?release|day[- ]?release\s+only)\b", _title_and_url, re.I):
+        if "workplace_based" not in excluded:
+            excluded.append("workplace_based")
 
     if _WORKPLACE_APPRENTICESHIP_TITLE_RE.search(_title_and_url):
         excluded.append("workplace_based")
@@ -2066,13 +2093,19 @@ def _evaluate(
                             "promoted": True,
                         }]
 
-    if not excluded and "fee" in tbc_fields and "english" in tbc_fields:
+    if not excluded and "fee" in tbc_fields:
         if _EXTERNAL_PARTNER_TRAINING_RE.search(_title_and_url) or _EXTERNAL_PARTNER_TRAINING_RE.search(page_text):
             if "external_partner_training_unconfirmed" not in reasons:
                 reasons.append("external_partner_training_unconfirmed")
         elif _UK_REGULATED_HEALTH_RE.search(_title_and_url):
-            if "eligibility_unconfirmed" not in reasons:
-                reasons.append("eligibility_unconfirmed")
+            _course_has_own_intl = bool(re.search(
+                r"\b(?:international\s+(?:students?|applicants?|qualifications?|entry\s+requirements?)|ielts\s*\d)\b",
+                page_text,
+                re.I,
+            ))
+            if "english" in tbc_fields or not _course_has_own_intl:
+                if "eligibility_unconfirmed" not in reasons:
+                    reasons.append("eligibility_unconfirmed")
 
     # Preserve every confirmed/promoted source candidate (including official central page URLs).
     flat = {k: {"source_url": (v[0].get("source_url") if v else None) or url,

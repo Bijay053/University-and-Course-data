@@ -3020,6 +3020,40 @@ async def extract(
     lsbu_known, lsbu_fee = course_fee(html, url)
     if lsbu_known:
         return [lsbu_fee] if lsbu_fee is not None else []
+    # Embedded structured course-variant JSON (e.g. Drupal variants_data) owns
+    # the normal Full-time On-campus international fee so Extended Masters /
+    # Placement / Online variant fees cannot override it.
+    from app.services.scraper.full_page_evidence import extract_structured_variant_facts
+    _sv_fee = extract_structured_variant_facts(html, url)
+    if _sv_fee and _sv_fee.get("international_fee"):
+        _host_lc = (urlsplit(url or "").hostname or "").lower()
+        _sv_cur = (
+            "GBP" if (_host_lc.endswith(".ac.uk") or (country or "").lower() in ("uk", "united kingdom"))
+            else "AUD" if (_host_lc.endswith(".edu.au") or (country or "").lower() == "australia")
+            else "NZD" if (_host_lc.endswith(".ac.nz") or (country or "").lower() == "new zealand")
+            else "CAD" if (_host_lc.endswith(".ca") or (country or "").lower() == "canada")
+            else "USD" if (_host_lc.endswith(".edu") or (country or "").lower() in ("usa", "united states"))
+            else "EUR" if (country or "").lower() in ("ireland", "germany", "france", "netherlands", "spain", "italy")
+            else None
+        )
+        _norm_sv: dict = {
+            "international_fee": float(_sv_fee["international_fee"]),
+            "fee_term": str(_sv_fee.get("fee_term") or "Annual"),
+        }
+        if _sv_cur:
+            _norm_sv["currency"] = _sv_cur
+        if _sv_fee.get("fee_year"):
+            _norm_sv["fee_year"] = int(_sv_fee["fee_year"])
+        return [
+            ExtractionResult(
+                field_key="international_fee",
+                value=float(_sv_fee["international_fee"]),
+                normalized=_norm_sv,
+                confidence=0.98,
+                method="fee.structured_variants_json",
+                snippet=str(_sv_fee.get("fee_snippet") or ""),
+            )
+        ]
     port_known, port_fee = portsmouth_international_fee(html, url)
     if port_known:
         if port_fee is None:
