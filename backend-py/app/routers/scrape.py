@@ -3745,6 +3745,30 @@ async def re_extract_staged(
             }
             out = {**out, "payload": payload,
                    "evidence": [*other_evidence.values(), *selected_evidence_by_field.values()]}
+        _ungrounded_clear_fields: set[str] = set()
+        _fresh_html = str(out.get("_fetched_html") or "")
+        if len(_fresh_html) >= 500:
+            from app.services.scraper.extractors.ai_fallback import validate_ai_fallback_value as _val_grounded
+            from app.services.scraper.extractors._text import html_to_text as _re_html_to_text
+            _fresh_text = _re_html_to_text(_fresh_html)
+            _checkable = (
+                "international_fee",
+                "ielts_overall", "ielts_reading", "ielts_writing",
+                "ielts_listening", "ielts_speaking",
+                "pte_overall", "toefl_overall",
+                "duration",
+            )
+            for _cf in _checkable:
+                if targeted_fields is not None and _cf not in targeted_fields and _cf not in force_targeted_fields:
+                    continue
+                _cur_val = getattr(row, _cf, None)
+                if _cur_val is None or payload.get(_cf) is not None:
+                    continue
+                if not _val_grounded(_cf, _cur_val, _fresh_text, raw_html=_fresh_html):
+                    _ungrounded_clear_fields.add(_cf)
+                    payload[_cf] = None
+                    selected_evidence_by_field.pop(_cf, None)
+
         changed_fields: list[str] = []
         for field_key, val in payload.items():
             if field_key in _SKIP:
@@ -3755,14 +3779,21 @@ async def re_extract_staged(
                 continue
             cleaned = _clean(val)
             existing_val = getattr(row, field_key)
-            # Never replace an existing non-null value with NULL during repair
-            # (except explicit intake_clear_requested for invalid period labels).
             if cleaned is None and existing_val is not None:
-                if not (field_key == "intake_months" and intake_clear_requested):
+                if not (
+                    (field_key == "intake_months" and intake_clear_requested)
+                    or field_key in proven_clear_fields
+                    or field_key in _ungrounded_clear_fields
+                ):
                     continue
             if existing_val != cleaned:
                 setattr(row, field_key, cleaned)
                 changed_fields.append(field_key)
+                if field_key == "international_fee" and cleaned is None and field_key in _ungrounded_clear_fields:
+                    if getattr(row, "fee_term", None) != "TBC by university":
+                        row.fee_term = "TBC by university"
+                        if "fee_term" not in changed_fields:
+                            changed_fields.append("fee_term")
         # Always ensure fee_year is populated whenever international_fee is set
         # (including when international_fee already matched an existing value
         # with fee_year still NULL, or when the source states a single year like

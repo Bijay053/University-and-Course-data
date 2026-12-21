@@ -178,6 +178,20 @@ async def _run_smart_course(
             before = {**before, "issues": [*before["issues"], *(
                 {"field": field, "missing": 1} for field in missing
             )]}
+    if body.target_fields and hasattr(db, "get"):
+        from app.models import ScrapedCourse
+        _cur_ai_row = await db.get(ScrapedCourse, course_id)
+        if _cur_ai_row is not None and isinstance(getattr(_cur_ai_row, "extraction_method", None), dict):
+            _em = _cur_ai_row.extraction_method
+            _ai_methods = {"gemini_primary", "ai_fallback", "openai_primary"}
+            _ai_recheck = [
+                f for f in body.target_fields
+                if str(_em.get(f) or "").lower() in _ai_methods
+            ]
+            if _ai_recheck:
+                before = {**before, "issues": [*before["issues"], *(
+                    {"field": f, "missing": 1} for f in _ai_recheck
+                )]}
     targets = plan_targets(before["issues"], body.target_fields, body.force_fields)
     reviewed_duration = False
     if "duration" in targets and "duration" not in body.force_fields and hasattr(db, "get"):

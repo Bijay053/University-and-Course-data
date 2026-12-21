@@ -176,9 +176,33 @@ def _strip_exit_english_requirements(text: str) -> str:
     return " ".join(kept)
 
 
+_ALT_PATHWAY_ENGLISH_SENTENCE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:to\s+study|for)\s+(?:the\s+)?(?:enhanced\s+)?extended\s+masters?"
+    r"|enhanced\s+extended\s+masters?\s+(?:programme|program|course|route|pathway)"
+    r"|pre[- ]?sessional\s+english"
+    r")\b"
+)
+
+
+def _strip_alternative_pathway_english(text: str) -> str:
+    """Remove sentences describing alternative-pathway (e.g. Enhanced Extended
+    Masters / pre-sessional English) IELTS requirements when the page also
+    publishes the standard course's own IELTS requirement."""
+    if not text or not _ALT_PATHWAY_ENGLISH_SENTENCE_RE.search(text):
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    kept = [s for s in sentences if not _ALT_PATHWAY_ENGLISH_SENTENCE_RE.search(s)]
+    cleaned = " ".join(kept)
+    if cleaned and re.search(r"\bielts\b", cleaned, re.I):
+        return cleaned
+    return text
+
+
 # --- IELTS (overall + subscores 4.0-9.0) -------------------------------------
 def _ielts(text: str) -> dict[str, float] | None:
     text = _strip_exit_english_requirements(text)
+    text = _strip_alternative_pathway_english(text)
     four_skills = re.search(
         r"\bIELTS\s*(?:\(\s*Academic\s*\)\s*)?(?:Academic\s+)?"
         r"Overall\s+([4-9](?:\.[05])?)\s+with\s+([4-9](?:\.[05])?)\s+"

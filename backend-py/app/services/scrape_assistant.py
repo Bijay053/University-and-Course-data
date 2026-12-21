@@ -1260,7 +1260,8 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
             prompt = name_resolution["requestPrompt"] + "\nSelected course options: " + "; ".join(
                 item["title"] for item in name_resolution["choices"]
             )
-    source_prompt = prompt + " " + " ".join(recent_user_urls[:3])
+    source_limit = min(10, max(3, len(recent_user_urls))) if name_resolution else 3
+    source_prompt = prompt + " " + " ".join(recent_user_urls[:source_limit])
     if review_wide:
         source_prompt = topic_messages[0]["content"] + " " + source_prompt
     urls, check_catalogue = known_sources(source_prompt, ctx, sampled)
@@ -1274,7 +1275,7 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
     if recent_user_urls:
         # An open review is context, not the referent of "this course".
         # Preserve check_catalogue when the user is explicitly asking about missing catalogue courses.
-        urls, check_catalogue = recent_user_urls[:3], catalogue_intent
+        urls, check_catalogue = recent_user_urls[:source_limit], catalogue_intent
         if not all(urlsplit(value).path.lower().endswith(".pdf") for value in recent_user_urls):
             # Resolve explicit URLs against the full pending cohort, not the
             # already-truncated 40-row relevance sample. Otherwise generic
@@ -1283,7 +1284,7 @@ async def _investigate(thread_id: str, turn_id: str, run_id: str, references=Non
                        {value.rstrip("/") for value in recent_user_urls}][:40]
     elif catalogue_intent:
         check_catalogue = True
-    inventory = await inventory_for_urls(ctx["university_id"], recent_user_urls[:3])
+    inventory = await inventory_for_urls(ctx["university_id"], recent_user_urls[:source_limit])
     if not urls:
         await progress(thread_id, turn_id, "Locating official source pages", run_id)
         planning = await asyncio.wait_for(chat_json(

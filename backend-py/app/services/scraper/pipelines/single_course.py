@@ -6751,6 +6751,32 @@ async def extract_course(
                     )
                     continue
 
+                # Universal anti-hallucination grounding check: never keep an
+                # AI-extracted fee, English score, duration, intake month, or
+                # campus location unless the value appears in the page text or
+                # structured HTML data.  Missing values stay None (TBC).
+                if _gp_v is not None and _gp_k in (
+                    "international_fee", "domestic_fee",
+                    "ielts_overall", "ielts_reading", "ielts_writing",
+                    "ielts_listening", "ielts_speaking",
+                    "pte_overall", "toefl_overall",
+                    "cambridge_overall", "duolingo_overall",
+                    "duration", "duration_value",
+                    "intake_months", "course_location", "location_text",
+                ):
+                    from app.services.scraper.extractors.ai_fallback import (
+                        validate_ai_fallback_value as _validate_gp_value,
+                    )
+                    from app.services.scraper.extractors._text import html_to_text as _gp_html_to_text
+                    _gp_raw_html = (rendered_html or html or "")
+                    _gp_grounding_text = _gp_html_to_text(_gp_raw_html)
+                    if not _validate_gp_value(_gp_k, _gp_v, _gp_grounding_text, raw_html=_gp_raw_html):
+                        log.info(
+                            "[GEMINI_PRIMARY REJECT] %s=%r — not found in page text/structured data: %s",
+                            _gp_k, _gp_v, url,
+                        )
+                        continue
+
                 if _gp_k == "course_location":
                     if _apu_authoritative_empty_location:
                         log.info(
@@ -9091,7 +9117,7 @@ async def extract_course(
             # AI fallback value whose digits/score/tokens cannot be located
             # in the rendered page text.  Catches model hallucinations the
             # Prompt-5 rules block would otherwise let through.
-            if not _validate_ai_fallback_value(k, v, _ai_page_text):
+            if not _validate_ai_fallback_value(k, v, _ai_page_text, raw_html=(rendered_html or html or "")):
                 log.info(
                     "[AI_FALLBACK REJECT] %s=%r — not found in page text: %s",
                     k, v, url,

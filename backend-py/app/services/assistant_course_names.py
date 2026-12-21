@@ -141,10 +141,26 @@ def matches(prompt, choices):
     return [item for size, item in ranked if size == best]
 
 
-def result(choices, *, incomplete=False):
+def is_explicit_multi_course(prompt, choices):
+    """Return True when the prompt explicitly names 2..10 distinct full course titles."""
+    families = {family_identity(item) for item in choices}
+    if not (2 <= len(families) <= 10):
+        return False
+    titles = [fam[0] for fam in families]
+    if len(set(titles)) != len(titles):
+        return False
+    text = " " + normal(positive_request(prompt)) + " "
+    return all(
+        (" " + family_identity(item)[0] + " ") in text
+        or (" " + normal(item["title"]) + " ") in text
+        for item in choices
+    )
+
+
+def result(choices, *, incomplete=False, explicit_multi=False):
     incomplete = incomplete or len(choices) > 10
     same_family = bool(choices) and len({family_identity(item) for item in choices}) == 1
-    return {"state": "resolved" if same_family and not incomplete else "choice",
+    return {"state": "resolved" if (same_family or explicit_multi) and not incomplete else "choice",
             "choices": choices[:10], "incomplete": incomplete}
 
 
@@ -200,7 +216,7 @@ async def resolve(prompt, messages, ctx, factory, catalogue_reader):
     choices = candidates([*published[:2000], *pending[:2000]], ctx["home"])
     found = matches(prompt, choices)
     if found:
-        answer = result(found, incomplete=incomplete)
+        answer = result(found, incomplete=incomplete, explicit_multi=is_explicit_multi_course(prompt, found))
         if len(found) == 1 and found[0] in previous_choices and normal(prompt) == normal(found[0]["title"]):
             answer["requestPrompt"] = prior.get("courseRequest", prompt)
         return answer
@@ -246,7 +262,7 @@ async def resolve(prompt, messages, ctx, factory, catalogue_reader):
     ], ctx["home"]) if verified else []
     found = matches(prompt, catalogue_choices)
     if found:
-        return result(found, incomplete=incomplete)
+        return result(found, incomplete=incomplete, explicit_multi=is_explicit_multi_course(prompt, found))
     return {"state": "unresolved", "choices": [], "incomplete": incomplete}
 
 

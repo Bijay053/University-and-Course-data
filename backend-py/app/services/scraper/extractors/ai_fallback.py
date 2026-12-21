@@ -212,70 +212,120 @@ def _coerce(field_key: str, value: Any) -> Any | None:
 # The validator returns ``True`` (= keep the value) for ``None``/empty
 # values so the caller's loop short-circuits cheaply.  Caller is expected
 # to log ``[AI_FALLBACK REJECT] ...`` when it discards a value.
-def validate_ai_fallback_value(field: str, value: Any, page_text: str) -> bool:
-    """Return ``True`` iff ``value`` plausibly appears in ``page_text``.
+_DURATION_WORDS: dict[int, tuple[str, ...]] = {
+    1: ("one", "1", "12 months", "twelve months"),
+    2: ("two", "2", "24 months", "twenty-four months", "twenty four months"),
+    3: ("three", "3", "36 months", "thirty-six months", "thirty six months"),
+    4: ("four", "4", "48 months"),
+    5: ("five", "5", "60 months"),
+    6: ("six", "6", "72 months"),
+    7: ("seven", "7"),
+    8: ("eight", "8"),
+    9: ("nine", "9"),
+    10: ("ten", "10"),
+    12: ("twelve", "12", "1 year", "one year"),
+    18: ("eighteen", "18", "1.5 years"),
+    24: ("twenty-four", "twenty four", "24", "2 years", "two years"),
+    36: ("thirty-six", "thirty six", "36", "3 years", "three years"),
+}
 
-    Field-specific rules:
 
-    * ``international_fee`` / ``domestic_fee`` — accept if the integer
-      digits ("38950") OR the comma-grouped form ("38,950") appear.
-    * ``ielts_overall`` / ``pte_overall`` / ``toefl_overall`` — accept
-      when the score string is present.  IELTS scores like ``6.5`` and
-      ``7`` are normalised to handle trailing-zero variants.
-    * Categorical fields (``intake_text``, ``category``, ``sub_category``,
-      ``mode``, ``location_text``, ``course_location``, ``intake_months``)
-      — accept when every comma-separated token appears in the text
-      (case-insensitive, whitespace-trimmed).
-    * Any other field — pass-through (returns ``True``); the validator
-      only knows how to police the fields the AI fallback actually fills.
+def validate_ai_fallback_value(
+    field: str,
+    value: Any,
+    page_text: str,
+    *,
+    raw_html: str = "",
+) -> bool:
+    """Return ``True`` iff ``value`` appears in ``page_text`` or structured ``raw_html``.
+
+    Universal anti-hallucination rule for ALL universities: never keep an
+    AI-extracted fee, English test score, duration, intake month, or campus
+    location that is absent from the course page's visible text and structured
+    HTML data.  When absent, callers must discard the value (leaving None/TBC).
     """
     if value is None or value == "" or value == []:
         return True
 
     page_text_norm = (page_text or "").lower()
-    if not page_text_norm:
-        # No page text to validate against — be conservative and accept
-        # so we don't drop everything when extractor returned empty html.
-        return True
+    raw_html_norm = (raw_html or "").lower()
+    if not page_text_norm and not raw_html_norm:
+        # No source content at all — cannot verify grounding, fail closed.
+        return False
+
+    def _in_source(needle: str) -> bool:
+        n = needle.lower()
+        return (bool(page_text_norm) and n in page_text_norm) or (
+            bool(raw_html_norm) and n in raw_html_norm
+        )
 
     if field in ("international_fee", "domestic_fee"):
         try:
-            n = int(float(value))
+            n = int(round(float(value)))
         except (TypeError, ValueError):
             return False
         if n <= 0:
             return False
         digits = str(n)
         digits_with_comma = f"{n:,}"
-        return digits in page_text_norm or digits_with_comma.lower() in page_text_norm
+        digits_with_space = f"{n:,}".replace(",", " ")
+        return (
+            _in_source(digits)
+            or _in_source(digits_with_comma)
+            or _in_source(digits_with_space)
+        )
 
-    if field in ("ielts_overall", "pte_overall", "toefl_overall",
-                 "cambridge_overall", "duolingo_overall"):
+    if field in (
+        "ielts_overall", "ielts_reading", "ielts_writing",
+        "ielts_listening", "ielts_speaking",
+        "pte_overall", "toefl_overall",
+        "cambridge_overall", "duolingo_overall",
+    ):
         try:
             score = float(value)
         except (TypeError, ValueError):
             return False
-        # Both "6.5" and "6" trailing-zero variants must be considered.
         candidates = {str(value), str(score)}
         if score == int(score):
             candidates.add(str(int(score)))
             candidates.add(f"{int(score)}.0")
-        return any(c.lower() in page_text_norm for c in candidates)
+        return any(_in_source(c) for c in candidates)
+
+    if field in ("duration", "duration_value"):
+        try:
+            d = float(value)
+        except (TypeError, ValueError):
+            return False
+        if d <= 0:
+            return False
+        candidates = {str(value), f"{d:g}"}
+        if d == int(d):
+            di = int(d)
+            candidates.add(str(di))
+            for word in _DURATION_WORDS.get(di, ()):
+                candidates.add(word)
+        elif d == 1.5:
+            candidates.update({"1.5", "18 months", "eighteen months", "one and a half"})
+        elif d == 2.5:
+            candidates.update({"2.5", "30 months", "two and a half"})
+        return any(_in_source(c) for c in candidates)
 
     if field == "intake_months":
-        # ``intake_months`` is a list of month names — every name must
-        # appear at least once on the page (case-insensitive).
         if not isinstance(value, list):
             return True
-        return all(
-            isinstance(m, str) and m.strip().lower() in page_text_norm
-            for m in value
-        )
+        for m in value:
+            if not isinstance(m, str) or not m.strip():
+                return False
+            ml = m.strip().lower()
+            abbr = ml[:3]
+            if not (_in_source(ml) or (len(abbr) == 3 and re.search(rf"\b{re.escape(abbr)}\b", page_text_norm or raw_html_norm))):
+                return False
+        return True
 
     if field in ("intake_text", "category", "sub_category", "mode",
                  "location_text", "course_location"):
         tokens = [t.strip().lower() for t in str(value).split(",")]
-        return all(token in page_text_norm for token in tokens if token)
+        return all(_in_source(token) for token in tokens if token)
 
     return True
 
