@@ -1544,7 +1544,15 @@ def _evaluate(
             reasons.append("fee_unconfirmed")
         fee_years = set(re.findall(r"\b20\d{2}\b", fee))
         if values.get("fee_year") is not None and fee_years and str(int(values["fee_year"])) not in fee_years:
-            reasons.append("fee_unconfirmed")
+            # Standing owner rule for all universities: when a university has only
+            # published an earlier valid fee year (e.g. 2026/27) and the newer year
+            # (e.g. 2027) is not published yet, do NOT hold or reject the course —
+            # keep it pending with the published fee and its published fee_year.
+            _pub_years = sorted({int(y) for y in fee_years if 2024 <= int(y) <= 2035})
+            if _pub_years and max(_pub_years) < int(values["fee_year"]):
+                resolved_updates["fee_year"] = max(_pub_years)
+            else:
+                reasons.append("fee_unconfirmed")
 
         # Strict international-label rule: international_fee may ONLY come from text
         # explicitly labelled international/overseas (never UK/home/EU or unlabeled).
@@ -1799,11 +1807,12 @@ def _evaluate(
                     fee, re.I,
                 )
             )
+            _fee_yr_tokens = [int(y) for y in re.findall(r"\b20\d{2}\b", fee or "") if 2024 <= int(y) <= 2035]
             _fee_yr_conflict = bool(
                 values.get("fee_year") is not None
-                and fee
-                and set(re.findall(r"\b20\d{2}\b", fee))
-                and str(int(values["fee_year"])) not in set(re.findall(r"\b20\d{2}\b", fee))
+                and _fee_yr_tokens
+                and int(values["fee_year"]) not in _fee_yr_tokens
+                and max(_fee_yr_tokens) > int(values["fee_year"])
             )
             _intl_closed = bool(intl_ft_row is not None and _NO_INTL_OFFERING_CELL_RE.match(intl_ft_row[1]))
             if not (_fee_has_disallowed_kind or _fee_yr_conflict or _intl_closed):
