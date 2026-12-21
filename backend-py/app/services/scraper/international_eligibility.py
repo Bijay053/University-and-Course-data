@@ -152,10 +152,12 @@ _OWN_CAMPUS_HINT_RE = re.compile(
 _PARTNER_TEXT_RE = re.compile(
     r"(?:"
     r"\b(?:delivered|taught|run|offered)\s+(?:at|by|through|in\s+partnership\s+with)\b[^.\n]{0,120}"
-    r"\b(?:partner\s+(?:college|institution|provider|centre|center)|"
+    r"\b(?:partner\s+(?:college|institution|provider|centre|center|school|academy)|"
+    r"fashion\s+academy|conservatoire|"
     r"metropolitan\s+college|centre\s+for\s+integrated\s+learning|circus\s+centre|the\s+factory)\b"
-    r"|\bone\s+of\s+our\s+(?:dedicated\s+|trusted\s+|valued\s+)?partner\s+(?:institutions?|colleges?|providers?|centres?)\b"
-    r"|\bin\s+partnership\s+with\s+(?:a\s+)?(?:local\s+)?partner\s+(?:college|institution|provider)\b"
+    r"|\bone\s+of\s+our\s+(?:dedicated\s+|trusted\s+|valued\s+)?partner\s+(?:institutions?|colleges?|providers?|centres?|academies?)\b"
+    r"|\bin\s+partnership\s+with\s+(?:a\s+)?(?:local\s+)?partner\s+(?:college|institution|provider|academy)\b"
+    r"|\bin\s+partnership\s+with\s+(?:the\s+)?university\s+of\b[^.\n]{0,120}\b(?:academy|college|institute|conservatoire)\b"
     r")",
     re.I,
 )

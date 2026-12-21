@@ -365,11 +365,10 @@ async def handle(service, thread_id, turn_id, run_id, ctx, prompt):
         # Scope to the university's pending review when provider-wide context is
         # active (review rows can span a university's resume chain across jobs);
         # otherwise fence strictly to thread.job_id.
-        job_filter = True if ctx.get("_providerWide") else (ScrapedCourse.scrape_job_id == thread.job_id)
         records = (await db.execute(select(ScrapedCourse).where(
             ScrapedCourse.id.in_([r["id"] for r in all_targets]),
-            job_filter,
             ScrapedCourse.university_id == ctx["university_id"],
+            ScrapedCourse.status == "pending",
         ).order_by(ScrapedCourse.id).with_for_update())).scalars().all() if all_targets else []
 
         unchanged = bool(all_targets) and len(records) == len(all_targets) and all(

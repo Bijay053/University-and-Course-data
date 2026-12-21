@@ -923,9 +923,8 @@ def extract_structured_variant_facts(
     if not records:
         return None
 
-    dur_candidates: list[tuple[int, int, float, str, str]] = []
-    intake_months_seen: list[str] = []
-    intake_labels: list[str] = []
+    dur_candidates: list[tuple[bool, int, int, float, str, str]] = []
+    intake_candidates: list[tuple[bool, int, str, str]] = []
     has_full_time = False
     has_non_pt_option = False
     saw_part_time = False
@@ -945,9 +944,11 @@ def extract_structured_variant_facts(
         ):
             saw_part_time = True
             continue
+        is_explicit_ft = False
         if study_opt:
             has_non_pt_option = True
             if re.search(r"\bfull[- ]?time\b", study_opt, re.I):
+                is_explicit_ft = True
                 has_full_time = True
                 if study_opt not in ft_labels and len(ft_labels) < 4:
                     ft_labels.append(study_opt)
@@ -969,7 +970,7 @@ def extract_structured_variant_facts(
                     amt, unit = parsed_dur
                     lbl = ", ".join(p for p in (study_opt or "Full-time", start_label) if p)
                     snip = f"Structured course variant ({lbl}): {dur_raw}"
-                    dur_candidates.append((year_num, idx, amt, unit, snip))
+                    dur_candidates.append((is_explicit_ft, year_num, idx, amt, unit, snip))
                     break
 
         for ik in _VARIANT_INTAKE_KEYS:
@@ -978,17 +979,12 @@ def extract_structured_variant_facts(
             raw_iv = _unwrap_variant_scalar(rec.get(ik))
             if not raw_iv:
                 continue
-            found_any = False
             for mm in _VARIANT_MONTH_RE.finditer(raw_iv):
                 canon = _MONTH_LOOKUP.get(mm.group(1).lower())
                 if canon:
-                    found_any = True
-                    if canon not in intake_months_seen:
-                        intake_months_seen.append(canon)
-            if found_any and raw_iv not in intake_labels and len(intake_labels) < 6:
-                intake_labels.append(raw_iv)
+                    intake_candidates.append((is_explicit_ft, year_num, canon, raw_iv))
 
-    if not dur_candidates and not intake_months_seen and not has_full_time and not (saw_part_time and not has_non_pt_option):
+    if not dur_candidates and not intake_candidates and not has_full_time and not (saw_part_time and not has_non_pt_option):
         return None
 
     out: dict[str, Any] = {"source_url": url}
@@ -1000,14 +996,22 @@ def extract_structured_variant_facts(
         out["study_load"] = "Full Time"
         out["study_load_snippet"] = f"Structured course variant study option(s): {', '.join(ft_labels)}"
     if dur_candidates:
-        max_yr = max(c[0] for c in dur_candidates)
-        best_d = [c for c in dur_candidates if c[0] == max_yr]
-        best_d.sort(key=lambda c: c[1])
-        _, _, amt, unit, snip = best_d[0]
+        ft_durs = [c for c in dur_candidates if c[0]]
+        pool_d = ft_durs if ft_durs else dur_candidates
+        max_yr = max(c[1] for c in pool_d)
+        best_d = [c for c in pool_d if c[1] == max_yr]
+        best_d.sort(key=lambda c: c[2])
+        _, _, _, amt, unit, snip = best_d[0]
         out["duration"] = amt
         out["duration_term"] = unit
         out["duration_snippet"] = snip
-    if intake_months_seen:
+    if intake_candidates:
+        ft_ints = [c for c in intake_candidates if c[0]]
+        pool_i = ft_ints if ft_ints else intake_candidates
+        max_iyr = max(c[1] for c in pool_i)
+        newest_i = [c for c in pool_i if c[1] == max_iyr] if max_iyr > 0 else pool_i
+        intake_months_seen = list(dict.fromkeys(c[2] for c in newest_i))
+        intake_labels = list(dict.fromkeys(c[3] for c in newest_i))[:6]
         ordered_months = [m for m in _CANONICAL_MONTHS if m in set(intake_months_seen)]
         out["intake_months"] = ordered_months
         out["intake_snippet"] = f"Structured course variant start date(s): {', '.join(intake_labels)}"
