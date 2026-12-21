@@ -1042,7 +1042,7 @@ def _evaluate(
                             values["fee_year"] = int(_sv_fy)
                             resolved_updates["fee_year"] = int(_sv_fy)
                     evidence["international_fee"] = [{
-                        "value": _sv_f,
+                        "value": f"{_sv_f:g}",
                         "snippet": _sv_facts.get("fee_snippet") or f"{_sv_f:g} ({_sv_ft})",
                         "source_url": url,
                         "source": "course",
