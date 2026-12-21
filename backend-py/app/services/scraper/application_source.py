@@ -1166,6 +1166,9 @@ def _evaluate(
     if "part_time_only" not in excluded:
         if not (structured_load_ok or page_ft_ok):
             reasons.append("no_full_time_on_campus_option")
+        elif page_ft_ok and not values.get("study_load"):
+            values = {**values, "study_load": "Full Time"}
+            resolved_updates["study_load"] = "Full Time"
 
     # ── 2. Eligibility confirmation (structured OR course-page fee/entry OR central intl page) ───
     if (

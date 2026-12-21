@@ -613,23 +613,22 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
             for k, v in decl_payload.items():
                 if k == "course_name" and not v:
                     continue
+                if k in _allow_null_tbc_keys and "english" in _tbc_set and k.startswith("ielts_"):
+                    continue
                 if v is None and getattr(row, k, None) is not None and k not in _allow_null_tbc_keys:
-                    # Never replace an existing non-null value with NULL unless
-                    # the live verifier explicitly confirmed that field is TBC.
                     continue
                 if hasattr(row, k):
                     setattr(row, k, v)
-            if "english" in _tbc_set and decl_payload.get("ielts_overall") is None:
-                for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                    if hasattr(row, _ek):
-                        setattr(row, _ek, None)
-                if hasattr(row, "english_test"):
-                    row.english_test = None
-                if isinstance(proof, dict):
-                    _pv_e = dict(proof.get("values") or {})
-                    for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                        _pv_e[_ek] = None
-                    proof = sign_proof({**proof, "values": _pv_e})
+        if isinstance(proof, dict) and "english" in (proof.get("tbc_fields") or []) and row.status not in {"approved", "published"}:
+            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                if hasattr(row, _ek):
+                    setattr(row, _ek, None)
+            if hasattr(row, "english_test"):
+                row.english_test = None
+            _pv_e = dict(proof.get("values") or {})
+            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                _pv_e[_ek] = None
+            proof = sign_proof({**proof, "values": _pv_e})
             if "ielts_overall" in decl_payload and decl_payload.get("ielts_overall") is not None:
                 from .requirement_status import build_requirement_status
                 _eng_evs = [
