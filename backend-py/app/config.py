@@ -181,7 +181,7 @@ class Settings(BaseSettings):
     # saturated pool. Complements (does not replace) scrape_do_rate_limit_per_sec
     # — that token bucket smooths cross-worker call *rate*, this bounds
     # simultaneous in-flight *connections* from this process.
-    max_scrape_do_concurrency: int = 5
+    max_scrape_do_concurrency: int = 8
 
     # Fetch-layer brief Part B: ACCOUNT-WIDE hard cap on simultaneous in-flight
     # Scrape.do requests across the ENTIRE Celery fleet (Redis-coordinated).

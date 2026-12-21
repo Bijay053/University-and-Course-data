@@ -120,211 +120,252 @@ async def include_requested_ielts_bands(analysis, requested, db, course_id):
     ]}
 
 
-async def run_smart_batch(body, db):
+async def _resolve_smart_fix_concurrency(body, db) -> int:
+    """Choose a safe per-university parallelism cap (2..8) for Smart Fix batches."""
+    default_cap = 8
+    try:
+        from urllib.parse import urlparse
+        from app.models import University
+        from app.services.scraper.config.loader import get_config_for_host
+
+        uni = await db.get(University, body.university_id) if hasattr(db, "get") else None
+        scrape_url = (getattr(uni, "scrape_url", None) or getattr(uni, "website", None) or "") if uni else ""
+        host = urlparse(scrape_url).netloc if scrape_url else ""
+        if host:
+            cfg = get_config_for_host(
+                hostname=host,
+                name=getattr(uni, "name", "") or "",
+                scrape_url=scrape_url,
+                university_id=body.university_id,
+            )
+            uc_max = getattr(getattr(cfg, "extraction", None), "max_parallel_fetch", None)
+            if uc_max:
+                return max(2, min(int(uc_max), 8))
+    except Exception:
+        pass
+    return default_cap
+
+
+async def _run_smart_course(
+    course_id: int, body, db, deadline: float, *, per_course_timeout: float | None = None, remaining_count: int = 1
+) -> dict:
     from app.routers.scrape import ReExtractBody, analyze_staged, re_extract_staged
 
-    deadline = time.monotonic() + 240
-    results = []
-    for position, course_id in enumerate(body.ids):
-        scope = ReExtractBody(ids=[course_id], universityId=body.university_id)
-        try:
-            before = await include_requested_ielts_bands(
-                await analyze_staged(scope, db), body.target_fields, db, course_id)
-        except Exception:
-            await db.rollback()
-            results.append({
-                "id": course_id, "ok": False, "attempted": False,
-                "made_progress": False, "resolved_fields": [],
-                "unresolved_fields": sorted(set(body.target_fields) | set(body.force_fields)),
-                "reason_code": "initial_analysis_failed",
-                "error": "Could not check the current course issues. Reload and retry.",
-            })
-            continue
-        missing_only = set(getattr(body, "missing_only_fields", []))
-        if missing_only and hasattr(db, "get"):
-            from app.models import ScrapedCourse
-            from app.routers.scrape import _targeted_reextract_fields
-            current = await db.get(ScrapedCourse, course_id)
-            if current is not None:
-                missing = {
-                    field for field in missing_only
-                    if any(hasattr(current, key) and getattr(current, key) in (None, "", [])
-                           for key in (_targeted_reextract_fields([field]) or ()))
-                }
-                before = {**before, "issues": [*before["issues"], *(
-                    {"field": field, "missing": 1} for field in missing
-                )]}
-        targets = plan_targets(before["issues"], body.target_fields, body.force_fields)
-        reviewed_duration = False
-        if "duration" in targets and "duration" not in body.force_fields and hasattr(db, "get"):
-            from app.models import ScrapedCourse
-            from app.services.scraper.duration_review import public_duration_review_status
-            row = await db.get(ScrapedCourse, course_id)
-            reviewed_duration = row is not None and bool(public_duration_review_status(row))
-            if reviewed_duration:
-                targets.remove("duration")
-        suppressed = {"duration"} if reviewed_duration else set()
-        unsupported = sorted(set(body.target_fields) - SUPPORTED_TARGETS)
-        base = {
-            "id": course_id, "target_fields": targets, "attempted": False,
-            "unsupported_fields": unsupported,
+    scope = ReExtractBody(ids=[course_id], universityId=body.university_id)
+    try:
+        before = await include_requested_ielts_bands(
+            await analyze_staged(scope, db), body.target_fields, db, course_id)
+    except Exception:
+        await db.rollback()
+        return {
+            "id": course_id, "ok": False, "attempted": False,
+            "made_progress": False, "resolved_fields": [],
+            "unresolved_fields": sorted(set(body.target_fields) | set(body.force_fields)),
+            "reason_code": "initial_analysis_failed",
+            "error": "Could not check the current course issues. Reload and retry.",
         }
-        if not before["total"]:
-            results.append({
-                **base, "ok": False, "error": "Selected staged course no longer exists",
-                "reason_code": "course_not_found",
-            })
-            continue
-        if not targets:
-            results.append({
-                **base, "ok": True, "made_progress": False,
-                "resolved_fields": [],
-                "unresolved_fields": sorted(suppressed),
-                "reason_code": (
-                    "confirmed_unpublished" if reviewed_duration
-                    else "unsupported_targets" if unsupported else "already_resolved"
-                ),
-                "reason": (
-                    "A cited course-owned source was reviewed; total duration is not published. Force a retry when the source changes."
-                    if reviewed_duration else
-                    "Some selected fields have no supported automatic issue check."
-                    if unsupported else "No unresolved issues remain in the selected scope."
-                ),
-            })
-            continue
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            results.append({
-                **base, "ok": False, "error": "Smart Fix batch budget exhausted",
-                "reason_code": "budget_exhausted", "source_unchecked": True,
-                "unresolved_fields": sorted(set(targets) | suppressed),
-            })
-            continue
-        if not before["courses_with_url"]:
-            results.append({
-                **base, "ok": True, "made_progress": False,
-                "reason_code": "missing_official_url",
-                "reason": "No course source URL is saved. Submit the exact official course URL.",
-                "unresolved_fields": sorted(set(targets) | suppressed), "resolved_fields": [],
-                "next_action": "report_official_url",
-            })
-            continue
-        try:
-            part = await asyncio.wait_for(re_extract_staged(
-                ReExtractBody(
-                    ids=[course_id], universityId=body.university_id,
-                    targetFields=targets, forceFields=body.force_fields,
-                    forceReasons=body.force_reasons, smart=True,
-                    missingOnlyFields=sorted(set(getattr(body, "missing_only_fields", [])) & set(targets)),
-                ), db,
-            ), timeout=remaining / (len(body.ids) - position))
-        except TimeoutError:
-            await db.rollback()
-            results.append({
-                **base, "attempted": True, "ok": False,
-                "error": "This course exhausted its allocated recovery time; remaining courses will still be attempted.",
-                "reason_code": "budget_exhausted", "source_unchecked": True,
-                "unresolved_fields": sorted(set(targets) | suppressed),
-            })
-            continue
-        except Exception:
-            await db.rollback()
-            results.append({
-                **base, "attempted": True, "ok": False,
-                "error": "Official-source recovery failed; retry or report the official URL.",
-                "reason_code": "source_recovery_failed",
-                "unresolved_fields": sorted(set(targets) | suppressed),
-                "next_action": "report_official_url",
-            })
-            continue
-        item = next(
-            (dict(result) for result in part.get("results") or []
-             if result.get("id") == course_id),
-            {"id": course_id, "ok": False, "error": "Recovery returned no matching result"},
-        )
-        item.update({
-            **base, "attempted": True, "made_progress": False,
-            "resolved_fields": [], "unresolved_fields": sorted(set(targets) | suppressed),
-        })
-        if not item.get("ok"):
-            # Keep a source timeout distinct: the course is unchecked, not failed.
-            item["reason_code"] = (
-                "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
-            results.append(item)
-            continue
-        try:
-            after = await include_requested_ielts_bands(
-                await analyze_staged(scope, db), targets, db, course_id)
-            if after.get("total") != 1:
-                item.update({
-                    "ok": False, "reason_code": "course_changed_during_fix",
-                    "error": "The selected course disappeared or changed scope during Fix. Reload the review.",
-                })
-                results.append(item)
-                continue
-            unresolved = set(plan_targets(after["issues"], targets))
-        except Exception:
-            await db.rollback()
+    missing_only = set(getattr(body, "missing_only_fields", []))
+    if missing_only and hasattr(db, "get"):
+        from app.models import ScrapedCourse
+        from app.routers.scrape import _targeted_reextract_fields
+        current = await db.get(ScrapedCourse, course_id)
+        if current is not None:
+            missing = {
+                field for field in missing_only
+                if any(hasattr(current, key) and getattr(current, key) in (None, "", [])
+                       for key in (_targeted_reextract_fields([field]) or ()))
+            }
+            before = {**before, "issues": [*before["issues"], *(
+                {"field": field, "missing": 1} for field in missing
+            )]}
+    targets = plan_targets(before["issues"], body.target_fields, body.force_fields)
+    reviewed_duration = False
+    if "duration" in targets and "duration" not in body.force_fields and hasattr(db, "get"):
+        from app.models import ScrapedCourse
+        from app.services.scraper.duration_review import public_duration_review_status
+        row = await db.get(ScrapedCourse, course_id)
+        reviewed_duration = row is not None and bool(public_duration_review_status(row))
+        if reviewed_duration:
+            targets.remove("duration")
+    suppressed = {"duration"} if reviewed_duration else set()
+    unsupported = sorted(set(body.target_fields) - SUPPORTED_TARGETS)
+    base = {
+        "id": course_id, "target_fields": targets, "attempted": False,
+        "unsupported_fields": unsupported,
+    }
+    if not before["total"]:
+        return {
+            **base, "ok": False, "error": "Selected staged course no longer exists",
+            "reason_code": "course_not_found",
+        }
+    if not targets:
+        return {
+            **base, "ok": True, "made_progress": False,
+            "resolved_fields": [],
+            "unresolved_fields": sorted(suppressed),
+            "reason_code": (
+                "confirmed_unpublished" if reviewed_duration
+                else "unsupported_targets" if unsupported else "already_resolved"
+            ),
+            "reason": (
+                "A cited course-owned source was reviewed; total duration is not published. Force a retry when the source changes."
+                if reviewed_duration else
+                "Some selected fields have no supported automatic issue check."
+                if unsupported else "No unresolved issues remain in the selected scope."
+            ),
+        }
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {
+            **base, "ok": False, "error": "Smart Fix batch budget exhausted",
+            "reason_code": "budget_exhausted", "source_unchecked": True,
+            "unresolved_fields": sorted(set(targets) | suppressed),
+        }
+    if not before["courses_with_url"]:
+        return {
+            **base, "ok": True, "made_progress": False,
+            "reason_code": "missing_official_url",
+            "reason": "No course source URL is saved. Submit the exact official course URL.",
+            "unresolved_fields": sorted(set(targets) | suppressed), "resolved_fields": [],
+            "next_action": "report_official_url",
+        }
+    try:
+        part = await asyncio.wait_for(re_extract_staged(
+            ReExtractBody(
+                ids=[course_id], universityId=body.university_id,
+                targetFields=targets, forceFields=body.force_fields,
+                forceReasons=body.force_reasons, smart=True,
+                missingOnlyFields=sorted(set(getattr(body, "missing_only_fields", [])) & set(targets)),
+            ), db,
+        ), timeout=(min(remaining, per_course_timeout) if per_course_timeout is not None else remaining / max(1, remaining_count)))
+    except TimeoutError:
+        await db.rollback()
+        return {
+            **base, "attempted": True, "ok": False,
+            "error": "This course exhausted its allocated recovery time; remaining courses will still be attempted.",
+            "reason_code": "budget_exhausted", "source_unchecked": True,
+            "unresolved_fields": sorted(set(targets) | suppressed),
+        }
+    except Exception:
+        await db.rollback()
+        return {
+            **base, "attempted": True, "ok": False,
+            "error": "Official-source recovery failed; retry or report the official URL.",
+            "reason_code": "source_recovery_failed",
+            "unresolved_fields": sorted(set(targets) | suppressed),
+            "next_action": "report_official_url",
+        }
+    item = next(
+        (dict(result) for result in part.get("results") or []
+         if result.get("id") == course_id),
+        {"id": course_id, "ok": False, "error": "Recovery returned no matching result"},
+    )
+    item.update({
+        **base, "attempted": True, "made_progress": False,
+        "resolved_fields": [], "unresolved_fields": sorted(set(targets) | suppressed),
+    })
+    if not item.get("ok"):
+        # Keep a source timeout distinct: the course is unchecked, not failed.
+        item["reason_code"] = (
+            "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
+        return item
+    try:
+        after = await include_requested_ielts_bands(
+            await analyze_staged(scope, db), targets, db, course_id)
+        if after.get("total") != 1:
             item.update({
-                "ok": False, "reason_code": "post_analysis_failed",
-                "error": "Recovery ran, but its issue resolution could not be verified. Reload and re-check.",
+                "ok": False, "reason_code": "course_changed_during_fix",
+                "error": "The selected course disappeared or changed scope during Fix. Reload the review.",
             })
-            results.append(item)
-            continue
-        # Force corrections can change values without resolving an analyzer issue.
-        before_issues = set(plan_targets(before["issues"], targets))
-        authoritative_corrections = set()
-        if (
-            "international_fee" in body.force_fields
-            and "international_fee" in item.get("progress_fields", [])
-            and "international_fee" not in unresolved
-        ):
-            from app.models import ScrapedCourse
-            from app.services.scraper.extractors.ulaw_fees import validated_fee_variants
-            corrected_row = await db.get(ScrapedCourse, course_id)
-            if corrected_row is not None and validated_fee_variants(corrected_row):
-                authoritative_corrections.add("international_fee")
-        resolved = sorted((before_issues - unresolved) | authoritative_corrections)
-        resolved = [field for field in resolved if field not in suppressed]
-        unresolved |= suppressed
+            return item
+        unresolved = set(plan_targets(after["issues"], targets))
+    except Exception:
+        await db.rollback()
         item.update({
-            **base, "attempted": True,
-            "resolved_fields": resolved, "unresolved_fields": sorted(unresolved | suppressed),
-            "made_progress": bool(resolved),
+            "ok": False, "reason_code": "post_analysis_failed",
+            "error": "Recovery ran, but its issue resolution could not be verified. Reload and re-check.",
         })
-        if not item.get("ok"):
-            # Keep a source timeout distinct: the course is unchecked, not failed.
-            item["reason_code"] = (
-                "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
-        elif unresolved:
-            from app.models import ScrapedCourse
-            from app.services.scraper.duration_review import public_duration_review_status
-            reviewed = (
-                "duration" in unresolved and hasattr(db, "get")
-                and public_duration_review_status(await db.get(ScrapedCourse, course_id))
-            )
-            item["reason_code"] = (
-                "confirmed_unpublished" if reviewed and unresolved == {"duration"}
-                else "unresolved_after_official_recovery"
-            )
-            item["reason"] = (
-                "The cited course-owned source describes content but does not publish total duration."
-                if reviewed and unresolved == {"duration"} else
-                "Official-source recovery did not resolve all selected issues. "
-                "Submit an exact official URL supporting the unresolved fields."
-            )
-            if not reviewed or unresolved != {"duration"}:
-                item["next_action"] = "report_official_url"
-        elif resolved:
-            item["reason_code"] = "issues_resolved"
-        elif set(item.get("updated_fields") or []) & set(targets):
-            item["reason_code"] = "requested_values_updated"
-            item["reason"] = (
-                "Requested field values were saved. This is a value correction, "
-                "not the resolution of a previously detected missing-field issue."
-            )
-        else:
-            item["reason_code"] = "correction_requires_review"
-            item["reason"] = "Correction attempted; review the selected source before accepting it."
-        results.append(item)
+        return item
+    # Force corrections can change values without resolving an analyzer issue.
+    before_issues = set(plan_targets(before["issues"], targets))
+    authoritative_corrections = set()
+    if (
+        "international_fee" in body.force_fields
+        and "international_fee" in item.get("progress_fields", [])
+        and "international_fee" not in unresolved
+    ):
+        from app.models import ScrapedCourse
+        from app.services.scraper.extractors.ulaw_fees import validated_fee_variants
+        corrected_row = await db.get(ScrapedCourse, course_id)
+        if corrected_row is not None and validated_fee_variants(corrected_row):
+            authoritative_corrections.add("international_fee")
+    resolved = sorted((before_issues - unresolved) | authoritative_corrections)
+    resolved = [field for field in resolved if field not in suppressed]
+    unresolved |= suppressed
+    item.update({
+        **base, "attempted": True,
+        "resolved_fields": resolved, "unresolved_fields": sorted(unresolved | suppressed),
+        "made_progress": bool(resolved),
+    })
+    if not item.get("ok"):
+        item["reason_code"] = (
+            "source_timeout" if item.get("source_unchecked") else "source_recovery_failed")
+    elif unresolved:
+        from app.models import ScrapedCourse
+        from app.services.scraper.duration_review import public_duration_review_status
+        reviewed = (
+            "duration" in unresolved and hasattr(db, "get")
+            and public_duration_review_status(await db.get(ScrapedCourse, course_id))
+        )
+        item["reason_code"] = (
+            "confirmed_unpublished" if reviewed and unresolved == {"duration"}
+            else "unresolved_after_official_recovery"
+        )
+        item["reason"] = (
+            "The cited course-owned source describes content but does not publish total duration."
+            if reviewed and unresolved == {"duration"} else
+            "Official-source recovery did not resolve all selected issues. "
+            "Submit an exact official URL supporting the unresolved fields."
+        )
+        if not reviewed or unresolved != {"duration"}:
+            item["next_action"] = "report_official_url"
+    elif resolved:
+        item["reason_code"] = "issues_resolved"
+    elif set(item.get("updated_fields") or []) & set(targets):
+        item["reason_code"] = "requested_values_updated"
+        item["reason"] = (
+            "Requested field values were saved. This is a value correction, "
+            "not the resolution of a previously detected missing-field issue."
+        )
+    else:
+        item["reason_code"] = "correction_requires_review"
+        item["reason"] = "Correction attempted; review the selected source before accepting it."
+    return item
+
+
+async def run_smart_batch(body, db):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    deadline = time.monotonic() + 240
+    ids = list(body.ids)
+    # Run courses in parallel using isolated per-course AsyncSessions when
+    # executing against the real database; fall back to sequential execution
+    # when given a single course or a mocked test DB double.
+    if len(ids) > 1 and isinstance(db, AsyncSession):
+        from app.database import AsyncSessionLocal
+
+        cap = await _resolve_smart_fix_concurrency(body, db)
+        sem = asyncio.Semaphore(cap)
+
+        async def _worker(cid: int) -> dict:
+            async with sem:
+                async with AsyncSessionLocal() as worker_db:
+                    return await _run_smart_course(cid, body, worker_db, deadline, per_course_timeout=90.0)
+
+        results = list(await asyncio.gather(*(_worker(cid) for cid in ids)))
+        return {"results": results}
+
+    results = []
+    for position, course_id in enumerate(ids):
+        results.append(await _run_smart_course(course_id, body, db, deadline, remaining_count=len(ids) - position))
     return {"results": results}

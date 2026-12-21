@@ -3019,10 +3019,24 @@ async def re_extract_staged(
                 central_pages["entryPagePG"] = english_cfg.central_page_pg
 
             if not _ulaw_defer_central:
-                central_data = await prefetch_central_pages(
-                    central_config,
-                    university_id=body.university_id,
+                import json as _cj
+                _cc_key = (
+                    int(body.university_id),
+                    _cj.dumps(central_config.get("uniPages") or {}, sort_keys=True, default=str),
                 )
+                _cc_cache = getattr(re_extract_staged, "_central_cache", None)
+                if _cc_cache is None:
+                    _cc_cache = {}
+                    setattr(re_extract_staged, "_central_cache", _cc_cache)
+                _cc_hit = _cc_cache.get(_cc_key)
+                if _cc_hit and (_time.monotonic() - _cc_hit[0]) < 600.0:
+                    central_data = _cc_hit[1]
+                else:
+                    central_data = await prefetch_central_pages(
+                        central_config,
+                        university_id=body.university_id,
+                    )
+                    _cc_cache[_cc_key] = (_time.monotonic(), central_data)
             if hostname in {"cardiffmet.ac.uk", "www.cardiffmet.ac.uk"} and (
                 not (body.target_fields or body.force_fields)
                 or any(field == "international_fee" or field.startswith("ielts_")

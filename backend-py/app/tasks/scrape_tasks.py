@@ -518,10 +518,11 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
             await db.commit()
             return True
 
-        for offset in range(resume_at, len(ids), 5):
+        _BULK_FIX_BATCH_SIZE = 12
+        for offset in range(resume_at, len(ids), _BULK_FIX_BATCH_SIZE):
             if await acknowledge_stop():
                 return
-            chunk = ids[offset : offset + 5]
+            chunk = ids[offset : offset + _BULK_FIX_BATCH_SIZE]
             job.approval_summary = _build_approval_summary(
                 {
                     "queued": len(ids) - offset - len(chunk),
