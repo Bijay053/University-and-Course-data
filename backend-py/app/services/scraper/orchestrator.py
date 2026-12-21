@@ -1021,6 +1021,7 @@ async def _apply_render_listing_pages(
     )
 
     _rlp_total_added = 0
+    _last_page_added = 0
     for _page_number, _rlp_url in enumerate(render_pages, 1):
         _outcome = {
             "url": _rlp_url,
@@ -1150,6 +1151,7 @@ async def _apply_render_listing_pages(
             log.info("[RENDER_PAGES] %s → +%d new link(s)", _rlp_url[:90], _added_this)
             _outcome["status"] = "succeeded"
             _outcome["links_added"] = _added_this
+            _last_page_added = _added_this
             await emit(
                 "status",
                 f"[DISCOVER] Catalogue page {_page_number}/{len(render_pages)}: "
@@ -1175,6 +1177,60 @@ async def _apply_render_listing_pages(
                 phase="discover", level="error",
             )
             raise CataloguePagesUnavailable(_failure_message) from _rlp_exc
+
+    # Universal auto-pagination guard: when a university's catalogue grows past
+    # its last configured numbered listing page (e.g. page=11 still returned new
+    # course links), automatically probe page=12, 13, ... (up to +10 pages)
+    # until a page yields 0 new course links so tail courses (like PhDs) are
+    # never silently truncated.
+    if len(render_pages) >= 2 and _last_page_added > 0:
+        _last_url = render_pages[-1]
+        _pg_m = re.search(r"([?&](?:page|p)=)(\d+)(?=&|$)", _last_url)
+        if _pg_m:
+            _pg_prefix = _last_url[: _pg_m.start()] + _pg_m.group(1)
+            _pg_suffix = _last_url[_pg_m.end():]
+            _next_num = int(_pg_m.group(2)) + 1
+            for _extra_i in range(10):
+                _extra_url = f"{_pg_prefix}{_next_num + _extra_i}{_pg_suffix}"
+                if _extra_url in render_pages:
+                    continue
+                try:
+                    try:
+                        _extra_html = await _fetch_fn(
+                            _extra_url, render=_rlp_render, rate_limit=False, max_retries=0,
+                        )
+                    except TypeError:
+                        _extra_html = await _fetch_fn(_extra_url, render=_rlp_render)
+                except ScrapedoAccountError:
+                    raise
+                except Exception:
+                    break
+                if not _extra_html:
+                    break
+                from bs4 import BeautifulSoup as _BS_extra
+                _extra_soup = _BS_extra(_extra_html, "html.parser")
+                _extra_added = 0
+                for _a in _extra_soup.find_all("a", href=True):
+                    _href = (_a.get("href") or "").strip()
+                    if not _href or _href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                        continue
+                    _abs = urljoin(_rlp_base, _href)
+                    if _urlparse_rlp(_abs).netloc != _rlp_host:
+                        continue
+                    _abs_clean = _abs.split("#", 1)[0].rstrip("/")
+                    if _rlp_block and any(p.search(_abs_clean) for p in _rlp_block):
+                        continue
+                    if _rlp_allow and not any(p.search(_abs_clean) for p in _rlp_allow):
+                        continue
+                    if _abs_clean not in _existing_urls:
+                        links.append({"url": _abs_clean, "name": ""})
+                        _existing_urls.add(_abs_clean)
+                        _extra_added += 1
+                        _rlp_total_added += 1
+                log.info("[RENDER_PAGES AUTO-NEXT] %s → +%d new link(s)", _extra_url[:90], _extra_added)
+                if _extra_added == 0:
+                    break
+
 
     if _rlp_total_added:
         log.info(

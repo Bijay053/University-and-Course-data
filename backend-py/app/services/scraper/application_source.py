@@ -1102,7 +1102,16 @@ def _evaluate(
     from .international_eligibility import (  # noqa: PLC0415
         detect_international_ineligibility as _detect_whole_page_inelig,
         detect_partner_delivery as _detect_partner_delivery,
+        is_variant_scoped_domestic_match as _is_variant_scoped_domestic,
     )
+
+    def _has_whole_course_domestic_only(txt: str) -> bool:
+        if not txt:
+            return False
+        for _dm in _DOMESTIC_ONLY_RE.finditer(txt):
+            if not _is_variant_scoped_domestic(txt, _dm):
+                return True
+        return False
 
     _full_scan_txt = "\n".join(x for x in (page_text, raw_text or "") if x)
     _whole_page_inelig = (
@@ -1124,7 +1133,7 @@ def _evaluate(
     elif (
         _DOMESTIC_ONLY_RE.search(market)
         or re.fullmatch(r"(?:domestic|home|uk(?:\s*/\s*eu)?)(?:\s+students?)?", market.strip(), re.I)
-        or _DOMESTIC_ONLY_RE.search(page_text)
+        or _has_whole_course_domestic_only(page_text)
     ):
         excluded.append("domestic_only")
     elif (

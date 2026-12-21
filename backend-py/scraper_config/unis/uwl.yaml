@@ -81,6 +81,8 @@ discovery:
     - "https://www.uwl.ac.uk/courses/search?query=&page=9"
     - "https://www.uwl.ac.uk/courses/search?query=&page=10"
     - "https://www.uwl.ac.uk/courses/search?query=&page=11"
+    - "https://www.uwl.ac.uk/courses/search?query=&page=12"
+    - "https://www.uwl.ac.uk/courses/search?query=&page=13"
   expected_min_courses: 300
 
 extraction:

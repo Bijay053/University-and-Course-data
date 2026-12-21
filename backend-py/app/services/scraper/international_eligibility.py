@@ -123,6 +123,45 @@ _SPONSOR_FALSE_POS_RE = re.compile(
     re.I,
 )
 
+# Guard against optional-variant / route / funding restrictions (e.g.
+# "The internship route for this course is open to UK students only" or
+# "this course can be studied with a placement (UK students only)") being
+# mistaken for whole-course domestic-only exclusions.
+_VARIANT_SCOPED_DOMESTIC_RE = re.compile(
+    r"\b(?:"
+    r"internship(?:\s+(?:route|option|year|pathway|programme|program))?"
+    r"|(?:with\s+(?:a\s+)?)?(?:work\s+|industrial\s+|professional\s+)?placement(?:\s+(?:year|route|option|pathway))?"
+    r"|sandwich(?:\s+(?:year|route|option|mode))?"
+    r"|part[- ]?time(?:\s+(?:route|option|mode|study|course|variant))?"
+    r"|(?:degree\s+)?apprenticeship(?:\s+(?:route|option|pathway))?"
+    r"|year\s+in\s+industry"
+    r"|study\s+abroad(?:\s+(?:year|option|semester))?"
+    r"|top[- ]?up(?:\s+(?:route|option))"
+    r"|student\s+(?:loan|finance)|tuition\s+fee\s+loan|maintenance\s+loan"
+    r"|nhs\s+learning\s+support|bursary|bursaries|scholarship|scholarships"
+    r"|clearing|deferred\s+entry"
+    r")\b",
+    re.I,
+)
+
+
+def is_variant_scoped_domestic_match(text: str, match: re.Match[str]) -> bool:
+    """Return True when a domestic-only match belongs to an optional route,
+    placement, internship, part-time variant, or UK funding/loan note rather
+    than excluding the entire standard full-time course."""
+    start = max(0, match.start() - 180)
+    end = min(len(text), match.end() + 80)
+    window = text[start:end]
+    # Trim at sentence boundaries before the match so an earlier unrelated
+    # sentence cannot mask a genuine whole-course restriction.
+    rel_start = match.start() - start
+    before = window[:rel_start]
+    # Keep the current sentence (after the last '. ' / '! ' / '? ')
+    sent_cut = max(before.rfind(". "), before.rfind("! "), before.rfind("? "))
+    if sent_cut != -1:
+        window = window[sent_cut + 2:]
+    return bool(_VARIANT_SCOPED_DOMESTIC_RE.search(window))
+
 # ── 2. Partner-delivery location & text detection ───────────────────────────
 _PARTNER_LOC_RE = re.compile(
     r"\b(?:"
@@ -284,6 +323,9 @@ def detect_international_ineligibility(
             quote = _clean_sentence_around(text, m)
             if reason == "visa_sponsorship_unavailable" and _SPONSOR_FALSE_POS_RE.search(quote):
                 continue
+            if reason in ("domestic_only", "international_not_eligible", "visa_sponsorship_unavailable"):
+                if is_variant_scoped_domestic_match(text, m):
+                    continue
             return {
                 "reason": reason,
                 "label": label,
