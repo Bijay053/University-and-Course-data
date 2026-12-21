@@ -2644,87 +2644,87 @@ async def _verify_current_source(
     # IELTS fields with source URL + verbatim snippet.
     try:
         _cur_ielts = (resolved_out or {}).get("ielts_overall", getattr(row, "ielts_overall", None))
-          _cur_bands_missing = any(
-              (resolved_out or {}).get(bk, getattr(row, bk, None)) is None
-              for bk in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
-          )
-          if _cur_ielts is None or _cur_bands_missing:
-              from .full_page_evidence import extract_verified_ielts
-              _course_page_txt = BeautifulSoup(html or "", "html.parser").get_text(" ", strip=True) if html else ""
-              _course_eng = extract_verified_ielts(
-                  _course_page_txt,
-                  url,
-                  course_name=str(payload.get("course_name") or row.course_name or ""),
-                  degree_level=str(payload.get("degree_level") or row.degree_level or ""),
-                  is_central=False,
-              ) if _course_page_txt else None
-              if _course_eng is not None and _course_eng.get("ielts_overall") is not None:
-                  _pv = dict(proof.get("values") or {})
-                  _ev = dict(proof.get("evidence") or {})
-                  _target_ov = float(_cur_ielts) if _cur_ielts is not None else float(_course_eng["ielts_overall"])
-                  for _ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                      _existing_v = (resolved_out or {}).get(_ik, getattr(row, _ik, None))
-                      _cand_v = _course_eng.get(_ik)
-                      if _existing_v is None and _cand_v is not None:
-                          if _ik != "ielts_overall" and float(_cand_v) > _target_ov:
-                              continue
-                          if resolved_out is not None:
-                              resolved_out[_ik] = float(_cand_v)
-                          _pv[_ik] = float(_cand_v)
-                          _ev[_ik] = [{
-                              "value": str(_cand_v),
-                              "snippet": _course_eng["snippet"],
-                              "source_url": _course_eng["source_url"],
-                              "source": "course",
-                              "method": _course_eng.get("method") or "full_page_evidence:course_ielts",
-                              "promoted": True,
-                          }]
-                  _rc = [c for c in (proof.get("reason_codes") or []) if c != "english_unconfirmed"]
-                  _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
-                  proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
-                  _cur_ielts = (resolved_out or {}).get("ielts_overall", getattr(row, "ielts_overall", None))
-                  _cur_bands_missing = any(
-                      (resolved_out or {}).get(bk, getattr(row, bk, None)) is None
-                      for bk in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
-                  )
-          if _cur_ielts is None or _cur_bands_missing:
-              _cen_eng = await _lookup_central_english_requirement(
-                  home or url,
-                  course_name=str(payload.get("course_name") or row.course_name or ""),
-                  degree_level=str(payload.get("degree_level") or row.degree_level or ""),
-                  central_sources=central_sources,
-                  course_html=html,
-                  course_url=url,
-              )
-              if _cen_eng is not None and _cen_eng.get("ielts_overall") is not None:
-                  _pv = dict(proof.get("values") or {})
-                  _ev = dict(proof.get("evidence") or {})
-                  _target_ov = float(_cur_ielts) if _cur_ielts is not None else float(_cen_eng["ielts_overall"])
-                  for _ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                      _existing_v = (resolved_out or {}).get(_ik, getattr(row, _ik, None))
-                      # Never overwrite an already-extracted course-owned IELTS overall or band
-                      # with a central English page default; only fill genuinely missing slots.
-                      if _existing_v is not None:
-                          continue
-                      if _cen_eng.get(_ik) is not None:
-                          if _ik != "ielts_overall" and float(_cen_eng[_ik]) > _target_ov:
-                              continue
-                          if resolved_out is not None:
-                              resolved_out[_ik] = float(_cen_eng[_ik])
-                          _pv[_ik] = float(_cen_eng[_ik])
-                          _ev[_ik] = [{
-                              "value": str(_cen_eng[_ik]),
-                              "snippet": _cen_eng["snippet"],
-                              "source_url": _cen_eng["source_url"],
-                              "source": "central",
-                              "method": "central_english_page",
-                              "promoted": True,
-                          }]
-                  _rc = [c for c in (proof.get("reason_codes") or []) if c != "english_unconfirmed"]
-                  _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
-                  proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
-      except Exception:
-          pass
+        _cur_bands_missing = any(
+            (resolved_out or {}).get(bk, getattr(row, bk, None)) is None
+            for bk in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+        )
+        if _cur_ielts is None or _cur_bands_missing:
+            from .full_page_evidence import extract_verified_ielts
+            _course_page_txt = BeautifulSoup(html or "", "html.parser").get_text(" ", strip=True) if html else ""
+            _course_eng = extract_verified_ielts(
+                _course_page_txt,
+                url,
+                course_name=str(payload.get("course_name") or row.course_name or ""),
+                degree_level=str(payload.get("degree_level") or row.degree_level or ""),
+                is_central=False,
+            ) if _course_page_txt else None
+            if _course_eng is not None and _course_eng.get("ielts_overall") is not None:
+                _pv = dict(proof.get("values") or {})
+                _ev = dict(proof.get("evidence") or {})
+                _target_ov = float(_cur_ielts) if _cur_ielts is not None else float(_course_eng["ielts_overall"])
+                for _ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                    _existing_v = (resolved_out or {}).get(_ik, getattr(row, _ik, None))
+                    _cand_v = _course_eng.get(_ik)
+                    if _existing_v is None and _cand_v is not None:
+                        if _ik != "ielts_overall" and float(_cand_v) > _target_ov:
+                            continue
+                        if resolved_out is not None:
+                            resolved_out[_ik] = float(_cand_v)
+                        _pv[_ik] = float(_cand_v)
+                        _ev[_ik] = [{
+                            "value": str(_cand_v),
+                            "snippet": _course_eng["snippet"],
+                            "source_url": _course_eng["source_url"],
+                            "source": "course",
+                            "method": _course_eng.get("method") or "full_page_evidence:course_ielts",
+                            "promoted": True,
+                        }]
+                _rc = [c for c in (proof.get("reason_codes") or []) if c != "english_unconfirmed"]
+                _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
+                proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
+                _cur_ielts = (resolved_out or {}).get("ielts_overall", getattr(row, "ielts_overall", None))
+                _cur_bands_missing = any(
+                    (resolved_out or {}).get(bk, getattr(row, bk, None)) is None
+                    for bk in ("ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking")
+                )
+        if _cur_ielts is None or _cur_bands_missing:
+            _cen_eng = await _lookup_central_english_requirement(
+                home or url,
+                course_name=str(payload.get("course_name") or row.course_name or ""),
+                degree_level=str(payload.get("degree_level") or row.degree_level or ""),
+                central_sources=central_sources,
+                course_html=html,
+                course_url=url,
+            )
+            if _cen_eng is not None and _cen_eng.get("ielts_overall") is not None:
+                _pv = dict(proof.get("values") or {})
+                _ev = dict(proof.get("evidence") or {})
+                _target_ov = float(_cur_ielts) if _cur_ielts is not None else float(_cen_eng["ielts_overall"])
+                for _ik in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                    _existing_v = (resolved_out or {}).get(_ik, getattr(row, _ik, None))
+                    # Never overwrite an already-extracted course-owned IELTS overall or band
+                    # with a central English page default; only fill genuinely missing slots.
+                    if _existing_v is not None:
+                        continue
+                    if _cen_eng.get(_ik) is not None:
+                        if _ik != "ielts_overall" and float(_cen_eng[_ik]) > _target_ov:
+                            continue
+                        if resolved_out is not None:
+                            resolved_out[_ik] = float(_cen_eng[_ik])
+                        _pv[_ik] = float(_cen_eng[_ik])
+                        _ev[_ik] = [{
+                            "value": str(_cen_eng[_ik]),
+                            "snippet": _cen_eng["snippet"],
+                            "source_url": _cen_eng["source_url"],
+                            "source": "central",
+                            "method": "central_english_page",
+                            "promoted": True,
+                        }]
+                _rc = [c for c in (proof.get("reason_codes") or []) if c != "english_unconfirmed"]
+                _bkt = "staged" if (proof.get("bucket") == "held" and not _rc) else proof.get("bucket")
+                proof = sign_proof({**proof, "values": _pv, "evidence": _ev, "reason_codes": _rc, "bucket": _bkt})
+    except Exception:
+        pass
         return proof
 
 
