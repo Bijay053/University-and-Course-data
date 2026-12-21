@@ -518,7 +518,7 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
             await db.commit()
             return True
 
-        _BULK_FIX_BATCH_SIZE = 12
+        _BULK_FIX_BATCH_SIZE = 16
         for offset in range(resume_at, len(ids), _BULK_FIX_BATCH_SIZE):
             if await acknowledge_stop():
                 return
@@ -544,9 +544,9 @@ async def _async_bulk_fix(runtime_job_id: str) -> None:
             await db.commit()
 
             try:
-                from app.services.scraper.smart_fix import run_smart_batch
+                from app.services.scraper.smart_fix import run_reextract_batch, run_smart_batch
 
-                extract_batch = run_smart_batch if payload.get("smart") else re_extract_staged
+                extract_batch = run_smart_batch if payload.get("smart") else run_reextract_batch
                 from app.services.scraper.extractors.tru_calculator import asset_session
                 async with asset_session():
                     part = await extract_batch(

@@ -102,6 +102,65 @@ def missing_value_request(prompt):
                           r"|\b(?:fill|backfill)\b", prompt, re.I))
 
 
+_UNVERIFIED_TOKEN = (
+    r"(?:unverified|unveriified|unverify|un-verified|unversified|"
+    r"universified|univerified|unverfied|unverifed|not\s+(?:yet\s+)?verified)"
+)
+
+
+def _positive_clauses(prompt: str) -> str:
+    text = re.sub(r"https?://\S+", " ", prompt or "", flags=re.I)
+    return " ".join(
+        re.split(r"\b(?:do not|don't|dont|never)\b", clause, maxsplit=1, flags=re.I)[0]
+        for clause in re.split(r"[.;!?\n]|\b(?:but|then|however)\b", text, flags=re.I)
+    )
+
+
+def unverified_english_requested(prompt: str) -> bool:
+    """True when staff ask to repair only courses whose IELTS/English is not verified."""
+    pos = _positive_clauses(prompt)
+    if not re.search(rf"\b{_UNVERIFIED_TOKEN}\b|\bneeds?\s+(?:ielts\s+|english\s+)?verification\b", pos, re.I):
+        return False
+    return bool(re.search(r"\b(?:ielts|english(?:\s+language)?|bands?|scores?)\b", pos, re.I))
+
+
+def missing_english_requested(prompt: str) -> bool:
+    """True when staff ask to repair only courses missing IELTS overall or bands."""
+    pos = _positive_clauses(prompt)
+    return bool(re.search(
+        r"\b(?:missing|blank|empty|without|no)\s+(?:\w+\s+){0,2}(?:ielts|english\s+scores?|ielts\s+bands?)\b"
+        r"|\bielts(?:\s+(?:overall|scores?|bands?))?\s+(?:is|are)\s+(?:missing|blank|empty)\b",
+        pos, re.I,
+    ))
+
+
+def row_needs_ielts_verification(row: dict, *, bands_requested: bool = False) -> bool:
+    """Select only courses that actually need IELTS verification or band backfill."""
+    ev = row.get("englishVerification")
+    if bands_requested:
+        if ev != "verified":
+            return True
+        if row.get("ielts") is None:
+            return True
+        bands = row.get("ieltsBands")
+        if isinstance(bands, dict) and any(v is None for v in bands.values()):
+            return True
+        return False
+    if ev not in ("verified", "overall_only"):
+        return True
+    return row.get("ielts") is None
+
+
+def row_missing_ielts(row: dict, *, bands_requested: bool = False) -> bool:
+    if row.get("ielts") is None:
+        return True
+    if bands_requested:
+        bands = row.get("ieltsBands")
+        if isinstance(bands, dict) and any(v is None for v in bands.values()):
+            return True
+    return False
+
+
 def field_recheck_options(action):
     """Only server-generated, selected-field rechecks may revisit populated values."""
     from app.services.assistant_short_requests import EXTRA_FIELDS
@@ -361,12 +420,43 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
     ielts_bands_requested = bool(
         "ielts_overall" in requested_fields
         and re.search(
-            r"\b(?:ielts\s+bands?|component\s+(?:bands?|scores?)|sub[- ]?bands?|"
+            r"\b(?:ielts\s+bands?|overall\s+(?:and|&|\+)\s+bands?|component\s+(?:bands?|scores?)|sub[- ]?bands?|"
             r"(?:each|every|individual|all\s+(?:four|4)|missing)\s+(?:ielts\s+)?(?:bands?|components?)|"
-            r"listening[/,\s]+reading|reading[/,\s]+writing|writing[/,\s]+speaking)\b",
+            r"listening[,/\s]+reading|reading[,/\s]+writing|writing[,/\s]+speaking)\b",
             prompt, re.I,
         )
     )
+    unverified_english_only = bool(
+        ("ielts_overall" in requested_fields or "english_requirements" in requested_fields)
+        and (bool(short and short.get("unverified_english_only")) or unverified_english_requested(prompt))
+    )
+    missing_english_only = bool(
+        "ielts_overall" in requested_fields
+        and not unverified_english_only
+        and missing_english_requested(prompt)
+    )
+    if unverified_english_only and rows:
+        rows = [
+            row for row in rows
+            if row_needs_ielts_verification(row, bands_requested=ielts_bands_requested)
+        ]
+    elif missing_english_only and rows:
+        rows = [
+            row for row in rows
+            if row_missing_ielts(row, bands_requested=ielts_bands_requested)
+        ]
+    if (
+        "intake_months" in requested_fields
+        and rows
+        and re.search(r"\b(?:missing|blank|empty|without|no)\s+(?:\w+\s+){0,2}(?:intakes?|start\s+dates?)\b", _positive_clauses(prompt), re.I)
+    ):
+        rows = [row for row in rows if not row.get("intakes")]
+    if (
+        "study_mode" in requested_fields
+        and rows
+        and re.search(r"\b(?:missing|blank|empty|without|no)\s+(?:\w+\s+){0,2}(?:study\s+modes?|delivery)\b", _positive_clauses(prompt), re.I)
+    ):
+        rows = [row for row in rows if not (row.get("studyMode") or "").strip()]
     _explicit_all_scope = bool(re.search(
         r"\b(?:all|every)\s+(?:(?:the|existing|remaining|pending|current)\s+)*"
         r"(?:courses?|records?|rows?|programmes?|programs?|degrees?)\b"
@@ -377,13 +467,13 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         requested_fields = requested_fields | {
             "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
         }
-        # Only widen to ALL university null-band rows when the user did NOT name
-        # specific courses (or explicitly requested all courses across the review).
-        if not rows or _explicit_all_scope:
+        # Only widen to university pending null-band rows when no rows were scoped
+        # (and never override an unverified/missing filter or pull in held rows).
+        if not rows and not unverified_english_only and not missing_english_only:
             async with service.AsyncSessionLocal() as db:
                 uni_band_rows = (await db.execute(select(ScrapedCourse).where(
                     ScrapedCourse.university_id == ctx["university_id"],
-                    ScrapedCourse.status.in_(service.REVIEW_STATUSES),
+                    ScrapedCourse.status == "pending",
                     (
                         ScrapedCourse.ielts_listening.is_(None)
                         | ScrapedCourse.ielts_reading.is_(None)
@@ -428,7 +518,10 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
             if missing_locations_only else
             "No pending courses in this review have unverified IELTS requirements. "
             "No repair was queued and existing scores were left unchanged."
-            if short and short.get("unverified_english_only") else
+            if unverified_english_only else
+            "No pending courses in the requested scope have missing IELTS scores. "
+            "Existing scores were left unchanged; no repair was queued."
+            if missing_english_only else
             "No matching pending location placeholders were found in this review. "
             "No course was fetched, created or changed."
             if placeholder_rows is not None else

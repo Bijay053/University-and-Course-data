@@ -178,6 +178,9 @@ async def _run_smart_course(
             before = {**before, "issues": [*before["issues"], *(
                 {"field": field, "missing": 1} for field in missing
             )]}
+    # Never treat AI-populated fields (gemini_primary / ai_fallback / openai_primary)
+    # as "already_resolved" when a reviewer explicitly asks to re-check them:
+    # force a live-page grounding check so ungrounded AI values can be cleared to TBC.
     if body.target_fields and hasattr(db, "get"):
         from app.models import ScrapedCourse
         _cur_ai_row = await db.get(ScrapedCourse, course_id)
@@ -382,4 +385,74 @@ async def run_smart_batch(body, db):
     results = []
     for position, course_id in enumerate(ids):
         results.append(await _run_smart_course(course_id, body, db, deadline, remaining_count=len(ids) - position))
+    return {"results": results}
+
+
+async def run_reextract_batch(body, db):
+    """Run non-smart bulk field-repair batches in parallel like the main scraper."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.routers.scrape import ReExtractBody, re_extract_staged
+
+    ids = list(body.ids)
+    if len(ids) <= 1 or not isinstance(db, AsyncSession):
+        return await re_extract_staged(body, db)
+
+    from app.database import AsyncSessionLocal
+    from app.services.source_timeout import COURSE_TIMEOUT_MESSAGE
+
+    deadline = time.monotonic() + 240.0
+    cap = await _resolve_smart_fix_concurrency(body, db)
+    sem = asyncio.Semaphore(cap)
+
+    async def _worker(cid: int) -> dict:
+        async with sem:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "id": cid,
+                    "ok": False,
+                    "error": "repair batch exceeded its 240 second deadline; this course was not checked "
+                             "and its saved values were left unchanged",
+                    "source_unchecked": True,
+                    "reason_code": "budget_exhausted",
+                }
+            async with AsyncSessionLocal() as worker_db:
+                try:
+                    part = await asyncio.wait_for(
+                        re_extract_staged(
+                            ReExtractBody(
+                                ids=[cid],
+                                universityId=body.university_id,
+                                targetFields=list(body.target_fields),
+                                forceFields=list(body.force_fields),
+                                forceReasons=dict(body.force_reasons),
+                                missingOnlyFields=list(getattr(body, "missing_only_fields", []) or []),
+                                smart=bool(getattr(body, "smart", False)),
+                            ),
+                            worker_db,
+                        ),
+                        timeout=min(remaining, 120.0),
+                    )
+                    res_list = part.get("results") or []
+                    for item in res_list:
+                        if item.get("id") == cid:
+                            return item
+                    return res_list[0] if res_list else {
+                        "id": cid, "ok": False, "error": "Recovery returned no matching result",
+                    }
+                except TimeoutError:
+                    await worker_db.rollback()
+                    return {
+                        "id": cid,
+                        "ok": False,
+                        "error": COURSE_TIMEOUT_MESSAGE,
+                        "source_unchecked": True,
+                        "reason_code": "source_timeout",
+                        "recovery_reason_code": "source_timeout",
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    await worker_db.rollback()
+                    return {"id": cid, "ok": False, "error": str(exc)}
+
+    results = list(await asyncio.gather(*(_worker(cid) for cid in ids)))
     return {"results": results}
