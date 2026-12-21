@@ -75,13 +75,14 @@ _IELTS_OVERALL_PATTERNS = (
     ),
     re.compile(
         _IELTS_SCORE_NUM
-        + r"\s+(?:overall\s+)?(?:in\s+)?IELTS(?:\s+Academic)?\b",
+        + r"\s+(?:overall(?:\s+(?:score|band))?\s+)?(?:(?:in|for)\s+)?IELTS(?:\s+Academic)?\b",
         re.I,
     ),
     re.compile(
         r"\bIELTS(?:\s+Academic)?\b[^.;\n]{0,90}?"
         r"\b(?:overall(?:\s+(?:score|band))?|score(?:\s+of)?|minimum(?:\s+of)?|at\s+least|is)\s*[:=\-]?\s*"
-        + _IELTS_SCORE_NUM,
+        + _IELTS_SCORE_NUM
+        + r"(?!\s+(?:or\s+(?:above|higher|more)\s+)?(?:in|for)\s+(?:each|every|all|any)\b)",
         re.I,
     ),
 )
@@ -99,8 +100,13 @@ _IELTS_ALL_BAND_FLOOR_PATTERNS = (
     re.compile(
         r"\b(?:minimum(?:\s+(?:score\s+)?of)?|at\s+least|no(?:t)?\s+(?:less|lower)\s+than)\s*"
         r"(?:IELTS\s+)?" + _IELTS_SCORE_NUM + r"(?:\s+or\s+(?:above|higher|more))?"
-        r"\s+(?:in|for)\s+(?:(?:each|every|all(?:\s+(?:four|4))?|any)\s+(?:of\s+the\s+(?:four|4)\s+)?)?(?:individual\s+)?"
+        r"\s+(?:in|for)\s+(?:(?:each|every|all(?:\s+(?:four|4))?|any)\s+(?:of\s+the\s+(?:(?:four|4)\s+)?)?)?(?:individual\s+)?"
         r"(?:IELTS\s+)?(?:element|band|component|skill|sub[- ]?score|sub[- ]?test|section|area)s?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\bwith\s+(?:a\s+minimum\s+of\s+)?" + _IELTS_SCORE_NUM
+        + r"\s+or\s+(?:above|higher|more)\s+(?:in|for)\s+(?:each|every|all(?:\s+(?:four|4))?)\b",
         re.I,
     ),
     re.compile(
@@ -1264,8 +1270,16 @@ def extract_verified_ielts(
     sentences = _split_sentences(page_text)
     matches: list[dict[str, Any]] = []
 
+    _cn_lc = (course_name or "").lower()
+    _is_extended_course = bool(re.search(r"\b(?:extended|pre[- ]?master|pre[- ]?sessional|foundation|ify)\b", _cn_lc))
     for idx, sent in enumerate(sentences):
         if not re.search(r"\bIELTS\b", sent, re.I):
+            continue
+        if not _is_extended_course and re.search(
+            r"\b(?:enhanced\s+extended\s+masters?|extended\s+masters?|pre[- ]?masters?|pre[- ]?sessional|"
+            r"into\s+ify|international\s+foundation\s+year|english\s+for\s+academic\s+purposes)\b",
+            sent, re.I,
+        ):
             continue
         if is_central and not _award_compatible(sent, course_name, degree_level):
             prev = sentences[idx - 1] if idx > 0 else ""

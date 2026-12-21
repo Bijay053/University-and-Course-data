@@ -359,34 +359,46 @@ async def handle_field_edit(service, thread_id, turn_id, run_id, ctx, prompt, me
         # An example URL plus "all missing locations" is not an all-row recheck.
         rows = [row for row in rows if location_missing(row)]
     ielts_bands_requested = bool(
-        "ielts_overall" in requested_fields
-        and re.search(r"\b(?:bands?|components?|listening|reading|writing|speaking)\b", prompt, re.I)
-    )
-    if ielts_bands_requested:
-        # Scope IELTS band recovery to ALL pending/held rows for the university across runs
-        # whose component bands are empty (not only the current run's samples).
-        async with service.AsyncSessionLocal() as db:
-            uni_band_rows = (await db.execute(select(ScrapedCourse).where(
-                ScrapedCourse.university_id == ctx["university_id"],
-                ScrapedCourse.status.in_(service.REVIEW_STATUSES),
-                (
-                    ScrapedCourse.ielts_listening.is_(None)
-                    | ScrapedCourse.ielts_reading.is_(None)
-                    | ScrapedCourse.ielts_writing.is_(None)
-                    | ScrapedCourse.ielts_speaking.is_(None)
-                ),
-            ).order_by(ScrapedCourse.id))).scalars().all()
-            if uni_band_rows:
-                rows = [
-                    {"id": r.id, "name": r.course_name, "url": r.course_website, "jobId": r.scrape_job_id}
-                    for r in uni_band_rows
-                ]
-                ctx = {**ctx, "versions": {**ctx["versions"], **{
-                    str(r.id): service.row_version(r) for r in uni_band_rows
-                }}}
-                requested_fields = requested_fields | {
-                    "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
-                }
+          "ielts_overall" in requested_fields
+          and re.search(
+              r"\b(?:ielts\s+bands?|component\s+(?:bands?|scores?)|sub[- ]?bands?|"
+              r"(?:each|every|individual|all\s+(?:four|4)|missing)\s+(?:ielts\s+)?(?:bands?|components?)|"
+              r"listening[/,\s]+reading|reading[/,\s]+writing|writing[/,\s]+speaking)\b",
+              prompt, re.I,
+          )
+      )
+      _explicit_all_scope = bool(re.search(
+          r"\b(?:all|every)\s+(?:(?:the|existing|remaining|pending|current)\s+)*"
+          r"(?:courses?|records?|rows?|programmes?|programs?|degrees?)\b"
+          r"|\b(?:entire|whole)\s+(?:university|review|catalogue|catalog)\b",
+          prompt, re.I,
+      ))
+      if ielts_bands_requested:
+          requested_fields = requested_fields | {
+              "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking",
+          }
+          # Only widen to ALL university null-band rows when the user did NOT name
+          # specific courses (or explicitly requested all courses across the review).
+          if not rows or _explicit_all_scope:
+              async with service.AsyncSessionLocal() as db:
+                  uni_band_rows = (await db.execute(select(ScrapedCourse).where(
+                      ScrapedCourse.university_id == ctx["university_id"],
+                      ScrapedCourse.status.in_(service.REVIEW_STATUSES),
+                      (
+                          ScrapedCourse.ielts_listening.is_(None)
+                          | ScrapedCourse.ielts_reading.is_(None)
+                          | ScrapedCourse.ielts_writing.is_(None)
+                          | ScrapedCourse.ielts_speaking.is_(None)
+                      ),
+                  ).order_by(ScrapedCourse.id))).scalars().all()
+                  if uni_band_rows:
+                      rows = [
+                          {"id": r.id, "name": r.course_name, "url": r.course_website, "jobId": r.scrape_job_id}
+                          for r in uni_band_rows
+                      ]
+                      ctx = {**ctx, "versions": {**ctx["versions"], **{
+                          str(r.id): service.row_version(r) for r in uni_band_rows
+                      }}}
     if not rows and field in {"intake", "intakes"}:
         # A recovery may have moved the course to another pending review.
         # Resolve it without creating yet another row; ambiguous matches stop.
