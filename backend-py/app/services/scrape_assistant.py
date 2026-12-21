@@ -376,12 +376,24 @@ async def investigate(thread_id: str, turn_id: str):
                 )
                 return
 
-            if re.search(
+            _wants_held_recheck_early = bool(re.search(
+                r"\b(?:needs[_ ]confirmation|"
+                r"(?<!excluded/)(?<!excluded\sor\s)held\s+(?:rows?|courses?|records?|items?|programmes?|programs?)|"
+                r"(?:rows?|courses?|records?|items?|programmes?|programs?)\s+(?:are\s+|that\s+are\s+)?held\b|"
+                r"(?:recheck|re-?verify|verify)\s+(?:all\s+|the\s+|these\s+)?(?:\w+\s+){0,2}(?:held|needs[_ ]confirmation|quarantined)|"
+                r"(?:move|promote|unhold|release)\s+(?:all\s+|the\s+|these\s+)?(?:\w+\s+){0,3}held\b|"
+                r"why\s+are\s+(?:these|the|all|so\s+many|[^\n?]{0,40})?\s*(?:courses?|rows?|records?)\s+held|"
+                r"hold\s+reasons?\b|recheck\s+held\b|re-?verify\s+held\b|"
+                r"tbc\s+(?:rule|fee\s+rule))\b",
+                requested["content"] or "",
+                re.I,
+            ))
+            if not _wants_held_recheck_early and re.search(
                 r"\b(?:normali[sz]e\s+(?:review|courses?|rows?|locations?|names?|casing)|"
                 r"dedup(?:e|licate)?\b|"
                 r"(?:remove|merge|clean\s*up|fix)\s+(?:all\s+|the\s+)?duplicates?\b|"
                 r"dual[- ]?award|multi[- ]?campus|name\s+casing|"
-                r"fee\s+0|tbc\s+by\s+university|deposit\s+fee|"
+                r"fee\s+0|convert\s+(?:0|zero)\s+fees?\s+to\s+tbc|deposit\s+fee|"
                 r"category\s+[\"']?other[\"']?|clean\s*up\s+(?:review|held|pending)\s+(?:rows?|courses?|issues?))\b",
                 requested["content"] or "",
                 re.I,
@@ -437,15 +449,7 @@ async def investigate(thread_id: str, turn_id: str):
                 requested["content"] or "",
                 re.I,
             ))
-            _wants_held_recheck = bool(re.search(
-                r"\b(?:needs[_ ]confirmation|"
-                r"(?<!excluded/)(?<!excluded\sor\s)held\s+(?:rows?|courses?|records?|items?|programmes?|programs?)|"
-                r"(?:recheck|re-?verify|verify)\s+(?:all\s+|the\s+|these\s+)?(?:\w+\s+){0,2}(?:held|needs[_ ]confirmation|quarantined)|"
-                r"why\s+are\s+(?:these|the|all|so\s+many|[^\n?]{0,40})?\s*(?:courses?|rows?|records?)\s+held|"
-                r"hold\s+reasons?\b|recheck\s+held\b|re-?verify\s+held\b)",
-                requested["content"] or "",
-                re.I,
-            ))
+            _wants_held_recheck = _wants_held_recheck_early
             if (_wants_staff_confirm or _wants_held_recheck) and not _pending_field_repair and not _pending_removal_or_hold:
                 from collections import Counter
                 ctx = await context(claimed_thread.job_id)

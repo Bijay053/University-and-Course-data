@@ -1296,6 +1296,14 @@ async def _run_recheck_held_task(
                         or row_obj.status not in ("needs_confirmation", "held")
                     ):
                         return
+                    _em_cur = dict(row_obj.extraction_method or {}) if isinstance(row_obj.extraction_method, dict) else {}
+                    if isinstance(_em_cur.get("staff_hold"), dict) and _em_cur["staff_hold"].get("active"):
+                        _prev_hold = dict(_em_cur["staff_hold"])
+                        _prev_hold["active"] = False
+                        _prev_hold["cleared_by"] = actor_label
+                        _em_cur["previous_staff_hold"] = _prev_hold
+                        _em_cur.pop("staff_hold", None)
+                        row_obj.extraction_method = _em_cur
                     res = await verify_row(rdb, row_obj, home_url, actor=actor_label)
                     await rdb.commit()
                     if getattr(row_obj, "status", None) == "pending" or (isinstance(res, dict) and res.get("bucket") == "staged"):

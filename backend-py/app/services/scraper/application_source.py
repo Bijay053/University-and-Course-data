@@ -841,6 +841,9 @@ def _name_matches(h1_name: str, expected_name: str | None, *, title_name: str = 
 _UNPUBLISHED_FEE_RE = re.compile(
     r"\b(?:tbc|tba|to\s+be\s+confirmed|to\s+be\s+announced|to\s+be\s+advised|"
     r"not\s+yet\s+(?:confirmed|published|available|set|finalised|finalized)|"
+    r"not\s+(?:confirmed|published|available|set|finalised|finalized)\s+yet|"
+    r"fee(?:s)?\s+(?:information\s+)?(?:is|are)\s+not\s+(?:yet\s+)?available|"
+    r"fees?\s+not\s+(?:yet\s+)?available|currently\s+unavailable|"
     r"not\s+published|available\s+soon|coming\s+soon|pending\s+confirmation)\b",
     re.I,
 )
