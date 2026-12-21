@@ -120,8 +120,22 @@ _UK_PROF_REG_TITLE_OR_URL_RE = re.compile(
     r"(?:\b(?:scphn|specialist\s+community\s+public\s+health\s+nurs\w*)\b"
     r"|\b(?:district\s+nurs\w*|health\s+visit(?:ing|or)|school\s+nurs\w*|community\s+children'?s\s+nurs\w*)\b"
     r"|\b(?:post[- ]?registration|return[- ]+to[- ]+practice)\b"
+    r"|\b(?:registered\s+nursing\s+associates?|entry\s+point\s+for\s+registered)\b"
+    r"|\b(?:nmc|hcpc)[- ]registered\b"
     r"|\b(?:midwifery|nursing)\b[^/\n]{0,40}\bshortened\b"
     r"|\bshortened\b[^/\n]{0,40}\b(?:midwifery|nursing)\b)",
+    re.I,
+)
+_EXTERNAL_PARTNER_TRAINING_RE = re.compile(
+    r"\b(?:(?:commercial|private)\s+pilot\s+(?:training|licen[cs]e)|"
+    r"flight\s+school|approved\s+training\s+organi[sz]ation|"
+    r"off[- ]?campus\s+(?:flight|pilot)\s+training)\b",
+    re.I,
+)
+_UK_REGULATED_HEALTH_RE = re.compile(
+    r"\b(?:nursing|midwifery|paramedic|operating\s+department\s+practice|"
+    r"physiotherapy|radiography|occupational\s+therapy|social\s+work|"
+    r"pre[- ]?registration)\b",
     re.I,
 )
 _UK_EXISTING_REGISTRANT_ENTRY_RE = re.compile(
@@ -2051,6 +2065,14 @@ def _evaluate(
                             "source_url": url,
                             "promoted": True,
                         }]
+
+    if not excluded and "fee" in tbc_fields and "english" in tbc_fields:
+        if _EXTERNAL_PARTNER_TRAINING_RE.search(_title_and_url) or _EXTERNAL_PARTNER_TRAINING_RE.search(page_text):
+            if "external_partner_training_unconfirmed" not in reasons:
+                reasons.append("external_partner_training_unconfirmed")
+        elif _UK_REGULATED_HEALTH_RE.search(_title_and_url):
+            if "eligibility_unconfirmed" not in reasons:
+                reasons.append("eligibility_unconfirmed")
 
     # Preserve every confirmed/promoted source candidate (including official central page URLs).
     flat = {k: {"source_url": (v[0].get("source_url") if v else None) or url,
