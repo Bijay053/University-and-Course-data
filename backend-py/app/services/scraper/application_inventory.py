@@ -99,7 +99,7 @@ async def retire_superseded_placeholders(db, university_id: int) -> int:
     """
     rows = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == university_id,
-        ScrapedCourse.status.in_(REVIEW | {HOLD, "held", "approved", "published"}),
+        ScrapedCourse.status.in_(REVIEW | {HOLD, "held"}),
     ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
 
     by_base: dict[str, list[ScrapedCourse]] = {}
