@@ -725,6 +725,21 @@ def extract_structured_variant_fee(
     import json as _json
     from .currency_utils import infer_currency_from_url
 
+    _sv = extract_structured_variant_facts(raw_html, url)
+    if _sv and _sv.get("international_fee"):
+        _cur = infer_currency_from_url(url) or "GBP"
+        return {
+            "international_fee": float(_sv["international_fee"]),
+            "currency": _cur,
+            "fee_term": str(_sv.get("fee_term") or "Annual"),
+            "fee_year": int(_sv["fee_year"]) if _sv.get("fee_year") else None,
+            "study_load": _sv.get("study_load"),
+            "snippet": str(_sv.get("fee_snippet") or ""),
+            "source_url": url,
+            "source": "course",
+            "method": "full_page_evidence:structured_variants_json",
+        }
+
     soup = BeautifulSoup(raw_html, "html.parser")
     variant_records: list[dict[str, Any]] = []
     for sc in soup.find_all("script"):
