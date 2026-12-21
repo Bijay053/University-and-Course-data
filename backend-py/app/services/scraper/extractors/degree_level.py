@@ -125,7 +125,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\b(master('?s)?|mba|m\.?sc|m\.?eng|m\.?ed|m\.?phil|m\.?res|m\.?arch"
         r"|m\.?pharm|m\.?nurs(?:e|ing)|m\.?chem|m\.?phys|m\.?math|m\.?biol"
         r"|m\.?arts|m\.?comp|m\.?ost|m\.?chiro|m\.?optom"
-        r"|m\.?ph|ll\.?m|m\.?law|m\.?a|mfa|macc|mpa|mdes|msci)\b",
+        r"|m\.?ph|ll\.?m|m\.?law|m\.?a|mfa|macc|mpa|mdes|msci|m\.?mus|m\.?f\.?a|m\.?pa|m\.?pp|m\.?des|m\.?fin|m\.?com|m\.?sw|m\.?div|m\.?th|m\.?litt|m\.?st|m\.?clin\w*|m\.?med\w*|m\.?surg|m\.?vet\w*|m\.?prof|m\.?tech|m\.?bus|m\.?plan|m\.?la|m\.?psych|m\.?couns|m\.?teach|m\.?app\w*)\b",
         re.IGNORECASE,
     ), "Master's"),
     (re.compile(r"\bintegrated\s+masters?\b", re.IGNORECASE), "Master's"),
@@ -149,7 +149,7 @@ _NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bfd\s*\(\s*arts?\s*\)", re.IGNORECASE), "Bachelor's"),
     (re.compile(r"\bfd\s*\(\s*sci(?:ence)?\s*\)", re.IGNORECASE), "Bachelor's"),
     (re.compile(r"\bfoundation\s+degree\b", re.IGNORECASE), "Bachelor's"),
-    (re.compile(r"\bfd(?:a|sc)\b", re.IGNORECASE), "Bachelor's"),  # FdA, FdSc
+    (re.compile(r"\bfd(?:a|sc|eng)\b", re.IGNORECASE), "Bachelor's"),  # FdA, FdSc
     # Bare "Fd" prefix used by some UK universities (e.g. Canterbury Christ
     # Church) for Foundation Degrees when the subject name follows directly:
     # "Fd Childhood, Youth & Communities".  Must come after the FdA/FdSc rule

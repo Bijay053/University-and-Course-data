@@ -82,7 +82,7 @@ def _completeness_score(r: ScrapedCourse) -> int:
         score += 1
     if (r.course_location or "").strip():
         score += 1
-    if re.search(r"\b(?:BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MEng|LLM|MBA|MRes|PGCE|PGCert|PGDip|PhD|EdD|MNurse|MSci)\b", r.course_name or "", re.I):
+    if re.search(r"\b(?:BA|BSc|BEng|LLB|FdA|FdSc|FdEng|MA|MSc|MEng|LLM|MBA|MRes|MMus|MArch|PGCE|PGCert|PGDip|PhD|EdD|MNurse|MSci)\b", r.course_name or "", re.I):
         score += 1
     return score
 

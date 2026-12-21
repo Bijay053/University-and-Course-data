@@ -218,18 +218,28 @@ def requested(prompt):
     ):
         return True
     # Do NOT hijack review/confirmation/eligibility/extraction bug reports that happen
-    # to use the word "stuck" (e.g. "stuck in Needs confirmation — 202 held").
+    # to use words like "stuck" or "performance" (e.g. "MMus Performance", "BA Theatre Performance",
+    # "stuck in Needs confirmation — 202 held", "set degree level Master").
     if re.search(
         r"\b(?:needs\s+confirmation|catalogueBuckets|verificationComplete|"
         r"official\s+page\s+says|mis[- ]?read|wrongly\s+(?:held|excluded|extracted|published)|"
         r"bug\s+in\s+published|course\s+id\s+\d+|part[- ]?time[- ]?only|part_time_only|"
-        r"not\s+open\s+to\s+international|root\s+cause)\b"
+        r"not\s+open\s+to\s+international|root\s+cause|"
+        r"degree\s+level|held\s+for|move\s+(?:back\s+)?to\s+pending|set\s+degree\s+level|"
+        r"info(?:rmation)?\s+pages?|exclude\s+(?:not|instead\s+of)\s+held)\b"
         r"|\b\d+\s+held\b",
         text,
         re.I,
     ):
         return False
-    return bool(re.search(r"\b(?:slow|stuck|stall(?:ed|ing)?|timeouts?|performance|optimis[ez]|optimiz[ez]|repeated)\b", text, re.I))
+    return bool(re.search(
+        r"\b(?:slow|stuck|stall(?:ed|ing)?|timeouts?|"
+        r"(?:scrape|scraper|job|worker|pipeline)\s+performance|"
+        r"performance\s+(?:issue|problem|bottleneck|slow|tuning)|"
+        r"optimis[ez]|optimiz[ez]|repeated)\b",
+        text,
+        re.I,
+    ))
 
 
 def followup_requested(prompt,messages,job_id):

@@ -122,6 +122,51 @@ def archived_url(url):
     return bool(re.search(r"/(?:archive|archived)/", path))
 
 
+_COURSE_AWARD_TOKEN_RE = re.compile(
+    r"\b(?:BA|BSc|BEng|BEd|BBA|BMus|BDes|BFA|BCom|BTech|BArch|BNurs|BMid|LLB|MBBS|MBChB|BMBS|"
+    r"FdA|FdSc|FdEng|HNC|HND|CertHE|DipHE|"
+    r"MA|MSc|MBA|MRes|MEng|LLM|MSci|MMus|MArch|MFA|MPH|MPA|MPP|MPharm|MNurse|MPhil|MFin|MCom|MSW|MDes|MEd|MLitt|MSt|MDiv|MTh|"
+    r"PGCE|PGDip|PGCert|GradDip|GradCert|PhD|DPhil|DBA|EdD|DClin\w*|EngD|DProf|DrPH|PsyD|"
+    r"Bachelor|Master|Doctor(?:ate)?|Foundation\s+Degree|Associate\s+Degree|Graduate\s+(?:Diploma|Certificate)|Postgraduate\s+(?:Diploma|Certificate))\b",
+    re.I,
+)
+_INFO_PAGE_PATH_RE = re.compile(
+    r"/(?:help[- ]?funding|funding[- ]bursaries[- ]and[- ]scholarships|tuition[- ]fees|"
+    r"(?:undergraduate|postgraduate|international)[- ]tuition[- ]fees|fees[- ]and[- ]funding|"
+    r"prospectus|open[- ]days?(?:[- ]and[- ]visiting[- ]us)?|visiting[- ]us|whats[- ]on|"
+    r"how[- ]to[- ]apply|scholarships[- ]and[- ]bursaries|student[- ]finance|"
+    r"accommodation|campus[- ]tours?|virtual[- ]tours?)(?:/|$)"
+    r"|^/study(?:/(?:undergraduate|postgraduate|international|courses?))?/?$",
+    re.I,
+)
+_INFO_PAGE_TITLE_RE = re.compile(
+    r"^\s*(?:undergraduate|postgraduate|international|study|courses?|prospectus|"
+    r"(?:undergraduate|postgraduate)\s+prospectus|"
+    r"(?:your\s+|undergraduate\s+|postgraduate\s+|international\s+)?tuition\s+fees|"
+    r"help\s+with\s+(?:undergraduate|postgraduate|student)\s+funding|"
+    r"(?:book\s+your\s+place\s+at\s+(?:a|an)\s+)?(?:undergraduate\s+|postgraduate\s+)?open\s+days?(?:\s+or\s+campus\s+tour)?|"
+    r".*\bopen\s+day\b.*|.*\bcampus\s+tour\b.*|.*\bprospectus\b.*|how\s+to\s+apply)\s*$",
+    re.I,
+)
+
+
+def non_course_info_page(url: str | None, course_name: str | None = None) -> bool:
+    """Return True for obvious university information / hub pages (tuition fees,
+    open days, prospectus, funding help, bare /study/undergraduate hubs) that
+    are not individual courses. Never matches a row whose title carries a degree
+    or qualification award token."""
+    name = (course_name or "").strip()
+    if name and _COURSE_AWARD_TOKEN_RE.search(name):
+        return False
+    from urllib.parse import urlsplit
+    path = (urlsplit(url or "").path or "").rstrip("/").lower() or "/"
+    if path != "/" and _INFO_PAGE_PATH_RE.search(path):
+        return True
+    if name and _INFO_PAGE_TITLE_RE.match(name):
+        return True
+    return False
+
+
 def dated_source(url):
     from urllib.parse import urlsplit
     year = re.search(r"-(20\d{2})/?$", urlsplit(url or "").path)
@@ -142,6 +187,8 @@ def assess(row):
         ]))
     if archived_url(result["source_url"]):
         return {**result, "bucket": "excluded", "reason_codes": ["archived_page"]}
+    if non_course_info_page(result["source_url"], getattr(row, "course_name", None)):
+        return {**result, "bucket": "excluded", "reason_codes": ["non_course_info_page"]}
     verified_target = proof.get("verified_source_url") if isinstance(proof, dict) else None
     dated_verified_current = bool(proof.get("dated_slug_verified_current")) if isinstance(proof, dict) else False
     if dated_source(result["source_url"]) and not dated_verified_current and not (

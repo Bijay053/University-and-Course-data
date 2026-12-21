@@ -132,7 +132,7 @@ _NAMED_SKILL_PATTERNS = {
     for skill in _SKILLS
 }
 _AWARD_TOKENS = re.compile(
-    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MBA|MRes|MEng|LLM|MSci|MNurse|PGCE|PGDip|PGCert|PhD|MPhil|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
+    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|FdEng|MA|MSc|MBA|MRes|MEng|LLM|MSci|MMus|MNurse|PGCE|PGDip|PGCert|PhD|MPhil|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
     re.I,
 )
 _UG_AWARDS = frozenset({"ba", "bsc", "beng", "llb", "fda", "fdsc", "bed", "bmus", "meng", "msci", "mnurse"})

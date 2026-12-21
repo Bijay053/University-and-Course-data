@@ -88,7 +88,7 @@ _GENERIC_FEE_BOILERPLATE_RE = re.compile(
 )
 
 _AWARD_TOKEN_RE = re.compile(
-    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|MA|MSc|MBA|MRes|MEng|LLM|MSci|MNurse|PGCE|PGDip|PGCert|PhD|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
+    r"\b(BA|BSc|BEng|LLB|FdA|FdSc|FdEng|MA|MSc|MBA|MRes|MEng|LLM|MSci|MMus|MNurse|PGCE|PGDip|PGCert|PhD|DBA|EdD|BEd|BMus|MArch|MFA|MPH|MPharm)\b",
     re.I,
 )
 _WORKPLACE_EMPLOYER_RE = re.compile(

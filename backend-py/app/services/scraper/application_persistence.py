@@ -487,12 +487,27 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
     """
     from sqlalchemy import update
     from app.models import CourseAuditLog, ScrapedCourse, ScrapedFieldEvidence, University
-    from .application_policy import dated_source
+    from .application_policy import apply_policy, dated_source, non_course_info_page
     from .application_source import resolve_dated_source_url, verify_current_source
     old_status = row.status
     # Hard safety guard: never resurrect a retired/rejected row during recheck.
     if old_status == "rejected":
         return {"bucket": "rejected", "reason_codes": [row.rejection_reason or "rejected"], "skipped": True}
+    if old_status not in {"approved", "published"} and non_course_info_page(
+        getattr(row, "course_website", None), getattr(row, "course_name", None)
+    ):
+        decision = apply_policy(row)
+        db.add(CourseAuditLog(
+            scraped_course_id=row.id,
+            field_key="status",
+            action="non_course_info_page_excluded",
+            old_value=old_status,
+            new_value=row.status,
+            reason="Excluded non-course university information/hub page during verifier recheck",
+            actor=actor,
+        ))
+        await db.commit()
+        return decision
     methods = dict(row.extraction_method or {})
     # Resolve old year-suffixed URLs (e.g. -2024 / -2021) to their current
     # canonical course page; retire the old-year duplicate if the canonical

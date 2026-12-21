@@ -1255,6 +1255,7 @@ async def _run_recheck_held_task(
     sem = asyncio.Semaphore(10)
     checked = 0
     promoted = 0
+    excluded = 0
     still_held = 0
     errors = 0
     after_reasons: Counter[str] = Counter()
@@ -1283,7 +1284,7 @@ async def _run_recheck_held_task(
             await tdb.commit()
 
     async def _check_one(rid: int) -> None:
-        nonlocal checked, promoted, still_held, errors
+        nonlocal checked, promoted, excluded, still_held, errors
         async with sem:
             try:
                 async with AsyncSessionLocal() as rdb:
@@ -1299,6 +1300,8 @@ async def _run_recheck_held_task(
                     await rdb.commit()
                     if getattr(row_obj, "status", None) == "pending" or (isinstance(res, dict) and res.get("bucket") == "staged"):
                         promoted += 1
+                    elif getattr(row_obj, "status", None) in ("excluded", "rejected") or (isinstance(res, dict) and res.get("bucket") == "excluded"):
+                        excluded += 1
                     else:
                         still_held += 1
                         codes = (res.get("reason_codes") if isinstance(res, dict) else None) or []
@@ -1339,13 +1342,14 @@ async def _run_recheck_held_task(
         after_lines = "\n".join(f"- `{k}`: **{v}**" for k, v in after_reasons.most_common(12)) or "- none"
         summary = (
             f"Rechecked {len(ids)} held course(s): {promoted} promoted to pending, "
-            f"{still_held} still held{f', {errors} error(s)' if errors else ''}. "
+            f"{excluded} excluded, {still_held} still held{f', {errors} error(s)' if errors else ''}. "
             f"Before: {before_str}. After: {after_str}. Nothing was published."
         )
         content = (
             f"**Verifier recheck complete ({len(ids)} held course(s)):**\n"
             f"- **Before:** {len(ids)} held\n"
             f"- **Promoted to `pending`:** {promoted}\n"
+            f"- **Excluded (`excluded`):** {excluded}\n"
             f"- **Still held (`needs_confirmation`):** {still_held}"
             f"{f' ({errors} error(s))' if errors else ''}\n\n"
             f"**Hold reasons before:**\n{before_lines}\n\n"
