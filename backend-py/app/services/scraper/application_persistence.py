@@ -622,16 +622,6 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
                     continue
                 if hasattr(row, k):
                     setattr(row, k, v)
-        if isinstance(proof, dict) and "english" in (proof.get("tbc_fields") or []) and row.status not in {"approved", "published"}:
-            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                if hasattr(row, _ek):
-                    setattr(row, _ek, None)
-            if hasattr(row, "english_test"):
-                row.english_test = None
-            _pv_e = dict(proof.get("values") or {})
-            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
-                _pv_e[_ek] = None
-            proof = sign_proof({**proof, "values": _pv_e})
             if "ielts_overall" in decl_payload and decl_payload.get("ielts_overall") is not None:
                 from .requirement_status import build_requirement_status
                 _eng_evs = [
@@ -658,6 +648,18 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
                     w for w in (row.scrape_warnings or [])
                     if str(w) not in {"english_section_detected_scores_blank", "english_tbc"}
                 ]
+        if isinstance(proof, dict) and "english" in (proof.get("tbc_fields") or []) and row.status not in {"approved", "published"} and (
+            _allowed_fields is None or "ielts_overall" in _allowed_fields
+        ):
+            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                if hasattr(row, _ek):
+                    setattr(row, _ek, None)
+            if hasattr(row, "english_test"):
+                row.english_test = None
+            _pv_e = dict(proof.get("values") or {})
+            for _ek in ("ielts_overall", "ielts_listening", "ielts_reading", "ielts_writing", "ielts_speaking"):
+                _pv_e[_ek] = None
+            proof = sign_proof({**proof, "values": _pv_e})
         methods["application_verification"] = proof
         if decl_evidence:
             methods["application_candidate_evidence"] = decl_evidence + stored_candidate_ev
