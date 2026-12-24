@@ -219,12 +219,15 @@ def assess(row):
                 "tbc_fields": list(proof.get("tbc_fields") or []),
                 "evidence": proof.get("evidence", {}), "checked_at": proof["checked_at"],
                 "option_id": proof.get("option_id")}
-        from app.services.eligibility_policy_rules import evaluate_policy_rules
+        from app.services.eligibility_policy_rules import evaluate_policy_rules, policy_outcome
         # Only signed base decisions may be reused; policy edits never renew
         # source age or repair a broken source/value/signature fence.
         base = proof.get("policy_base")
-        if isinstance(base, dict):
-            verified.update({k: base[k] for k in ("bucket", "reason_codes", "tbc_fields", "evidence") if k in base})
+        # A later verifier step (central English, fee, staff repair) amends the
+        # proof without rewriting policy_base. Its result is newer and wins:
+        # restore the base only while the proof still equals the policy output.
+        if isinstance(base, dict) and proof.get("policy_result") == policy_outcome(proof):
+            verified.update({k: base[k] for k in ("bucket", "reason_codes", "tbc_fields") if k in base})
         return evaluate_policy_rules(
             verified, {**values_of(row), "source_url": result["source_url"]},
             text=proof.get("policy_text") or "",

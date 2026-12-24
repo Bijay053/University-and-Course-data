@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.eligibility_policy import EligibilityPolicySettings
 from app.models.scraped_course import ScrapedCourse
 from app.models.audit import CourseAuditLog
-from app.services.eligibility_policy_rules import PolicyEdit, policy_context
+from app.services.eligibility_policy_rules import PolicyEdit, policy_context, policy_outcome
 from app.services.scraper.application_policy import (
     REVIEW, HOLD, EXCLUDED, assess, apply_policy, sign_proof, values_of,
 )
@@ -91,6 +91,15 @@ def simulate(row):
     return decision
 
 
+def assessable(decision):
+    """Only a current, intact verification can be re-judged by a rule change.
+
+    Rows without one (never verified, expired or changed since) would all fall
+    to "held" for reasons unrelated to policy, so they are left as they are.
+    """
+    return bool(decision.get("checked_at"))
+
+
 def impact_for_rows(rows, edit, protected_count=0):
     transitions = Counter()
     fingerprints, decisions = [], []
@@ -101,8 +110,11 @@ def impact_for_rows(rows, edit, protected_count=0):
                 continue
             decision = simulate(row)
             before = bucket_for_status(row.status)
-            transitions[f"{before} → {decision['bucket']}"] += 1
-            decisions.append((row, decision))
+            if assessable(decision):
+                transitions[f"{before} → {decision['bucket']}"] += 1
+                decisions.append((row, decision))
+            else:
+                transitions[f"{before} → {before}"] += 1
             fingerprints.append({
                 "id": row.id, "university_id": row.university_id,
                 "values": values_of(row), "source_url": row.course_website,
@@ -116,7 +128,7 @@ def impact_for_rows(rows, edit, protected_count=0):
     }, sort_keys=True, default=str, separators=(",", ":")).encode()).hexdigest()
     changed = sum(count for key, count in transitions.items() if len(set(key.split(" → "))) > 1)
     return ({
-        "baseVersion": edit.baseVersion, "digest": digest, "total": len(decisions),
+        "baseVersion": edit.baseVersion, "digest": digest, "total": len(fingerprints),
         "changed": changed, "transitions": dict(transitions),
         "protectedCount": protected_count,
     }, decisions)
@@ -181,12 +193,14 @@ async def apply(db, edit: PolicyEdit, actor_id: int, *, restored_from=None):
             # missing or invalid receipts and never renew its checked_at date.
             if isinstance(proof, dict) and decision.get("checked_at"):
                 updated = deepcopy(proof)
-                updated.setdefault("policy_base", {
-                    k: deepcopy(proof[k]) for k in ("bucket", "reason_codes", "tbc_fields", "evidence") if k in proof
-                })
+                # Keep the verifier's pre-policy decision only while nothing has
+                # amended the proof since the policy last judged it.
+                if proof.get("policy_result") != policy_outcome(proof) or "policy_base" not in proof:
+                    updated["policy_base"] = policy_outcome(proof)
                 updated.update({k: deepcopy(decision[k]) for k in (
                     "bucket", "reason_codes", "tbc_fields", "policy_version", "matched_policy_rules",
                 ) if k in decision})
+                updated["policy_result"] = policy_outcome(updated)
                 methods["application_verification"] = sign_proof(updated)
             row.extraction_method = methods
             # Rechecks are explicit and must not take a historical fetch-failure

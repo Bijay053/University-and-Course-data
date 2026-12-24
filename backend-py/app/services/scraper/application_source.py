@@ -2323,12 +2323,12 @@ def verify_html(
             resolved_out.update(resolved_updates)
     if _dated_verified_current:
         base = {**base, "dated_slug_verified_current": True}
-    from app.services.eligibility_policy_rules import evaluate_policy_rules
+    from app.services.eligibility_policy_rules import evaluate_policy_rules, policy_outcome
     policy_base = dict(result)
     policy_text = _norm_ws(root.get_text(" ", strip=True))[:16000]
     result = evaluate_policy_rules(result, {**base["values"], "source_url": url}, text=policy_text)
     return sign_proof({**base, **result, "policy_base": policy_base,
-                      "policy_text": policy_text, "option_id": hashlib.sha256(
+                      "policy_text": policy_text, "policy_result": policy_outcome(result), "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 

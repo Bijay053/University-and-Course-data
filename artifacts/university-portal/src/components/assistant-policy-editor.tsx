@@ -203,7 +203,7 @@ export function AssistantPolicyEditor() {
         {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" data-testid="policy-loading" />}
       </div>
       <p className="text-[11px] text-slate-500">
-        Plain-English rules applied across every university. Preview the impact before applying. Published courses are protected and never changed.
+        Plain-English rules applied across every university. Preview the impact before applying. Published courses are protected and never changed, and rows without a current verification stay as they are. Include rules are for reference and do not override safety checks. Built-in workplace, UK-registration and online-only checks still apply when a rule is off.
       </p>
       {state?.summary && <p className="text-[11px] text-slate-600" data-testid="text-policy-summary">{state.summary}</p>}
 

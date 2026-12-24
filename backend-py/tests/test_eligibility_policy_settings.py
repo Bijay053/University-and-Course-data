@@ -35,6 +35,7 @@ from app.services.eligibility_policy_rules import (
 from app.services.eligibility_policy_settings import (
     active_policy,
     apply,
+    impact_for_rows,
     preview,
     read_settings,
     rollback,
@@ -430,3 +431,28 @@ async def test_fleet_preview_apply_and_rollback_preserve_approved_rows():
                     existing_row.rules = snap["rules"]
                     existing_row.summary = snap["summary"]
             await db.commit()
+
+
+def test_later_verifier_amendment_is_not_undone_by_policy_base():
+    url = f"{HOME}/courses/msc-data"
+    proof = verify_html(_page("MSc Data", IELTS=""), url, HOME,
+                        _values("MSc Data", ielts_overall=6.5), university_id=101)
+    row = SimpleNamespace(course_website=url, course_name="MSc Data", university_id=101,
+                          **{k: v for k, v in _values("MSc Data").items() if k != "course_name"})
+    row.extraction_method = {"application_verification": sign_proof(
+        {**proof, "values": {**proof["values"]}, "bucket": "held", "reason_codes": ["english_unconfirmed"]})}
+    assert assess(row)["reason_codes"] == ["english_unconfirmed"]
+    row.extraction_method = {"application_verification": sign_proof(
+        {**proof, "bucket": "staged", "reason_codes": []})}
+    assert assess(row)["bucket"] == "staged"
+
+
+@pytest.mark.parametrize("proof", [None, {"bucket": "staged"}])
+def test_rule_change_never_moves_rows_without_current_verification(proof):
+    row = SimpleNamespace(
+        id=1, university_id=1, status="pending", course_website=f"{HOME}/courses/msc-x",
+        course_name="MSc X", extraction_method={"application_verification": proof} if proof else {},
+    )
+    edit = PolicyEdit(baseVersion=1, rules=default_rules())
+    impact, decisions = impact_for_rows([row], edit)
+    assert decisions == [] and impact["changed"] == 0 and impact["total"] == 1

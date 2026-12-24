@@ -120,6 +120,13 @@ def default_rules():
 policy_context: ContextVar[tuple[int, list[dict]] | None] = ContextVar("eligibility_policy", default=None)
 
 
+def policy_outcome(decision):
+    """The policy-controlled part of a proof, used to detect later amendments."""
+    return {"bucket": decision.get("bucket"),
+            "reason_codes": list(decision.get("reason_codes") or []),
+            "tbc_fields": sorted(decision.get("tbc_fields") or [])}
+
+
 def evaluate_policy_rules(decision, values, *, rules=None, version=None, text=""):
     context = policy_context.get()
     if rules is None:
