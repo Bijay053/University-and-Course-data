@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import uuid
 
 import pytest
+from app.models.eligibility_policy import EligibilityPolicySettings
+from app.services.eligibility_policy_rules import default_rules
 
 
 @pytest.mark.asyncio
@@ -380,6 +382,8 @@ async def store(monkeypatch, assistant_postgres):
         from app.services import scrape_assistant_runner
         monkeypatch.setattr(scrape_assistant_runner, "schedule", lambda *args: True)
         async with factory() as db:
+            # Staged-row writes require an active policy, as seeded by migration 398.
+            db.add(EligibilityPolicySettings(version=1, is_active=True, rules=default_rules()))
             db.add(University(id=1, name="Example University", country="UK", city="Example",
                               scrape_url="https://www.example.edu", scrape_config={}))
             await db.flush()

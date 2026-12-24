@@ -156,6 +156,16 @@ def _sync_canonical_course_url(
     # caller can turn missing proof into an ordinary review/ready row.
     from app.services.scraper.application_policy import REVIEW, HOLD, EXCLUDED, apply_policy
     if target.status in REVIEW | {None, HOLD, EXCLUDED}:
+        from sqlalchemy import select, text
+        from app.models.eligibility_policy import EligibilityPolicySettings
+        from app.services.eligibility_policy_rules import policy_context
+        # Read the committed settings inside this write's transaction, rather
+        # than trusting a worker cache or a receipt signed under an old policy.
+        _connection.execute(text("SELECT pg_advisory_xact_lock_shared(950398)"))
+        policy = _connection.execute(select(
+            EligibilityPolicySettings.version, EligibilityPolicySettings.rules,
+        ).where(EligibilityPolicySettings.is_active.is_(True))).one()
+        policy_token = policy_context.set((policy.version, policy.rules))
         previous = (target.extraction_method or {}).get("application_eligibility")
         old_status = target.status
         _recheck_deferred = bool(
@@ -163,7 +173,10 @@ def _sync_canonical_course_url(
             and isinstance(target.extraction_method.get("recheck_deferred"), dict)
             and target.extraction_method["recheck_deferred"].get("deferred")
         )
-        decision = apply_policy(target, recheck_failed=_recheck_deferred)
+        try:
+            decision = apply_policy(target, recheck_failed=_recheck_deferred)
+        finally:
+            policy_context.reset(policy_token)
         if previous != decision or old_status != target.status:
             target._application_policy_audit = (old_status, target.status, decision)
 

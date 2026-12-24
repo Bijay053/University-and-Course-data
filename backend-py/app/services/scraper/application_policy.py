@@ -215,10 +215,20 @@ def assess(row):
         bucket = proof.get("bucket")
         if bucket not in {"staged", "held", "excluded"}:
             return result
-        return {**result, "bucket": bucket, "reason_codes": proof.get("reason_codes") or [],
+        verified = {**result, "bucket": bucket, "reason_codes": proof.get("reason_codes") or [],
                 "tbc_fields": list(proof.get("tbc_fields") or []),
                 "evidence": proof.get("evidence", {}), "checked_at": proof["checked_at"],
                 "option_id": proof.get("option_id")}
+        from app.services.eligibility_policy_rules import evaluate_policy_rules
+        # Only signed base decisions may be reused; policy edits never renew
+        # source age or repair a broken source/value/signature fence.
+        base = proof.get("policy_base")
+        if isinstance(base, dict):
+            verified.update({k: base[k] for k in ("bucket", "reason_codes", "tbc_fields", "evidence") if k in base})
+        return evaluate_policy_rules(
+            verified, {**values_of(row), "source_url": result["source_url"]},
+            text=proof.get("policy_text") or "",
+        )
     except (KeyError, TypeError, ValueError, OverflowError):
         return result
 

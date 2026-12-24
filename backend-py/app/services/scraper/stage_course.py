@@ -112,13 +112,15 @@ async def quarantine_reextracted_online_course(
     }
     row.extraction_method, row.status = methods, HOLD
     uni = await db.get(University, row.university_id)
+    from app.services.eligibility_policy_settings import use_active_policy
     await verify_row(db, row, uni.scrape_url if uni else "", actor="system:reextract")
-    if assess(row)["bucket"] == "staged":
-        # The new restriction and current verification disagree. Never silently
-        # reopen review or erase the original staff values/evidence.
-        row.extraction_method = {**row.extraction_method,
-                                "application_pending_reason_codes": ["conflicting_sources"]}
-        apply_policy(row)
+    async with use_active_policy(db):
+        if assess(row)["bucket"] == "staged":
+            # The new restriction and current verification disagree. Never silently
+            # reopen review or erase the original staff values/evidence.
+            row.extraction_method = {**row.extraction_method,
+                                    "application_pending_reason_codes": ["conflicting_sources"]}
+            apply_policy(row)
     return True
 
 
@@ -1315,16 +1317,18 @@ async def stage_course(
         if proposed and len(reused) == len(proposed):
             ids = [row.id for row in reused.values()]
             comparisons = await record_attempt(db, sc, proposed, reused, ids, evidence)
+            from app.services.eligibility_policy_settings import use_active_policy
             from .application_policy import apply_policy, publication_block
             reasons = set()
-            for existing in reused.values():
-                existing.extraction_method = {
-                    **(existing.extraction_method or {}),
-                    "application_verification": (sc.extraction_method or {}).get("application_verification"),
-                }
-                decision = apply_policy(existing)
-                if publication_block(existing):
-                    reasons.update(decision["reason_codes"])
+            async with use_active_policy(db):
+                for existing in reused.values():
+                    existing.extraction_method = {
+                        **(existing.extraction_method or {}),
+                        "application_verification": (sc.extraction_method or {}).get("application_verification"),
+                    }
+                    decision = apply_policy(existing)
+                    if publication_block(existing):
+                        reasons.update(decision["reason_codes"])
             await db.commit()
             return StageResult(not reasons, "held" if reasons else "reused_pending", scraped_course_id=ids[0], extra={
                 "staged_course_ids": ids, "reused_pending": True,
@@ -1380,7 +1384,9 @@ async def stage_course(
         decision = decide_eligibility(sc, comp)
         sc.eligibility_status = decision.status
         sc.eligibility_reason = decision.reason or None
-        ap = should_auto_publish(sc)
+        from app.services.eligibility_policy_settings import use_active_policy
+        async with use_active_policy(db):
+            ap = should_auto_publish(sc)
         # Map auto_publish boolean to the three labels the UI renders.
         sc.auto_publish_status = "ready" if ap.auto_publish else "review"
         sc.decision_score = ap.score
@@ -1467,7 +1473,9 @@ async def stage_course(
             if avg_vc is not None:
                 sc.avg_verification_confidence = avg_vc
                 # Re-evaluate auto_publish with the new confidence gate
-                ap2 = should_auto_publish(sc)
+                from app.services.eligibility_policy_settings import use_active_policy
+                async with use_active_policy(db):
+                    ap2 = should_auto_publish(sc)
                 sc.auto_publish_status = "ready" if ap2.auto_publish else "review"
                 log.info(
                     "verification_engine sc=%s avg_confidence=%.1f fields=%d verified=%d conflicts=%d → auto_publish=%s",

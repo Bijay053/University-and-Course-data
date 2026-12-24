@@ -1057,12 +1057,10 @@ def _evaluate(
         if "workplace_based" not in excluded:
             excluded.append("workplace_based")
 
-    if _WORKPLACE_APPRENTICESHIP_TITLE_RE.search(_title_and_url):
-        excluded.append("workplace_based")
-    elif re.search(
-        r"\b(?:assessment\s+only(?:\s+route)?(?:\s+to\s+qts)?|school\s+direct|"
-        r"salaried\s+pgce|pgclthe|learning\s+and\s+teaching\s+in\s+higher\s+education|"
-        r"teaching\s+and\s+learning\s+support\s*(?:fda|foundation\s+degree)?|"
+    # Editable title rules run through the portal policy adapter. Explicit
+    # employment/registration requirements remain immutable source safeguards.
+    if re.search(
+        r"\b(?:teaching\s+and\s+learning\s+support\s*(?:fda|foundation\s+degree)?|"
         r"early\s+years\s*\(?\s*0\s*[-–]\s*8\s*\)?)\b",
         _title_and_url,
         re.I,
@@ -1078,15 +1076,6 @@ def _evaluate(
         re.I,
     ):
         excluded.append("workplace_based")
-
-    if re.search(r"\b(?:international\s+pgce|ipgce)\b", _title_and_url, re.I):
-        excluded.append("online_only")
-
-    if re.search(r"\b(?:subject\s+knowledge\s+enhancement|celta|delta)\b", _title_and_url, re.I):
-        excluded.append("short_non_visa_course")
-
-    if re.search(r"\breturn\s+to\s+(?:nursing|midwifery|healthcare|clinical|social\s+work|practice)\b", _title_and_url, re.I):
-        excluded.append("requires_uk_registration_workplace")
 
     if _UK_REG_REQUIRED_RE.search(page_text) and _WORKPLACE_EMPLOYER_RE.search(page_text):
         excluded.append("requires_uk_registration_workplace")
@@ -2334,7 +2323,12 @@ def verify_html(
             resolved_out.update(resolved_updates)
     if _dated_verified_current:
         base = {**base, "dated_slug_verified_current": True}
-    return sign_proof({**base, **result, "option_id": hashlib.sha256(
+    from app.services.eligibility_policy_rules import evaluate_policy_rules
+    policy_base = dict(result)
+    policy_text = _norm_ws(root.get_text(" ", strip=True))[:16000]
+    result = evaluate_policy_rules(result, {**base["values"], "source_url": url}, text=policy_text)
+    return sign_proof({**base, **result, "policy_base": policy_base,
+                      "policy_text": policy_text, "option_id": hashlib.sha256(
         repr(result["evidence"]).encode()).hexdigest()[:24]})
 
 
@@ -2929,6 +2923,12 @@ async def verify_current_source(
 ):
     """Return an explicit signed hold for entry-term conflicts, without field writes."""
     from .application_terms import TermConflict
+    from app.services.eligibility_policy_settings import active_policy
+    from app.services.eligibility_policy_rules import policy_context
+    from app.database import AsyncSessionLocal
+    async with AsyncSessionLocal() as policy_db:
+        current = await active_policy(policy_db)
+        token = policy_context.set((current.version, current.rules))
     try:
         return await _verify_current_source(
             row, home, candidate_evidence=candidate_evidence, central_sources=central_sources,
@@ -2947,3 +2947,5 @@ async def verify_current_source(
             "values": values_of(row), "offering_metadata": offering_metadata(row),
             "bucket": "held", "reason_codes": [str(exc)], "evidence": {},
         })
+    finally:
+        policy_context.reset(token)

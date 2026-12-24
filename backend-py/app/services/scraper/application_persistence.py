@@ -375,7 +375,9 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
         ScrapedCourse.canonical_course_url == key,
         ScrapedCourse.status.in_(("pending", "review", "review_ready", HOLD, EXCLUDED)),
     ).order_by(ScrapedCourse.id).with_for_update())).scalars().all()
-    cand_decision = apply_policy(candidate)
+    from app.services.eligibility_policy_settings import use_active_policy
+    async with use_active_policy(db):
+        cand_decision = apply_policy(candidate)
     # Never let a lower-confidence held candidate overwrite or downgrade an
     # already-confirmed pending/review_ready row for the same course URL.
     if cand_decision.get("bucket") == "held":
@@ -412,7 +414,8 @@ async def persist_quarantine(db, candidate, scrape_job_id, evidence=None):
             "application_candidate": cand_vals,
             "application_candidate_evidence": list(evidence or []),
         }
-        decision = apply_policy(row)
+        async with use_active_policy(db):
+            decision = apply_policy(row)
         db.add(row)
         await db.flush()
         if old != row.status:
@@ -716,8 +719,10 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
                 "reason": str(exc)[:600],
                 "non_fatal": True,
             }
+            from app.services.eligibility_policy_settings import use_active_policy
             row.extraction_method = methods
-            decision = {**apply_policy(row), "recheck_deferred": True}
+            async with use_active_policy(db):
+                decision = {**apply_policy(row), "recheck_deferred": True}
             db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
                 action="application_eligibility_recheck_deferred", old_value=old_status, new_value=row.status,
                 reason=json.dumps(decision, default=str), actor=actor))
@@ -725,8 +730,10 @@ async def verify_row(db, row, home, *, actor, target_fields: set[str] | None = N
         logging.getLogger(__name__).warning("Application row verification held: %s", type(exc).__name__)
         methods.pop("application_verification", None)
         methods["application_source_failure"] = {"type": type(exc).__name__, "reason": str(exc)[:600]}
+    from app.services.eligibility_policy_settings import use_active_policy
     row.extraction_method = methods
-    decision = apply_policy(row)
+    async with use_active_policy(db):
+        decision = apply_policy(row)
     db.add(CourseAuditLog(scraped_course_id=row.id, field_key="status",
         action="application_eligibility_recheck", old_value=old_status, new_value=row.status,
         reason=json.dumps(decision, default=str), actor=actor))

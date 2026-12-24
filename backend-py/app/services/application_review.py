@@ -35,11 +35,13 @@ async def list_review(db, university_id, *, offset=0, limit=50, held_only=False)
     from app.services.scraper.application_inventory import base_course_page_key
     from app.services.scraper.application_policy import REVIEW
 
+    from app.services.eligibility_policy_settings import use_active_policy
     rows = (await db.execute(select(ScrapedCourse).where(
         ScrapedCourse.university_id == university_id,
         ScrapedCourse.status.in_((HOLD, EXCLUDED)),
     ).order_by(ScrapedCourse.id.desc()))).scalars().all()
-    serialized = [serialize(row) for row in rows]
+    async with use_active_policy(db):
+        serialized = [serialize(row) for row in rows]
     # Build known URLs and base-page keys across ALL statuses (including
     # pending, approved, published, and rejected/retired) so stale
     # catalogue_coverage snapshots NEVER resurrect retired placeholders or

@@ -63,8 +63,10 @@ async def _recheck(row_id, university_id, db, actor, *, confirm=False):
     uni = await db.get(University, university_id)
     if not uni:
         raise HTTPException(404, "University not found")
+    from app.services.eligibility_policy_settings import use_active_policy
     await verify_row(db, row, uni.scrape_url, actor=str(actor["id"]))
-    decision = assess(row)
+    async with use_active_policy(db):
+        decision = assess(row)
     if confirm:
         if decision["bucket"] != "staged":
             await db.commit()

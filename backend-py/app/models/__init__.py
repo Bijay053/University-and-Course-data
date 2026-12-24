@@ -56,6 +56,7 @@ from app.models.publishing_ledger import PublishingLedger
 from app.models.page_snapshot import PageSnapshot
 from app.models.agent_recovery import AgentRecoveryResult
 from app.models.ai_repair_audit import AIRepairAudit
+from app.models.eligibility_policy import EligibilityPolicySettings
 
 __all__ = [
     "AgentRecoveryResult",
@@ -105,4 +106,5 @@ __all__ = [
     "CountryPattern",
     "UniversityWatcher",
     "PageSnapshot",
+    "EligibilityPolicySettings",
 ]

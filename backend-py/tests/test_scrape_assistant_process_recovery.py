@@ -12,6 +12,8 @@ import uuid
 
 import httpx
 import pytest
+from app.models.eligibility_policy import EligibilityPolicySettings
+from app.services.eligibility_policy_rules import default_rules
 import pytest_asyncio
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -133,6 +135,8 @@ async def process_store(hsu_postgres, tmp_path):
                 "SELECT count(*) FROM information_schema.tables WHERE table_schema=:s AND table_name='courses'"
             ), {"s": schema}) == 1
         async with factory() as db:
+            # Staged-row writes require an active policy, as seeded by migration 398.
+            db.add(EligibilityPolicySettings(version=1, is_active=True, rules=default_rules()))
             db.add(University(id=1, name="Example University", country="UK", city="Example",
                               scrape_url="https://www.example.edu", scrape_config={}))
             await db.flush()

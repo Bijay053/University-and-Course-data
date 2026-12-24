@@ -3925,7 +3925,9 @@ async def re_extract_staged(
             decision = decide_eligibility(row, comp)
             row.eligibility_status = decision.status
             row.eligibility_reason = decision.reason or None
-            ap = should_auto_publish(row)
+            from app.services.eligibility_policy_settings import use_active_policy
+            async with use_active_policy(db):
+                ap = should_auto_publish(row)
             row.auto_publish_status = "ready" if ap.auto_publish else "review"
             row.decision_score = ap.score
             from app.services.scraper.registration_review import flag_registration_review

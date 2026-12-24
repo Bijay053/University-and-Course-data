@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AssistantImportStatus } from "./assistant-import-status";
+import { AssistantPolicyControls } from "./assistant-policy-editor";
 import { AssistantSavedMessage } from "./assistant-saved-message";
 import { buildTimeline, clockTime, dayLabel } from "./assistant-timeline";
 import { useAssistantHistory } from "./use-assistant-history";
@@ -841,8 +842,11 @@ export function ScrapePromptAssistant({ jobId, onChanged, disabled, onReviewJob 
       {viewKey && (
         // Always mounted (it supplies import permission state); visually tucked away.
         <details className="group shrink-0 border-b border-slate-200/70 bg-[#fbfaf6] px-4 text-[11.5px] sm:px-6" data-testid="assistant-conversation-controls">
-          <summary className="cursor-pointer select-none py-1.5 text-slate-500 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600">Conversation controls</summary>
-          <div className="pb-2"><AssistantImportStatus key={viewKey} base={base} onStatus={updateImportStatus} /></div>
+          <summary className="cursor-pointer select-none py-1.5 text-slate-500 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600">Conversation controls &amp; eligibility policy</summary>
+          <div className="pb-2 space-y-2">
+            <AssistantImportStatus key={viewKey} base={base} onStatus={updateImportStatus} />
+            <AssistantPolicyControls key={`policy-${viewKey}`} />
+          </div>
         </details>
       )}
 

@@ -200,8 +200,10 @@ async def approve_scraped_course(
         raise ApprovalValidationError(
             f"scraped_course id={sc.id} has empty course_name; cannot promote"
         )
+    from app.services.eligibility_policy_settings import use_active_policy
     from app.services.scraper.application_policy import publication_block
-    blocked_reason = publication_block(sc, staff_explicit_approval=staff_explicit_approval)
+    async with use_active_policy(db):
+        blocked_reason = publication_block(sc, staff_explicit_approval=staff_explicit_approval)
     if blocked_reason:
         raise ApprovalValidationError(
             "Publication blocked: " + blocked_reason
@@ -436,7 +438,8 @@ async def approve_scraped_course(
                 "This source belongs to a preserved legacy course alias; review its canonical course instead."
             )
 
-    decision = should_auto_publish(sc)
+    async with use_active_policy(db):
+        decision = should_auto_publish(sc)
     if existing and existing.offering_identity and not scope:
         raise ApprovalValidationError("Verified campus offerings require scoped evidence; review required")
 

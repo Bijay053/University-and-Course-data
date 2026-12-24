@@ -27,6 +27,57 @@ Database = Annotated[AsyncSession, Depends(get_db)]
 Actor = Annotated[dict, Depends(require_permission("scraping.trigger"))]
 
 
+from app.services.eligibility_policy_rules import PolicyEdit
+
+
+class PolicyRollbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    baseVersion: int = Field(ge=1)
+    targetVersion: int = Field(ge=1)
+    previewDigest: str = Field(min_length=64, max_length=64)
+    summary: str = Field(default="", max_length=500)
+
+
+@router.get("/assistant/eligibility-policy")
+async def get_eligibility_policy(db: Database, _actor: Actor):
+    from app.services.eligibility_policy_settings import read_settings
+    return await read_settings(db)
+
+
+@router.post("/assistant/eligibility-policy/preview")
+async def preview_eligibility_policy(body: PolicyEdit, db: Database, _actor: Actor):
+    from app.services.eligibility_policy_settings import preview
+    try:
+        return await preview(db, body)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/assistant/eligibility-policy/apply")
+@router.post("/assistant/eligibility-policy/revalidate")
+async def apply_eligibility_policy(body: PolicyEdit, db: Database, actor: Actor):
+    from app.services.eligibility_policy_settings import apply
+    try:
+        return await apply(db, body, int(actor["id"]))
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/assistant/eligibility-policy/rollback")
+async def rollback_eligibility_policy(body: PolicyRollbackBody, db: Database, actor: Actor):
+    from app.services.eligibility_policy_settings import rollback
+    try:
+        return await rollback(db, base_version=body.baseVersion, target_version=body.targetVersion,
+                              preview_digest=body.previewDigest, summary=body.summary, actor_id=int(actor["id"]))
+    except LookupError as exc:
+        await db.rollback()
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.get("/universities/{university_id}/assistant-job")
 async def latest_university_assistant_job(
     university_id: int,
